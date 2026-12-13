@@ -74,13 +74,30 @@ that can present to our surface; usually it is the same family, but the code han
 A small ring of images (3 here) owned by the presentation engine (the compositor). Each
 frame we *acquire* one, draw into it, and *present* it. Choices made here:
 - **format** `B8G8R8A8_SRGB`: we write linear colors, the hardware encodes them to sRGB.
-- **present mode** FIFO (vsync, always supported); MAILBOX optional via `RendererOptions`.
+- **present mode** FIFO (vsync, always supported); MAILBOX optional via `RendererOptions`
+  (the client: `LIGHTGO_PRESENT_MODE=mailbox`). See "Who sets the frame rate" below.
 - **extent** (size): follows the window. When the window is resized, or Vulkan says the
   swapchain is `OUT_OF_DATE`/`SUBOPTIMAL`, we rebuild it (`Renderer::recreate_swapchain`).
   At 0x0 (minimized) we skip rendering entirely.
 
 Each swapchain image also gets an **image view** (how to interpret the image) and a
 `render_finished` semaphore (explained below).
+
+### Who sets the frame rate (FIFO, compositors, throttling)
+With FIFO the CPU runs ahead until it has to wait, and *what* it waits on sets the frame
+rate. The client's FPS log line prints the average per-frame wait (`Renderer::take_wait_stats`):
+- `gpu` (the fence): the GPU is still busy with an older frame, so rendering is the limit.
+- `acquire`: no free swapchain image yet, because the compositor still holds them. On
+  Wayland, FIFO blocks here (the driver uses the `wp_fifo_v1` protocol: each commit waits
+  until the compositor has latched the previous one).
+- `present`: on X11 the driver blocks inside `vkQueuePresentKHR` instead.
+
+The compositor only paces a window at the display refresh rate while the window is
+*visible*. KWin releases a hidden window's frames at a slow fallback rate, measured at one
+every ~50 ms (19.7 FPS), for example under the lock screen. That is power saving, not an
+engine problem, and MAILBOX on the same locked session runs at ~1270 FPS. So a low
+number with a high `acquire` wait means "nobody is looking at the window". The FPS line
+says so (`throttled by the compositor`).
 
 ### Command pool and command buffer (`frame.rs`)
 The GPU does not execute calls immediately. We *record* commands into a **command buffer**

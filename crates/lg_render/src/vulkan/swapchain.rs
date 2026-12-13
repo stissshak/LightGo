@@ -79,6 +79,25 @@ impl Swapchain {
                 .get_physical_device_surface_present_modes(pd, surface.surface)
         }?;
 
+        // What the surface allows, for diagnosing presentation problems
+        // (`RUST_LOG=lg_render=debug`). The present mode list differs per platform: e.g. on
+        // KWin Wayland the NVIDIA driver offers MAILBOX, on X11 it does not.
+        log::debug!(
+            "Surface: present modes {modes:?}, image count {}..={} (max 0 = unlimited), \
+             current extent {}, usage {:?}",
+            caps.min_image_count,
+            caps.max_image_count,
+            if caps.current_extent.width == u32::MAX {
+                "chosen by us".to_owned()
+            } else {
+                format!(
+                    "{}x{}",
+                    caps.current_extent.width, caps.current_extent.height
+                )
+            },
+            caps.supported_usage_flags
+        );
+
         let extent = choose_extent(&caps, window_size);
         if extent.width == 0 || extent.height == 0 {
             return Ok(None);

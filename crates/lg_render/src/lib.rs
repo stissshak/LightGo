@@ -15,5 +15,5 @@ mod screenshot;
 mod trace_pass;
 mod vulkan;
 
-pub use renderer::{FrameParams, PresentModePreference, Renderer, RendererOptions};
+pub use renderer::{FrameParams, PresentModePreference, Renderer, RendererOptions, WaitStats};
 pub use vulkan::device::NoSuitableGpuError;

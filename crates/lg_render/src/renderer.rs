@@ -22,6 +22,7 @@
 //! 5. present: wait `render_finished[image]`, then show the image.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ash::vk;
@@ -54,6 +55,27 @@ pub enum PresentModePreference {
 #[derive(Debug, Clone, Default)]
 pub struct RendererOptions {
     pub present_mode: PresentModePreference,
+}
+
+/// How long [`Renderer::render_frame`] spent *blocked* (CPU waiting, not working), summed
+/// over the frames since the last [`Renderer::take_wait_stats`] call.
+///
+/// Why measure this: with FIFO (vsync) the frame rate is set by whoever we wait for. A long
+/// `fence` wait means the GPU is the bottleneck (our ray tracing is too slow). A long
+/// `acquire` wait means the *presentation engine* is holding the swapchain images: normal
+/// vsync pacing, or the compositor throttling a window nobody can see (on Wayland, a hidden
+/// window or a locked screen gets a slow fallback rate, about 20 Hz on KWin). A long
+/// `present` wait is the same story on platforms that block in present instead (X11).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WaitStats {
+    /// Frames rendered (acquired and presented) in this period.
+    pub frames: u32,
+    /// Waiting for the GPU to finish the frame slot (`vkWaitForFences`).
+    pub fence: Duration,
+    /// Waiting for a free swapchain image (`vkAcquireNextImageKHR`).
+    pub acquire: Duration,
+    /// Inside `vkQueuePresentKHR`.
+    pub present: Duration,
 }
 
 /// What to draw this frame: where the camera is and how wide it sees.
@@ -120,6 +142,8 @@ pub struct Renderer {
     needs_recreate: bool,
     /// Where to save a screenshot of the next rendered frame, if requested.
     screenshot_request: Option<PathBuf>,
+    /// Blocking time since the last `take_wait_stats` (diagnostics only).
+    wait_stats: WaitStats,
 }
 
 impl Renderer {
@@ -168,6 +192,7 @@ impl Renderer {
             frame_index: 0,
             needs_recreate: true,
             screenshot_request: None,
+            wait_stats: WaitStats::default(),
         };
         renderer.recreate_swapchain()?;
         Ok(renderer)
@@ -192,6 +217,12 @@ impl Renderer {
     /// briefly for the GPU) at the end of that [`Renderer::render_frame`] call.
     pub fn request_screenshot(&mut self, path: impl Into<PathBuf>) {
         self.screenshot_request = Some(path.into());
+    }
+
+    /// Return how long rendering was blocked (and on what) since the previous call, and
+    /// start a new period. Call it about once per second next to an FPS counter.
+    pub fn take_wait_stats(&mut self) -> WaitStats {
+        std::mem::take(&mut self.wait_stats)
     }
 
     /// Upload `scene` to the GPU (one BLAS per mesh, material and mesh-info tables, one
@@ -245,12 +276,18 @@ impl Renderer {
 
         // 1. Wait until the GPU has finished the last submission that used this slot, so we
         //    may reset and re-record its command buffer and rewrite its TLAS instances.
+        // Timing uses the wall clock: fine here, it is a render diagnostic, not gameplay.
+        let fence_start = Instant::now();
         // SAFETY: the fence belongs to this device.
         unsafe { device.wait_for_fences(&[frame.in_flight], true, u64::MAX) }?;
+        let acquire_start = Instant::now();
+        self.wait_stats.fence += acquire_start - fence_start;
 
         // 2. Ask the presentation engine for an image. The call returns an index right away,
         //    but the image may still be on screen: `image_available` is signalled once it
         //    is truly free, and the GPU waits on that before writing to it.
+        //    With FIFO on Wayland this call is where vsync *blocks*: the driver waits until
+        //    the compositor releases an image (see `WaitStats`).
         // SAFETY: valid swapchain and an unsignalled semaphore (its last wait completed,
         // as proven by the fence above).
         let acquired = unsafe {
@@ -261,6 +298,7 @@ impl Renderer {
                 vk::Fence::null(),
             )
         };
+        self.wait_stats.acquire += acquire_start.elapsed();
         let image_index = match acquired {
             Ok((index, suboptimal)) => {
                 // Suboptimal: still usable (and the semaphore *will* be signalled, so we
@@ -353,13 +391,17 @@ impl Renderer {
             .wait_semaphores(&wait_semaphores)
             .swapchains(&swapchains)
             .image_indices(&indices);
+        let present_start = Instant::now();
         // SAFETY: the image was acquired this frame and is transitioned to PRESENT_SRC_KHR
         // by the submitted command buffer.
-        match unsafe {
+        let presented = unsafe {
             swapchain
                 .loader
                 .queue_present(self.device.present_queue, &present)
-        } {
+        };
+        self.wait_stats.present += present_start.elapsed();
+        self.wait_stats.frames += 1;
+        match presented {
             Ok(suboptimal) => self.needs_recreate |= suboptimal,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.needs_recreate = true,
             Err(err) => return Err(err).context("vkQueuePresentKHR failed"),
