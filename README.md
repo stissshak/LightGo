@@ -53,6 +53,23 @@ Server options: `--port N` or `LIGHTGO_PORT`, `LIGHTGO_LEVEL` (client and server
 the same level). Client: `LIGHTGO_CONNECT=host:port` instead of `--connect`, plus the
 debugging variables listed at the top of `apps/client/src/main.rs`.
 
+## Editor
+
+`apps/editor` is the level editor: hierarchy, inspector generated from the reflected
+components, ray traced viewport with picking and a move gizmo, console, assets, scene files,
+and Play/Stop to try the level in the game (Stop restores the scene exactly).
+
+```sh
+cargo run --release -p editor                          # the test level
+cargo run --release -p editor -- scenes/my_level.json  # a scene file
+```
+
+Right mouse + WASD/QE flies, left click selects, drag an arrow to move (Ctrl snaps),
+Ctrl+Z/Ctrl+Y undo/redo, Ctrl+S saves, Ctrl+P plays; Help > Controls lists the rest. The
+editor hosts the MCP endpoint by default (port 27016; `--port N`, `--no-remote`), so an LLM
+can edit the same scene while you work, with one shared undo history. How it works:
+`docs/learn/11-editor.md`.
+
 ## LLM interface (MCP)
 
 `lightgo-mcp` is an [MCP](https://modelcontextprotocol.io) server: it lets an LLM client
@@ -69,8 +86,8 @@ Claude Code picks it up from `.mcp.json` in the repository root (it runs
 compile: `cargo build --release -p mcp`. Other clients: run that command as a stdio server
 from the repository root.
 
-Edit the running game: start the client with `--remote` (or `LIGHTGO_REMOTE=1`; off by
-default), then ask the LLM to move, recolor, add or delete level pieces (they are entities
+Edit a level live: run the editor (it hosts the endpoint), or start the game client with
+`--remote` (or `LIGHTGO_REMOTE=1`; off by default), then ask the LLM to move, recolor, add or delete level pieces (they are entities
 with `StaticMesh`, `BoxCollider`, `MaterialOverride`), pause/step, take screenshots, and
 `save_scene` to `scenes/foo.json`. Play that file with
 `LIGHTGO_LEVEL=scenes/foo.json cargo run --release -p client` (offline only). With

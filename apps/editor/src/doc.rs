@@ -88,6 +88,16 @@ impl Doc {
         (world, &mut self.history, &self.library)
     }
 
+    /// Give every entity of the active world an id, if any lacks one. The hierarchy and
+    /// all commands address entities by id; entities created outside commands (the play
+    /// session's player, anything a running game spawns) get theirs here, once a frame.
+    pub fn ensure_ids(&mut self) {
+        let world = self.split().0;
+        if world.query_ref::<&lg_command::EntityId>().count() != world.len() {
+            lg_command::identity::ensure_ids(world);
+        }
+    }
+
     #[must_use]
     pub fn history(&self) -> &History {
         &self.history
@@ -392,6 +402,12 @@ mod tests {
         spawn(&mut d, "a");
         d.start_play().unwrap();
         assert!(!d.history().can_undo(), "fresh history in play mode");
+        d.ensure_ids();
+        let rows = crate::hierarchy::rows(d.world(), "");
+        assert!(
+            rows.iter().any(|r| r.name.as_deref() == Some("Player")),
+            "player listed"
+        );
         spawn(&mut d, "b");
         assert!(lg_command::identity::find_by_name(d.world(), "b").len() == 1);
         d.stop_play();

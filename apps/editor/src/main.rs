@@ -37,7 +37,8 @@
 //! - `LIGHTGO_EDITOR_SELECT=crate_a`: select that entity at startup and focus the camera.
 //! - `LIGHTGO_EDITOR_PLAY=1`: enter play mode right after startup.
 //! - `LIGHTGO_REMOTE=0` disables the endpoint; `LIGHTGO_REMOTE_PORT` / `LIGHTGO_REMOTE_TOKEN`
-//!   as for the client. `LIGHTGO_PROJECT_ROOT`: where `scenes/` and `assets/` are.
+//!   as for the client. `LIGHTGO_PROJECT_ROOT`: where `scenes/` and `assets/` are;
+//!   `LIGHTGO_MCP_ALLOW`: which folders File > Open/Save may use (same as lightgo-mcp).
 
 mod camera;
 mod console;
@@ -381,7 +382,7 @@ impl App for Editor {
         log::info!("Loaded {}: {spawned} entit(y/ies)", level_path.display());
 
         let root = project_root();
-        let paths = match std::env::var("LIGHTGO_SCENE_DIRS") {
+        let paths = match std::env::var("LIGHTGO_MCP_ALLOW") {
             Ok(list) if !list.trim().is_empty() => {
                 ScenePaths::with_allowed(&root, list.split(',').map(str::to_owned))
             }
@@ -454,6 +455,9 @@ impl App for Editor {
         }
         self.startup_actions(window);
         self.update_camera_and_play(window, input, dt);
+        if let Some(doc) = &mut self.doc {
+            doc.ensure_ids();
+        }
 
         // ---- UI ----------------------------------------------------------------------
         let (Some(egui_input), Some(doc)) = (&mut self.egui_input, &mut self.doc) else {
