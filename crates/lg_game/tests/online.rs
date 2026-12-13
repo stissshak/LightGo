@@ -105,7 +105,10 @@ fn two_clients_play_over_a_lossy_link() {
 
     let t0 = Instant::now();
     let mut players: Vec<Player> = [
-        (Duration::from_micros(6_944), demo_script as fn(Tick, Tick) -> PlayerInput),
+        (
+            Duration::from_micros(6_944),
+            demo_script as fn(Tick, Tick) -> PlayerInput,
+        ),
         (Duration::from_micros(16_667), circle_script),
     ]
     .into_iter()
@@ -135,15 +138,14 @@ fn two_clients_play_over_a_lossy_link() {
     let mut next_tick = t0;
     let mut now = t0;
 
-    let server_step = |server: &mut GameServer,
-                           now: Instant,
-                           history: &mut BTreeMap<(u32, u32), MoveState>| {
-        let t = server.tick(now);
-        let rep = server.replication();
-        for id in rep.client_ids() {
-            history.insert((id, t.0), *rep.state(id).unwrap());
-        }
-    };
+    let server_step =
+        |server: &mut GameServer, now: Instant, history: &mut BTreeMap<(u32, u32), MoveState>| {
+            let t = server.tick(now);
+            let rep = server.replication();
+            for id in rep.client_ids() {
+                history.insert((id, t.0), *rep.state(id).unwrap());
+            }
+        };
 
     // --- Play ---
     while now - t0 < PLAY {
@@ -203,7 +205,10 @@ fn two_clients_play_over_a_lossy_link() {
     let mut verified = [false; 2];
     let mut resends = 0;
     while !verified.iter().all(|&v| v) {
-        assert!(now - t0 < PLAY + Duration::from_secs(2), "drain never finished");
+        assert!(
+            now - t0 < PLAY + Duration::from_secs(2),
+            "drain never finished"
+        );
         now += STEP;
         if now >= next_tick {
             server_step(&mut server, now, &mut history);
@@ -263,7 +268,10 @@ fn two_clients_play_over_a_lossy_link() {
             "player {id} should have drawn player {other} for many frames: {:?}",
             p.seen
         );
-        assert!(!p.seen.contains_key(&id), "own player is not a remote player");
+        assert!(
+            !p.seen.contains_key(&id),
+            "own player is not a remote player"
+        );
         // Drawn in the past by ~interp delay + half the RTT (~100 ms): at running speed that's
         // well under 1 m; 2 m leaves room for jump-strafe speed.
         assert!(p.max_remote_error < 2.0, "{}", p.max_remote_error);

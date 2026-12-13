@@ -85,7 +85,10 @@ fn main() -> Result<()> {
     let mut server = GameServer::new(transport, world);
     run(&mut server, &stop);
 
-    log::info!("Shutting down: disconnecting {} player(s)", server.num_players());
+    log::info!(
+        "Shutting down: disconnecting {} player(s)",
+        server.num_players()
+    );
     let start = Instant::now();
     server.shutdown(start);
     while start.elapsed() < SHUTDOWN_LINGER {
@@ -177,7 +180,9 @@ fn port_from_args() -> Result<u16> {
                     .with_context(|| format!("--port '{v}' is not a port number"))?;
             }
             "--help" | "-h" => {
-                println!("usage: server [--port N]   (env: LIGHTGO_PORT, LIGHTGO_LEVEL, LIGHTGO_NETSIM)");
+                println!(
+                    "usage: server [--port N]   (env: LIGHTGO_PORT, LIGHTGO_LEVEL, LIGHTGO_NETSIM)"
+                );
                 std::process::exit(0);
             }
             other => bail!("unknown argument '{other}' (try --help)"),

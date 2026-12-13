@@ -227,10 +227,7 @@ impl GameServer {
         let mut out = Vec::with_capacity(self.books.len());
         for (&id, book) in &mut self.books {
             let net = self.transport.stats(id).unwrap_or_default();
-            let rep = self
-                .replication
-                .stats(player_id(id))
-                .unwrap_or_default();
+            let rep = self.replication.stats(player_id(id)).unwrap_or_default();
             out.push(PlayerReport {
                 id,
                 rtt_ms: net.rtt.as_secs_f32() * 1000.0,

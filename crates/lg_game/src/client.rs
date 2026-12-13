@@ -38,7 +38,6 @@ use lg_net::transport::{
 
 use crate::{TICK_RATE_HZ, move_config};
 
-
 /// Where the connection is, for the window title and logs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetStatus {
@@ -82,7 +81,11 @@ impl NetSession {
     ///
     /// # Errors
     /// If no local UDP socket can be opened.
-    pub fn connect(server: SocketAddr, sim: Option<SimConfig>, world: AabbWorld) -> io::Result<Self> {
+    pub fn connect(
+        server: SocketAddr,
+        sim: Option<SimConfig>,
+        world: AabbWorld,
+    ) -> io::Result<Self> {
         let cfg = transport::ClientConfig {
             sim,
             ..transport::ClientConfig::default()
@@ -227,7 +230,10 @@ impl NetSession {
                 self.replication.current_tick().map_or(0, |t| t.0)
             ),
             NetStatus::Disconnected(why) => {
-                log::warn!("Disconnected from {}: {why:?}", self.transport.server_addr());
+                log::warn!(
+                    "Disconnected from {}: {why:?}",
+                    self.transport.server_addr()
+                );
             }
         }
         self.logged_status = status;

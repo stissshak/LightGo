@@ -6,10 +6,10 @@
 //! interpolated positions of real remote players. That is also why they may use wall-clock
 //! time: they are a visual effect, not gameplay (gameplay uses ticks).
 
-use anyhow::Result;
-use lg_assets::primitives::{self, PlayerDims};
 use lg_math::{Quat, Transform, Vec3, Vec4};
-use lg_render::{DynamicInstance, MaterialDesc, MeshHandle, Renderer};
+use lg_render::DynamicInstance;
+
+use crate::players::PlayerMeshes;
 
 /// Center of the circle the bots walk: 7 m in front of the spawn point (the player spawns
 /// at the origin looking down -Z), in an open part of the test level.
@@ -42,53 +42,22 @@ pub fn count_from_env() -> Option<u32> {
 
 pub struct Bots {
     count: u32,
-    body: MeshHandle,
-    visor: MeshHandle,
-    /// Reused every frame, so building the instance list does not allocate.
-    instances: Vec<DynamicInstance>,
+    meshes: PlayerMeshes,
 }
 
 impl Bots {
-    /// Register the player model (body + visor) with the renderer.
-    pub fn new(renderer: &mut Renderer, count: u32, dims: PlayerDims) -> Result<Self> {
-        // Light grey body: the per-bot tint multiplies it, so it shows up as the tint color.
-        let body = renderer.add_mesh(
-            &primitives::player_model_sized(dims),
-            MaterialDesc::from_color(Vec4::new(0.85, 0.85, 0.85, 1.0)),
-        )?;
-        // Near-black visor: contrasts with every tint, so the face (facing) is obvious.
-        let visor = renderer.add_mesh(
-            &primitives::player_visor_sized(dims),
-            MaterialDesc::from_color(Vec4::new(0.02, 0.02, 0.025, 1.0)),
-        )?;
+    pub fn new(meshes: PlayerMeshes, count: u32) -> Self {
         log::info!("Demo bots: {count} walking in circles in front of the spawn point");
-        Ok(Self {
-            count,
-            body,
-            visor,
-            instances: Vec::with_capacity(2 * count as usize),
-        })
+        Self { count, meshes }
     }
 
-    /// The instances to draw at render time `time` (seconds): two per bot (body, visor),
-    /// sharing one transform.
-    pub fn instances(&mut self, time: f32) -> &[DynamicInstance] {
-        self.instances.clear();
+    /// Append the instances to draw at render time `time` (seconds): two per bot (body,
+    /// visor), sharing one transform.
+    pub fn push_instances(&self, time: f32, out: &mut Vec<DynamicInstance>) {
         for i in 0..self.count {
-            let transform = bot_pose(i, self.count, time);
             let tint = TINTS[i as usize % TINTS.len()];
-            self.instances.push(DynamicInstance {
-                mesh: self.body,
-                transform,
-                color_tint: Some(tint),
-            });
-            self.instances.push(DynamicInstance {
-                mesh: self.visor,
-                transform,
-                color_tint: None,
-            });
+            self.meshes.push(out, bot_pose(i, self.count, time), tint);
         }
-        &self.instances
     }
 }
 

@@ -1,6 +1,15 @@
 //! LightGo game client.
 //!
-//! Milestone 3: walk around the ray-traced test level in first person.
+//! Walk around the ray-traced test level in first person, offline (default) or on a
+//! dedicated server:
+//!
+//! ```sh
+//! cargo run -p client                                  # offline, local simulation
+//! cargo run -p client -- --connect 127.0.0.1:27015     # online (or LIGHTGO_CONNECT=...)
+//! ```
+//!
+//! Both modes sit behind the small [`Session`] interface (`session.rs`): this file turns
+//! window input into a `FrameInput`, asks the session for a [`View`] and draws it.
 //!
 //! Controls: click to capture the mouse, WASD to move, Space to jump, Ctrl or C to crouch,
 //! mouse to look. Escape releases the mouse; Escape again (or closing the window) quits.
@@ -18,6 +27,9 @@
 //!   vsync hides.
 //! - `LIGHTGO_DEMO_BOTS=4` spawns 4 render-only fake players walking in circles in front
 //!   of the spawn point (see `bots.rs`): a renderer test for moving objects, no networking.
+//! - `LIGHTGO_CONNECT=host:port` is the same as `--connect host:port`.
+//! - `LIGHTGO_NETSIM="latency=40,jitter=5,loss=2"` (network mode) simulates a bad network
+//!   on our socket (see `docs/learn/06-netcode.md`).
 //!
 //! The once-per-second FPS log line also says where the CPU waited (GPU fence, swapchain
 //! acquire, present). On Wayland a window that nobody can see (hidden behind others,
@@ -26,30 +38,46 @@
 
 mod bots;
 mod game;
+mod net_game;
+mod players;
+mod session;
 
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use lg_engine::FrameInput;
 use lg_math::Vec2;
 use lg_platform::{App, AppControl, InputState, KeyCode, MouseButton, Window, WindowConfig};
-use lg_render::{FrameParams, PresentModePreference, Renderer, RendererOptions, WaitStats};
+use lg_render::{
+    DynamicInstance, FrameParams, PresentModePreference, Renderer, RendererOptions, WaitStats,
+};
 
 use crate::bots::Bots;
 use crate::game::Game;
+use crate::net_game::NetGame;
+use crate::players::{PlayerMeshes, player_tint};
+use crate::session::Session;
 
 /// How long after start `LIGHTGO_SCREENSHOT` takes its picture.
 const SCREENSHOT_DELAY: Duration = Duration::from_secs(1);
-/// The level loaded at startup, relative to the workspace root.
-const DEFAULT_LEVEL: &str = "assets/levels/test_level.glb";
 
 struct Client {
+    /// `Some` = network mode: the server to play on. `None` = offline.
+    connect: Option<SocketAddr>,
     /// `None` until the platform layer gives us a window.
     renderer: Option<Renderer>,
-    game: Option<Game>,
+    /// Offline [`Game`] or online [`NetGame`].
+    session: Option<Box<dyn Session>>,
+    /// The player model, if anything needs it (network mode or demo bots).
+    player_meshes: Option<PlayerMeshes>,
     /// `LIGHTGO_DEMO_BOTS` fake players (render-only), if requested.
     bots: Option<Bots>,
+    /// Dynamic instances for this frame (reused, so building it doesn't allocate).
+    instances: Vec<DynamicInstance>,
+    /// Current window title (set only when it changes).
+    title: String,
     start: Instant,
     last_frame: Instant,
     // FPS counter, reported once per second.
@@ -70,12 +98,16 @@ struct SmokeTest {
 }
 
 impl Client {
-    fn new() -> Self {
+    fn new(connect: Option<SocketAddr>) -> Self {
         let now = Instant::now();
         Self {
+            connect,
             renderer: None,
-            game: None,
+            session: None,
+            player_meshes: None,
             bots: None,
+            instances: Vec::new(),
+            title: String::new(),
             start: now,
             last_frame: now,
             stats_since: now,
@@ -100,7 +132,7 @@ impl App for Client {
         };
         let mut renderer = Renderer::with_options(window, options)?;
         log::info!("Rendering on {}", renderer.gpu_name());
-        let level = level_path();
+        let level = lg_game::level_path();
         let scene = lg_assets::load_gltf(&level)
             .with_context(|| format!("failed to load level {}", level.display()))?;
         log::info!(
@@ -110,24 +142,24 @@ impl App for Client {
             scene.nodes.len()
         );
         renderer.load_scene(&scene)?;
-        if let Some(count) = bots::count_from_env() {
-            // Size the model like the simulation's players, so bots look as big as the
-            // collision box a real player has.
-            let cfg = lg_engine::MoveConfig::default();
-            let dims = lg_assets::primitives::PlayerDims {
-                height: cfg.stand_height,
-                half_width: cfg.half_width,
-            };
-            self.bots = Some(Bots::new(&mut renderer, count, dims)?);
+        let bot_count = bots::count_from_env();
+        if self.connect.is_some() || bot_count.is_some() {
+            self.player_meshes = Some(PlayerMeshes::new(&mut renderer)?);
         }
-        let mut game = Game::new(&scene);
+        if let (Some(count), Some(meshes)) = (bot_count, self.player_meshes) {
+            self.bots = Some(Bots::new(meshes, count));
+        }
+        let mut session: Box<dyn Session> = match self.connect {
+            Some(server) => Box::new(NetGame::connect(server, &scene)?),
+            None => Box::new(Game::new(&scene)),
+        };
         if let Some(sensitivity) = std::env::var("LIGHTGO_SENSITIVITY")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
         {
-            game.set_sensitivity(sensitivity.to_radians());
+            session.set_sensitivity(sensitivity.to_radians());
         }
-        self.game = Some(game);
+        self.session = Some(session);
         self.renderer = Some(renderer);
         log::info!("Click the window to capture the mouse; Escape releases it");
         let now = Instant::now();
@@ -175,14 +207,14 @@ impl App for Client {
         let frame_time = now - self.last_frame;
         self.last_frame = now;
 
-        let (Some(game), Some(renderer)) = (&mut self.game, &mut self.renderer) else {
+        let (Some(session), Some(renderer)) = (&mut self.session, &mut self.renderer) else {
             return Ok(AppControl::Continue);
         };
 
         // Losing the mouse (Escape, focus loss) drops anything buffered, so the view
         // doesn't jump and keys don't stay "held" while the player isn't playing.
         if self.was_captured && !captured {
-            game.clear_input();
+            session.clear_input();
         }
         self.was_captured = captured;
 
@@ -193,18 +225,23 @@ impl App for Client {
         } else {
             FrameInput::default()
         };
-        let snapshot = game.frame(&frame_input, frame_time);
-        let camera = snapshot.camera;
+        let view = session.frame(&frame_input, frame_time);
+
+        let title = session.title();
+        if title != self.title {
+            window.set_title(&title);
+            self.title = title;
+        }
 
         self.frames_since += 1;
         let elapsed = now - self.stats_since;
         if elapsed >= Duration::from_secs(1) {
-            let eye = camera.transform.translation;
+            let eye = view.camera.translation;
             let fps = f64::from(self.frames_since) / elapsed.as_secs_f64();
             let waits = renderer.take_wait_stats();
             log::info!(
-                "tick {} | {fps:.1} FPS | {} | eye ({:.2}, {:.2}, {:.2}){}",
-                game.current_tick(),
+                "{} | {fps:.1} FPS | {} | eye ({:.2}, {:.2}, {:.2}){}",
+                session.status_line(),
                 format_waits(&waits),
                 eye.x,
                 eye.y,
@@ -221,15 +258,24 @@ impl App for Client {
         }
         // Rendering (not gameplay) may use wall-clock time: it only animates visuals.
         let time = running.as_secs_f32();
-        let instances = match &mut self.bots {
-            Some(bots) => bots.instances(time),
-            None => &[],
-        };
+        self.instances.clear();
+        if let Some(bots) = &self.bots {
+            bots.push_instances(time, &mut self.instances);
+        }
+        if let Some(meshes) = &self.player_meshes {
+            for player in &view.players {
+                meshes.push(
+                    &mut self.instances,
+                    player.transform,
+                    player_tint(player.id),
+                );
+            }
+        }
         renderer.render_frame(&FrameParams {
-            camera_transform: camera.transform,
-            fov_y: camera.fov_y,
+            camera_transform: view.camera,
+            fov_y: view.fov_y,
             time,
-            instances,
+            instances: &self.instances,
         })?;
         Ok(AppControl::Continue)
     }
@@ -304,28 +350,48 @@ fn present_mode_from_env() -> PresentModePreference {
     }
 }
 
-/// `LIGHTGO_LEVEL`, or the default test level. Relative paths are tried from the current
-/// directory first, then from the workspace root (so `cargo run` works from anywhere in
-/// the repository).
-fn level_path() -> PathBuf {
-    let path = std::env::var_os("LIGHTGO_LEVEL")
-        .map_or_else(|| PathBuf::from(DEFAULT_LEVEL), PathBuf::from);
-    if path.is_relative() && !path.exists() {
-        let from_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(&path);
-        if from_root.exists() {
-            return from_root;
+/// `--connect host:port` (or `LIGHTGO_CONNECT`): the server to play on, `None` = offline.
+fn connect_from_args() -> Result<Option<SocketAddr>> {
+    let mut target = std::env::var("LIGHTGO_CONNECT")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--connect" | "-c" => target = Some(args.next().context("--connect needs host:port")?),
+            "--help" | "-h" => {
+                println!(
+                    "usage: client [--connect host:port]   (see the docs at the top of main.rs)"
+                );
+                std::process::exit(0);
+            }
+            other => bail!("unknown argument '{other}' (try --help)"),
         }
     }
-    path
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    // `to_socket_addrs` also resolves names like `localhost:27015`. Without a port, use
+    // the default one.
+    let with_port = if target.contains(':') {
+        target.clone()
+    } else {
+        format!("{target}:{}", lg_game::DEFAULT_PORT)
+    };
+    let addr = with_port
+        .to_socket_addrs()
+        .with_context(|| format!("cannot resolve server address '{target}'"))?
+        .next()
+        .with_context(|| format!("'{target}' resolved to no address"))?;
+    Ok(Some(addr))
 }
 
 fn main() -> Result<()> {
     lg_core::log_init::init();
+    let connect = connect_from_args()?;
     let config = WindowConfig {
         title: "LightGo".to_owned(),
         ..WindowConfig::default()
     };
-    lg_platform::run(config, Client::new())
+    lg_platform::run(config, Client::new(connect))
 }

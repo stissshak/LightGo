@@ -86,7 +86,10 @@ mod tests {
         for (i, &(p, yaw)) in spots.iter().enumerate() {
             assert!(is_free(p, &world, &cfg), "slot {i} at {p}");
             let facing = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
-            assert!(facing.dot(-p.normalize()) > 0.999, "slot {i} faces {facing}");
+            assert!(
+                facing.dot(-p.normalize()) > 0.999,
+                "slot {i} faces {facing}"
+            );
             for (j, &(q, _)) in spots.iter().enumerate().skip(i + 1) {
                 // Two player boxes (0.8 m wide) must not overlap.
                 assert!(p.distance(q) > 2.0 * cfg.half_width, "slots {i} {j}");
