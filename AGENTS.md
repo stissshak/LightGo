@@ -197,6 +197,16 @@ and online client build `(collision, volumes)` with `lg_game::level_simulation` 
 `LIGHTGO_LEVEL` (glTF or scene file). `teleport_seq` is replicated (protocol `0x4C470003`):
 remote interpolation snaps on change. Demo: `scenes/arena_demo.json`; online test
 `crates/lg_game/tests/arena.rs`.
+Pickups (`lg_engine::pickup`, `docs/learn/16` section 6): `Pickup { kind: Health | Armor |
+Ammo | Weapon, respawn_secs, radius }` on a `Transform` entity (no mesh; the client draws
+items). Server-only rules in `lg_game::pickups` (after combat; lowest player id wins a
+tie); `lg_game::level_pickups` numbers items in entity order on both sides. Snapshots
+carry an availability bitset (`ItemStates`, <= 64 items, sent only when it changed vs.
+the baseline) + `Pickup { item, player }` events; own combat has armor, reserve ammo and
+owned weapons (protocol `0x4C470004`). Not predicted; ammo/weapon grants are replayed on
+the client's weapon prediction (no corrections). Players spawn with `Loadout::default()`
+(rifle only; server and client must agree: `set_loadout`). Health cap 100 (overheal 200,
+-1/s), armor cap 100 absorbing 2/3. Online test `crates/lg_game/tests/pickups.rs`.
 
 **Add a shader:** put `name.<stage>` (`.comp`, `.vert`, `.frag`, `.rgen`, ...) in
 `shaders/`; `crates/lg_render/build.rs` compiles every stage file with `glslc
