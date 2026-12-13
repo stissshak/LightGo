@@ -235,6 +235,19 @@ pub fn draw_wireframe(
     }
 }
 
+/// How much of the scene "focus" (F) should frame around light `e`: half its range for
+/// point and spot lights, 2 m for a directional light; `None` if `e` is not a light.
+#[must_use]
+pub fn focus_radius(world: &World, e: lg_ecs::Entity) -> Option<f32> {
+    if let Some(p) = world.get::<PointLight>(e) {
+        return Some((p.range * 0.5).max(1.0));
+    }
+    if let Some(s) = world.get::<SpotLight>(e) {
+        return Some((s.range * 0.5).max(1.0));
+    }
+    world.get::<DirectionalLight>(e).map(|_| 2.0)
+}
+
 /// A `spawn` for a new light of `kind` at `position`, named like the kind ("Point Light",
 /// "Point Light_2"...). Directional lights look down at 50 degrees; spot lights straight
 /// down.

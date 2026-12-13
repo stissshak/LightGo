@@ -63,7 +63,9 @@ is validated (types, ranges, read-only fields) and undoable with `undo`; errors 
 fix the call. Positions are meters, +Y up; rotations accept {\"yaw_pitch_roll_deg\": [y, p, r]}. \
 In the game client, level pieces are entities with Transform, StaticMesh {mesh: name} (`status` \
 lists the mesh names), BoxCollider (local box; player collision follows it) and optional \
-MaterialOverride {base_color: [r, g, b, a] linear} to recolor one piece.";
+MaterialOverride {base_color: [r, g, b, a] linear} to recolor one piece. Lights are entities \
+with Transform + DirectionalLight / PointLight / SpotLight (they shine along the entity's -Z); \
+the Environment resource holds sky colors, ambient light and exposure.";
 
 /// Default time to wait for a live reply.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);

@@ -1,5 +1,9 @@
 # 05: Scenes and shadows (Milestone 3: a glTF level with ray traced sun shadows)
 
+> Since milestone "lights" the single hard-coded sun is a `DirectionalLight` entity among
+> any number of point/spot lights, with soft shadows: see `12-lights.md`. The shadow ray
+> explained here is what every light uses.
+
 Milestone 2 traced one hard-coded triangle. Milestone 3 loads a real level from a glTF
 file, puts every mesh into the ray tracing structures once, and shades each pixel with a
 sun (including a **shadow ray**) and a sky. The camera now comes from the caller every
@@ -18,8 +22,8 @@ Code map:
 | `crates/lg_render/src/dynamic.rs` | dynamic instances: `MeshHandle`, `DynamicInstance`, per-frame TLAS + instance data (section 6) |
 | `crates/lg_assets/src/primitives.rs` | the code-generated stand-in player model (body + visor) |
 | `apps/client/src/bots.rs` | `LIGHTGO_DEMO_BOTS=N`: render-only fake players walking in circles |
-| `crates/lg_render/src/renderer.rs` | `Renderer::load_scene`, `render_frame(&FrameParams)`, camera matrices, sun constants |
-| `crates/lg_render/src/trace_pass.rs` | descriptor bindings 0-4, push constants (camera, sun, exposure) |
+| `crates/lg_render/src/renderer.rs` | `Renderer::load_scene`, `render_frame(&FrameParams)`, camera matrices (lights: see 12-lights.md) |
+| `crates/lg_render/src/trace_pass.rs` | descriptor bindings 0-5, push constants (camera, viewport size, time) |
 | `shaders/rt_scene.comp` | primary ray, vertex fetch via buffer references, Lambert + shadow ray, sky, tonemap |
 | `apps/client/src/main.rs` | loads the level, slowly orbiting showcase camera |
 

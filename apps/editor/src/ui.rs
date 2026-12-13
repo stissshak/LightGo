@@ -189,7 +189,9 @@ impl EditorUi {
                 .focus((b.min + b.max) * 0.5, (b.max - b.min).length() * 0.5),
             None => {
                 if let Some(t) = world.get::<Transform>(e) {
-                    self.camera.focus(t.translation, 1.0);
+                    // A light: frame its reach (half of it: the bright part).
+                    let radius = lights::focus_radius(world, e).unwrap_or(1.0);
+                    self.camera.focus(t.translation, radius);
                 }
             }
         }
