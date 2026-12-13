@@ -119,6 +119,7 @@ impl Session for Game {
             camera: camera.transform,
             fov_y: camera.fov_y,
             players: Vec::new(),
+            effects: Vec::new(),
         }
     }
 

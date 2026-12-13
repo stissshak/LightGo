@@ -131,6 +131,18 @@ pub fn player_visor() -> MeshAsset {
     player_visor_sized(PlayerDims::default())
 }
 
+/// A unit cube centered on the origin (-0.5..0.5 on every axis).
+///
+/// The all-purpose effect mesh (milestone 6): scale and rotate it per instance into a
+/// rocket (small cube), a tracer (long thin box from the muzzle to the impact) or an
+/// explosion flash (a growing cube). One mesh, one BLAS, any number of instances.
+#[must_use]
+pub fn unit_cube() -> MeshAsset {
+    let mut mesh = MeshBuilder::default();
+    mesh.add_box(Vec3::splat(-0.5), Vec3::splat(0.5));
+    mesh.finish("unit_cube")
+}
+
 /// Accumulates boxes into one indexed triangle list.
 #[derive(Default)]
 struct MeshBuilder {
@@ -265,6 +277,14 @@ mod tests {
         for (p, n) in mesh.positions.iter().zip(&mesh.normals) {
             assert!((*p - center).dot(*n) > 0.0);
         }
+    }
+
+    #[test]
+    fn unit_cube_is_unit() {
+        let c = unit_cube();
+        assert_ccw_outward(&c);
+        assert_eq!(c.local_aabb.min, Vec3::splat(-0.5));
+        assert_eq!(c.local_aabb.max, Vec3::splat(0.5));
     }
 
     #[test]
