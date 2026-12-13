@@ -8,5 +8,5 @@ Status: early development (milestone 2: a ray traced triangle).
 cargo run -p client
 ```
 
-Requirements: Rust 1.85+, a Vulkan 1.3 GPU with ray tracing (RTX 20+, RX 6000+, Arc), the
+Requirements: Rust 1.87+, a Vulkan 1.3 GPU with ray tracing (RTX 20+, RX 6000+, Arc), the
 Vulkan validation layers and `glslc` for shader development.
