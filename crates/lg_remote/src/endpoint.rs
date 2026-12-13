@@ -40,7 +40,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
-use lg_command::History;
+use lg_command::{Command, History};
 use lg_core::log_capture::{self, Level, LogQuery};
 use lg_ecs::World;
 use lg_engine::CurrentTick;
@@ -197,6 +197,28 @@ pub trait RemoteHost {
     fn step(&mut self, _world: &mut World, _ticks: u32) -> Result<Value, RemoteError> {
         Err(RemoteError::unsupported("step"))
     }
+
+    /// Gate *before* a command runs. Return an error to refuse it without touching the
+    /// world, e.g. a client in online play refuses everything that
+    /// [`changes_world`](lg_command::Command::changes_world): its world mirrors the
+    /// server's, so local edits would be meaningless (and overwritten).
+    ///
+    /// # Errors
+    /// Never by default (everything is allowed).
+    fn check_command(&mut self, _command: &Command) -> Result<(), RemoteError> {
+        Ok(())
+    }
+
+    /// Check the world *after* a mutating command (not after queries, undo or redo).
+    /// Return `Err(reason)` to have the command rolled back and the caller told why
+    /// (error kind `rejected`). For rules the command layer cannot know, e.g. "a
+    /// `StaticMesh` must name a mesh the renderer has loaded".
+    ///
+    /// # Errors
+    /// Never by default.
+    fn validate_world(&mut self, _world: &World) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// A host with no hooks: commands, status and logs only.
@@ -346,9 +368,17 @@ impl RemoteEndpoint {
                         "execute needs params.command, e.g. {\"command\": {\"op\": \"list_entities\"}}",
                     ));
                 };
+                // Parse once up front for the host's gate. A command that does not even
+                // parse goes on to `execute_value_checked`, which produces the detailed
+                // error message.
+                if let Ok(cmd) = serde_json::from_value::<Command>(command.clone()) {
+                    if let Err(e) = host.check_command(&cmd) {
+                        return reply.err(e);
+                    }
+                }
                 let result = self
                     .history
-                    .execute_value(world, command)
+                    .execute_value_checked(world, command, &mut |w| host.validate_world(w))
                     .map_err(|e| RemoteError::new(e.kind(), e.to_string()));
                 // The events are for a local editor; nobody drains them here, so don't let
                 // them pile up.

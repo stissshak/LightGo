@@ -69,6 +69,13 @@ pub enum CommandError {
     },
     /// A scene file path outside the allowed folders (see `scene::ScenePaths`).
     PathNotAllowed(String),
+    /// The command was valid for the world's *types*, but the app hosting the world
+    /// refused the result (e.g. a `StaticMesh` naming a mesh the renderer never loaded).
+    /// It was rolled back. See [`History::execute_checked`](crate::History::execute_checked).
+    Rejected {
+        op: &'static str,
+        reason: String,
+    },
 }
 
 impl CommandError {
@@ -95,6 +102,7 @@ impl CommandError {
             CommandError::UnknownResource(_) => "unknown_resource",
             CommandError::ResourceMissing { .. } => "resource_missing",
             CommandError::PathNotAllowed(_) => "path_not_allowed",
+            CommandError::Rejected { .. } => "rejected",
         }
     }
 
@@ -161,6 +169,9 @@ impl fmt::Display for CommandError {
             CommandError::InvalidFilter(msg) => write!(f, "invalid filter: {msg}"),
             CommandError::UnknownResource(e) => write!(f, "{e}"),
             CommandError::PathNotAllowed(msg) => write!(f, "path not allowed: {msg}"),
+            CommandError::Rejected { op, reason } => {
+                write!(f, "{op} was rolled back: {reason}")
+            }
             CommandError::ResourceMissing { resource } => write!(
                 f,
                 "resource `{resource}` is registered but this world has none (the app has not \

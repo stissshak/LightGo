@@ -46,11 +46,52 @@ impl History {
     /// # Errors
     /// If the command fails (then the world and the history are unchanged).
     pub fn execute(&mut self, world: &mut World, cmd: &Command) -> Result<Response, CommandError> {
+        self.execute_checked(world, cmd, &mut |_| Ok(()))
+    }
+
+    /// Like [`History::execute`], plus an app-specific check of the *result*.
+    ///
+    /// The command layer only knows types: it accepts any string for a `StaticMesh`'s mesh
+    /// name, because which meshes exist is the renderer's business. So the app passes
+    /// `check`, which looks at the world *after* a mutation; if it returns `Err(reason)`
+    /// the mutation is reverted (with its own inverse, the same one undo would use) and
+    /// the call fails with [`CommandError::Rejected`]. The history is left exactly as
+    /// before (the redo stack too), so a rejected edit leaves no trace.
+    ///
+    /// `check` is not called for queries, nor for `undo`/`redo`: those restore states
+    /// that were already accepted.
+    ///
+    /// # Errors
+    /// If the command fails or `check` rejects it (then the world and history are
+    /// unchanged).
+    pub fn execute_checked(
+        &mut self,
+        world: &mut World,
+        cmd: &Command,
+        check: &mut dyn FnMut(&World) -> Result<(), String>,
+    ) -> Result<Response, CommandError> {
         match cmd {
             Command::Undo => self.undo(world),
             Command::Redo => self.redo(world),
             _ => {
                 let applied = apply(world, cmd)?;
+                if let Some(inverse) = &applied.inverse {
+                    if let Err(reason) = check(world) {
+                        // Put the world back. The inverse of a just-applied command always
+                        // applies (it is computed from the state it restores); if it did
+                        // not, we still report the rejection, plus that failure.
+                        return Err(match apply(world, inverse) {
+                            Ok(_) => CommandError::Rejected {
+                                op: cmd.op(),
+                                reason,
+                            },
+                            Err(e) => CommandError::Rejected {
+                                op: cmd.op(),
+                                reason: format!("{reason} (and the rollback failed: {e})"),
+                            },
+                        });
+                    }
+                }
                 if let Some(revert) = applied.inverse {
                     self.undo.push(Step {
                         op: cmd.op(),
@@ -97,9 +138,22 @@ impl History {
         world: &mut World,
         json: &serde_json::Value,
     ) -> Result<serde_json::Value, CommandError> {
+        self.execute_value_checked(world, json, &mut |_| Ok(()))
+    }
+
+    /// [`History::execute_value`] with a result check (see [`History::execute_checked`]).
+    ///
+    /// # Errors
+    /// If the JSON is not a valid command, the command fails, or `check` rejects it.
+    pub fn execute_value_checked(
+        &mut self,
+        world: &mut World,
+        json: &serde_json::Value,
+        check: &mut dyn FnMut(&World) -> Result<(), String>,
+    ) -> Result<serde_json::Value, CommandError> {
         let cmd: Command =
             Command::deserialize(json).map_err(|e| CommandError::InvalidCommand(e.to_string()))?;
-        let mut response = self.execute(world, &cmd)?;
+        let mut response = self.execute_checked(world, &cmd, check)?;
         add_euler_helpers(world, &cmd, &mut response);
         // Serializing our own types cannot fail (no non-string map keys, no I/O).
         Ok(serde_json::to_value(&response).unwrap_or(serde_json::Value::Null))
