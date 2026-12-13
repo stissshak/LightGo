@@ -102,8 +102,8 @@ impl LocalHost {
         let own = make_session(0);
         // Bots aim worse and turn slower than the test bot defaults, so a human can win.
         let bot_cfg = BotConfig {
-            aim_error: 0.06,
-            max_turn: 0.05,
+            aim_error: 0.12,
+            max_turn: 0.03,
             ..BotConfig::default()
         };
         let max_bots = u32::try_from(MAX_PLAYERS - 1).unwrap_or(u32::MAX);
