@@ -897,6 +897,7 @@ dependencies = [
  "lg_core",
  "lg_ecs",
  "lg_math",
+ "lg_reflect",
  "libm",
  "log",
 ]

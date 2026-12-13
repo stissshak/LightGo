@@ -158,7 +158,8 @@ impl MoveConfig {
 
 /// Everything that persists between movement ticks for one player. This (plus the input)
 /// is what client and server must agree on; it will be part of the network snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, lg_reflect::Reflect)]
+#[reflect(default)]
 pub struct MoveState {
     /// Feet: bottom center of the player box.
     pub position: Vec3,

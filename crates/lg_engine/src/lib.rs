@@ -12,6 +12,7 @@
 //!   simulation code.
 //! - [`movement`]: a deterministic, pure Quake/Source-style character controller.
 //! - [`player`]: ECS glue that runs `movement::step` for every player each tick.
+//! - [`reflect`]: registers the engine's components for reflection (editor / LLM API).
 //! - [`demo`]: the scripted scene shared by the `sim_demo` example and the golden test.
 //!
 //! This crate must never depend on `lg_render` or `lg_platform`: the dedicated server is
@@ -24,6 +25,7 @@ pub mod input_mapping;
 pub mod interp;
 pub mod movement;
 pub mod player;
+pub mod reflect;
 pub mod sim_math;
 
 pub use app::{App, AppExit, CurrentTick, FixedDt, FrameAlpha, FrameDt, FrameTicks, Plugin, Stage};
