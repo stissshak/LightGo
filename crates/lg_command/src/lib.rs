@@ -19,6 +19,7 @@
 //! - [`scene`]: JSON scene files with a version field; loading = a batch of spawns.
 //!   [`ScenePaths`] confines file access by tools to allowed project folders.
 //! - [`schema`]: JSON Schema of every command (tool input schemas for the MCP server).
+//! - [`catalog`]: every registered type with its schema and example values (read-only).
 //! - [`History::execute_value`]: the JSON-in/JSON-out entry point used by tools.
 //!
 //! Component types come from the world's [`TypeRegistry`](lg_reflect::TypeRegistry)
@@ -32,6 +33,7 @@
 //! Walkthrough: `docs/learn/09-reflection-and-commands.md`. Try it:
 //! `cargo run -p lg_command --example cli`.
 
+pub mod catalog;
 mod command;
 mod error;
 mod event;
