@@ -1,0 +1,17 @@
+[package]
+name = "lg_engine"
+description = "LightGo engine core: App, fixed-timestep game loop, interpolation, player input and deterministic movement."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# IMPORTANT: no lg_render / lg_platform here. The dedicated server builds this crate
+# headless; window/render integration will come later behind an optional feature.
+[dependencies]
+lg_core.workspace = true
+lg_math.workspace = true
+lg_ecs.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

@@ -689,6 +689,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lg_engine"
+version = "0.1.0"
+dependencies = [
+ "lg_core",
+ "lg_ecs",
+ "lg_math",
+ "log",
+]
+
+[[package]]
 name = "lg_math"
 version = "0.1.0"
 dependencies = [
