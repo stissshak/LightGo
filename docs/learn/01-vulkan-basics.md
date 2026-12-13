@@ -1,5 +1,10 @@
 # 01: Vulkan basics (Milestone 1: clearing the window)
 
+> **Since Milestone 2** the frame no longer clears with dynamic rendering: it is ray traced
+> in a compute shader and blitted to the swapchain (`record_clear` is gone). Everything
+> below about instances, devices, swapchains, sync and frames in flight still holds; the
+> new frame flow is described in `03-ray-tracing-basics.md`.
+
 Milestone 1 draws nothing but a color, yet it builds almost every Vulkan object the
 engine will ever need. This page explains what each one is and why it exists, pointing at
 the code that creates it.
