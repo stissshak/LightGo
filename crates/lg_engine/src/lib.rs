@@ -6,8 +6,13 @@
 //! - [`interp`]: `PreviousTransform` + [`RenderSnapshot`]: how a 64 Hz simulation is drawn
 //!   smoothly at 144 fps.
 //! - [`input`]: [`PlayerInput`], the per-tick command a client sends to the server.
+//! - [`input_mapping`]: [`InputMapper`], turns per-frame keyboard/mouse data
+//!   ([`FrameInput`]) into exactly one `PlayerInput` per tick.
+//! - [`sim_math`]: deterministic (libm-based) float helpers; the only trig allowed in
+//!   simulation code.
 //! - [`movement`]: a deterministic, pure Quake/Source-style character controller.
 //! - [`player`]: ECS glue that runs `movement::step` for every player each tick.
+//! - [`demo`]: the scripted scene shared by the `sim_demo` example and the golden test.
 //!
 //! This crate must never depend on `lg_render` or `lg_platform`: the dedicated server is
 //! headless and links it too. See `docs/learn/04-game-loop-and-movement.md`.
@@ -15,13 +20,15 @@
 pub mod app;
 pub mod demo;
 pub mod input;
+pub mod input_mapping;
 pub mod interp;
 pub mod movement;
 pub mod player;
 pub mod sim_math;
 
-pub use app::{App, AppExit, CurrentTick, FixedDt, FrameAlpha, FrameDt, Plugin, Stage};
+pub use app::{App, AppExit, CurrentTick, FixedDt, FrameAlpha, FrameDt, FrameTicks, Plugin, Stage};
 pub use input::{Buttons, InputDecodeError, PlayerInput};
+pub use input_mapping::{FrameInput, InputMapper};
 pub use interp::{Camera, CameraSnapshot, PreviousTransform, RenderObject, RenderSnapshot};
 pub use movement::{
     Aabb, AabbWorld, CollisionWorld, HalfSpace, MoveConfig, MoveState, SweepHit, step,
