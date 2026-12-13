@@ -912,11 +912,15 @@ dependencies = [
 name = "lg_game"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "lg_assets",
+ "lg_command",
  "lg_core",
+ "lg_ecs",
  "lg_engine",
  "lg_math",
  "lg_net",
+ "lg_reflect",
  "log",
 ]
 

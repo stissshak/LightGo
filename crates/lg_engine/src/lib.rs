@@ -39,8 +39,8 @@ pub use input::{Buttons, InputDecodeError, PlayerInput};
 pub use input_mapping::{FrameInput, InputMapper};
 pub use interp::{Camera, CameraSnapshot, PreviousTransform, RenderObject, RenderSnapshot};
 pub use level::{
-    BoxCollider, LevelCollision, MaterialOverride, StaticMesh, level_collision_system,
-    sync_level_collision,
+    BoxCollider, LevelCollision, MaterialOverride, StaticMesh, collision_boxes,
+    level_collision_system, sync_level_collision,
 };
 pub use movement::{
     Aabb, AabbWorld, CollisionWorld, HalfSpace, MoveConfig, MoveState, SweepHit, step,
