@@ -60,6 +60,14 @@ pub struct Device {
     pub graphics_queue: vk::Queue,
     pub present_queue: vk::Queue,
     pub name: String,
+    /// Function pointers for `VK_KHR_acceleration_structure` (extension functions are not
+    /// part of `ash::Device`; they are loaded separately with `vkGetDeviceProcAddr`).
+    pub accel: khr::acceleration_structure::Device,
+    /// `minAccelerationStructureScratchOffsetAlignment`: the GPU address of every scratch
+    /// buffer handed to an acceleration structure build must be a multiple of this.
+    pub min_scratch_alignment: u64,
+    /// General hardware limits (max push constant size, max image size, ...).
+    pub limits: vk::PhysicalDeviceLimits,
 }
 
 impl Device {
@@ -127,6 +135,18 @@ impl Device {
             )
         };
 
+        let accel = khr::acceleration_structure::Device::new(ash_instance, &device);
+
+        // Extension properties (limits) are queried like features: chain a struct and let
+        // the driver fill it in.
+        let mut accel_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut accel_props);
+        // SAFETY: valid physical device; the chained struct lives until after the call.
+        unsafe { ash_instance.get_physical_device_properties2(physical, &mut props2) };
+        let limits = props2.properties.limits;
+        let min_scratch_alignment =
+            u64::from(accel_props.min_acceleration_structure_scratch_offset_alignment);
+
         log::info!(
             "Logical device created on {name} (graphics family {}, present family {})",
             families.graphics,
@@ -139,6 +159,9 @@ impl Device {
             graphics_queue,
             present_queue,
             name,
+            accel,
+            min_scratch_alignment,
+            limits,
         })
     }
 }

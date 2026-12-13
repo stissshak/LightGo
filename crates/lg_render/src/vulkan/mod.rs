@@ -6,8 +6,11 @@
 //! [`crate::Renderer`] struct declares its fields in exactly that order, because Rust drops
 //! struct fields top to bottom.
 
+pub mod accel;
 pub mod device;
 pub mod frame;
 pub mod instance;
+pub mod memory;
+pub mod shader;
 pub mod surface;
 pub mod swapchain;

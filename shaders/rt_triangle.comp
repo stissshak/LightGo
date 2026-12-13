@@ -1,0 +1,88 @@
+// Milestone 2: ray traced triangle.
+//
+// One compute shader invocation per pixel. Each one builds a camera ray, asks the ray
+// tracing hardware (via GL_EXT_ray_query) for the closest hit in the TLAS, and writes a
+// color: barycentric coordinates on a hit, a sky gradient on a miss.
+//
+// Ray *queries* let any shader stage trace rays inline, as a loop. The alternative, a ray
+// tracing *pipeline*, needs dedicated shader stages (raygen/closest-hit/miss) and a shader
+// binding table. See docs/learn/03-ray-tracing-basics.md for why we start with queries.
+#version 460
+#extension GL_EXT_ray_query : require
+
+// 8x8 = 64 invocations per workgroup: a multiple of the 32-wide NVIDIA warp (and the
+// 64-wide AMD wave), in a square tile so neighbouring rays (similar paths) run together.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Binding 0: the scene's top-level acceleration structure.
+layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+// Binding 1: the image we write the final color into. rgba16f = R16G16B16A16_SFLOAT on
+// the Rust side (must match). `writeonly`: we never read it back in the shader.
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_output;
+
+// Push constants: a small block of data written straight into the command buffer
+// (no buffer needed). Layout must match `TracePushConstants` in Rust.
+layout(push_constant) uniform PushConstants {
+    mat4 inv_view;  // camera space -> world space (the camera's own transform)
+    mat4 inv_proj;  // clip space -> camera space
+    float time;     // seconds since start
+} pc;
+
+vec3 sky(vec3 dir) {
+    // Blend from a warm horizon to a blue zenith based on how far up the ray points.
+    float t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 horizon = vec3(0.85, 0.80, 0.70);
+    vec3 zenith = vec3(0.20, 0.40, 0.85);
+    return mix(horizon, zenith, t);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(u_output);
+    // The dispatch is rounded up to whole 8x8 groups: skip invocations past the edge.
+    if (pixel.x >= size.x || pixel.y >= size.y) {
+        return;
+    }
+
+    // Pixel center -> normalized device coordinates (-1..1). In Vulkan, NDC y = -1 is
+    // the *top* of the screen, matching pixel row 0 (the projection matrix flips y).
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    vec2 ndc = uv * 2.0 - 1.0;
+
+    // Unproject: a point on the far plane in camera space, then to world space.
+    vec3 origin = (pc.inv_view * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+    vec4 target = pc.inv_proj * vec4(ndc, 1.0, 1.0);
+    vec3 dir_camera = normalize(target.xyz / target.w);
+    vec3 dir = normalize((pc.inv_view * vec4(dir_camera, 0.0)).xyz);
+
+    rayQueryEXT query;
+    rayQueryInitializeEXT(
+        query,
+        u_tlas,
+        gl_RayFlagsOpaqueEXT,  // treat everything as opaque: no candidate filtering needed
+        0xFF,                  // cull mask: ANDed with each instance's mask
+        origin,
+        0.001,                 // t_min: ignore hits right at the origin
+        dir,
+        1000.0);               // t_max: ignore hits further than this
+
+    // Traversal runs while Proceed returns true, stopping at *candidate* hits that need a
+    // decision (non-opaque triangles, procedural boxes). With only opaque geometry the
+    // hardware commits hits itself, so the loop body has nothing to do.
+    while (rayQueryProceedEXT(query)) {
+    }
+
+    vec3 color;
+    if (rayQueryGetIntersectionTypeEXT(query, true) ==
+        gl_RayQueryCommittedIntersectionTriangleEXT) {
+        // Barycentrics (b1, b2) of the hit; the first vertex's weight is 1 - b1 - b2.
+        // Mapping the three weights to RGB paints each corner pure red/green/blue.
+        vec2 b = rayQueryGetIntersectionBarycentricsEXT(query, true);
+        color = vec3(1.0 - b.x - b.y, b.x, b.y);
+    } else {
+        color = sky(dir);
+    }
+
+    // Values are *linear* color; the blit to the sRGB swapchain image encodes them.
+    imageStore(u_output, pixel, vec4(color, 1.0));
+}

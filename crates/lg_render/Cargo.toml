@@ -8,12 +8,15 @@ license.workspace = true
 [dependencies]
 lg_core.workspace = true
 lg_platform.workspace = true
+lg_math.workspace = true
 ash.workspace = true
 ash-window.workspace = true
 raw-window-handle.workspace = true
 log.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
+gpu-allocator.workspace = true
+image.workspace = true
 
 [lints]
 workspace = true

@@ -26,6 +26,10 @@ log = "0.4"
 env_logger = "0.11"
 thiserror = "2"
 anyhow = "1"
+# GPU memory allocator (sub-allocates big VkDeviceMemory blocks). 0.28 is built on ash 0.38.
+gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
+# Only used to write PNG screenshots.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
