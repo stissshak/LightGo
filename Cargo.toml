@@ -15,6 +15,7 @@ lg_math = { path = "crates/lg_math" }
 lg_assets = { path = "crates/lg_assets" }
 lg_ecs = { path = "crates/lg_ecs" }
 lg_engine = { path = "crates/lg_engine" }
+lg_game = { path = "crates/lg_game" }
 lg_net = { path = "crates/lg_net" }
 lg_platform = { path = "crates/lg_platform" }
 lg_render = { path = "crates/lg_render" }
@@ -41,6 +42,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
 # Only used by apps/levelgen to write the glTF JSON chunk.
 serde_json = "1"
+# Ctrl+C / SIGTERM handler for the dedicated server (clean shutdown: send disconnects).
+ctrlc = { version = "3.4", features = ["termination"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

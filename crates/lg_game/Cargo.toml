@@ -1,0 +1,20 @@
+[package]
+name = "lg_game"
+description = "LightGo game rules shared by the dedicated server and the client: level collision, spawn points, and the per-tick server/client network loops."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# IMPORTANT: no lg_render / lg_platform here. The dedicated server links this crate and must
+# stay headless (check with `cargo tree -p server`).
+[dependencies]
+lg_core.workspace = true
+lg_math.workspace = true
+lg_assets.workspace = true
+lg_engine.workspace = true
+lg_net.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true
