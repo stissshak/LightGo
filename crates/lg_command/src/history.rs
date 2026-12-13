@@ -183,6 +183,31 @@ impl History {
         }
     }
 
+    /// Abort the gesture in progress: revert the open merge step (the world goes back to
+    /// the value from before the drag) and drop it, so it leaves no undo entry. Nothing
+    /// happens if no step is open. The editor calls it when Escape is pressed mid-drag.
+    ///
+    /// Why not just `undo`? Undo would push the drag onto the *redo* stack, so Ctrl+Y
+    /// would bring back a drag the user explicitly cancelled. (The redo stack the drag's
+    /// first frame cleared stays cleared: any edit clears it, cancelled or not.)
+    ///
+    /// Returns whether a step was cancelled.
+    ///
+    /// # Errors
+    /// If the revert fails (game code removed the entity mid-drag); the step is dropped
+    /// anyway, like [`History::undo`] does.
+    pub fn cancel_merge(&mut self, world: &mut World) -> Result<bool, CommandError> {
+        if !self.is_merging() {
+            return Ok(false);
+        }
+        let Some(step) = self.undo.pop() else {
+            return Ok(false);
+        };
+        let applied = apply(world, &step.revert)?;
+        self.events.extend(applied.events);
+        Ok(true)
+    }
+
     /// Is the newest undo step still open for merging (a drag in progress)?
     #[must_use]
     pub fn is_merging(&self) -> bool {
