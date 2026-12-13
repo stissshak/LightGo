@@ -13,6 +13,7 @@
 //! headless and links it too. See `docs/learn/04-game-loop-and-movement.md`.
 
 pub mod app;
+pub mod demo;
 pub mod input;
 pub mod interp;
 pub mod movement;

@@ -16,59 +16,16 @@
 
 use std::time::Duration;
 
-use lg_core::Tick;
 use lg_ecs::World;
-use lg_engine::movement::{Aabb, AabbWorld, MoveConfig, MoveState};
+use lg_engine::movement::{MoveConfig, MoveState};
 use lg_engine::{
     App, AppExit, CurrentInput, CurrentTick, MovementPlugin, Player, SharedCollision, Stage,
     spawn_player,
 };
-use lg_math::{Vec2, Vec3};
 
-const HZ: u32 = 64;
-const TICKS: u32 = 5 * HZ;
-
-/// A closed room: floor at y = 0, walls 4 m high, inner area x in [-3, 8], z in [-12, 10].
-fn box_room() -> AabbWorld {
-    let mut w = AabbWorld::with_ground(0.0);
-    let (x0, x1, z0, z1, h, t) = (-3.0, 8.0, -12.0, 10.0, 4.0, 1.0);
-    w.add_box(Aabb::new(
-        Vec3::new(x0 - t, 0.0, z0 - t),
-        Vec3::new(x0, h, z1 + t),
-    )); // west
-    w.add_box(Aabb::new(
-        Vec3::new(x1, 0.0, z0 - t),
-        Vec3::new(x1 + t, h, z1 + t),
-    )); // east
-    w.add_box(Aabb::new(Vec3::new(x0, 0.0, z0 - t), Vec3::new(x1, h, z0))); // north (far)
-    w.add_box(Aabb::new(Vec3::new(x0, 0.0, z1), Vec3::new(x1, h, z1 + t))); // south
-    w
-}
-
-/// The scripted "player". A real client would sample the keyboard/mouse here instead.
-/// Note it only depends on the tick number, so the run is fully reproducible.
-fn scripted_input(tick: Tick) -> lg_engine::PlayerInput {
-    let t = tick.0;
-    let mut input = lg_engine::PlayerInput {
-        tick,
-        ..Default::default()
-    };
-    match t {
-        0..64 => input.move_axis = Vec2::new(0.0, 1.0),
-        64..224 => {
-            // Air strafing: hold strafe-right, keep turning right, re-jump on landing.
-            // Turning keeps the wish direction nearly perpendicular to the velocity, so the
-            // air acceleration keeps adding speed (see docs/learn/04).
-            input.move_axis = Vec2::new(1.0, 0.0);
-            input.look_delta = Vec2::new(-0.03, 0.0); // + yaw = turn left, so - = right
-            // Pressing on every other tick = a fresh press within 1 tick of landing.
-            input.jump = t.is_multiple_of(2);
-        }
-        _ => input.move_axis = Vec2::new(1.0, 1.0),
-    }
-    // Simulate exactly what would arrive over the network.
-    input.quantized()
-}
+// The room and the input script live in `lg_engine::demo`, so the golden-value test can
+// run exactly the same scene (see `demo::tests::golden_demo_final_position`).
+use lg_engine::demo::{HZ, SPAWN, TICKS, box_room, scripted_input};
 
 fn input_system(world: &mut World) {
     let tick = world.resource::<CurrentTick>().unwrap().0;
@@ -118,7 +75,7 @@ fn main() {
     app.add_system(Stage::FixedUpdate, input_system);
     app.add_plugin(MovementPlugin);
     app.add_system(Stage::FixedUpdate, report_system);
-    spawn_player(app.world_mut(), 1, Vec3::new(0.0, 0.0, 8.0), &cfg);
+    spawn_player(app.world_mut(), 1, SPAWN, &cfg);
 
     if realtime {
         app.run_headless(HZ);

@@ -57,6 +57,28 @@ impl Aabb {
     pub fn from_center_half(center: Vec3, half: Vec3) -> Self {
         Self::new(center - half, center + half)
     }
+
+    /// True if both corners are finite (no NaN / infinity). Level data from files can be
+    /// broken; a NaN box would make every sweep comparison false and act like a ghost wall.
+    #[must_use]
+    pub fn is_finite(&self) -> bool {
+        self.min.is_finite() && self.max.is_finite()
+    }
+}
+
+/// `(min, max)` corners, e.g. what an asset loader reports per mesh node. Corners may be in
+/// any order ([`Aabb::new`] sorts them).
+impl From<(Vec3, Vec3)> for Aabb {
+    fn from((a, b): (Vec3, Vec3)) -> Self {
+        Self::new(a, b)
+    }
+}
+
+/// `[min, max]` corners.
+impl From<[Vec3; 2]> for Aabb {
+    fn from([a, b]: [Vec3; 2]) -> Self {
+        Self::new(a, b)
+    }
 }
 
 /// An infinite solid half-space: everything with `normal . p < distance` is solid. A flat
@@ -105,6 +127,66 @@ impl AabbWorld {
     pub fn add_box(&mut self, aabb: Aabb) -> &mut Self {
         self.boxes.push(aabb);
         self
+    }
+
+    /// Collision for a level made of world-space boxes, e.g. one AABB per mesh node from
+    /// the asset loader. Accepts anything convertible into an [`Aabb`]: `Aabb`s,
+    /// `(min, max)` tuples or `[min, max]` arrays of `Vec3`.
+    ///
+    /// Boxes with non-finite corners are skipped (with a warning) instead of poisoning
+    /// every sweep. Order is preserved, which matters for determinism: on an exact tie the
+    /// first box in the list wins, so client and server must build the world from the same
+    /// list in the same order.
+    ///
+    /// No ground plane is added: a real level has its own floor geometry. Chain
+    /// [`AabbWorld::with_ground`]-style planes yourself if you want a safety net:
+    /// `AabbWorld::from_aabbs(boxes).with_half_space(HalfSpace::ground(-50.0))`.
+    #[must_use]
+    pub fn from_aabbs<I>(boxes: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<Aabb>,
+    {
+        Self::new().with_boxes(boxes)
+    }
+
+    /// Builder: append boxes (same rules as [`AabbWorld::from_aabbs`]).
+    #[must_use]
+    pub fn with_boxes<I>(mut self, boxes: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<Aabb>,
+    {
+        self.extend_boxes(boxes);
+        self
+    }
+
+    /// Builder: append an infinite half-space (e.g. a kill-floor or a ground plane).
+    #[must_use]
+    pub fn with_half_space(mut self, half_space: HalfSpace) -> Self {
+        self.half_spaces.push(half_space);
+        self
+    }
+
+    /// Append boxes in place, skipping non-finite ones. Returns how many were skipped.
+    pub fn extend_boxes<I>(&mut self, boxes: I) -> usize
+    where
+        I: IntoIterator,
+        I::Item: Into<Aabb>,
+    {
+        let mut skipped = 0;
+        for b in boxes {
+            let b: Aabb = b.into();
+            if b.is_finite() {
+                self.boxes.push(b);
+            } else {
+                skipped += 1;
+            }
+        }
+        if skipped > 0 {
+            log::warn!("AabbWorld: skipped {skipped} collision box(es) with non-finite corners");
+        }
+        skipped
     }
 }
 
@@ -226,6 +308,26 @@ mod tests {
         let hit = sweep_box(c, HALF, Vec3::new(0.0, -1.0, 0.0), &floor).unwrap();
         assert_eq!(hit.toi, 0.0);
         assert_eq!(hit.normal, Vec3::Y);
+    }
+
+    #[test]
+    fn from_aabbs_accepts_tuples_and_skips_broken_boxes() {
+        let w = AabbWorld::from_aabbs([
+            (Vec3::new(2.0, 1.0, 1.0), Vec3::new(3.0, -1.0, -1.0)), // corners swapped: fine
+            (Vec3::ZERO, Vec3::new(f32::NAN, 1.0, 1.0)),            // broken: skipped
+        ]);
+        assert_eq!(w.boxes.len(), 1);
+        assert_eq!(w.boxes[0].min, Vec3::new(2.0, -1.0, -1.0));
+        assert!(w.half_spaces.is_empty());
+        let hit = w
+            .sweep_aabb(Vec3::ZERO, HALF, Vec3::new(3.0, 0.0, 0.0))
+            .unwrap();
+        assert_eq!(hit.normal, Vec3::NEG_X);
+
+        let w = AabbWorld::from_aabbs(vec![Aabb::new(Vec3::ZERO, Vec3::ONE)])
+            .with_boxes([[Vec3::splat(5.0), Vec3::splat(6.0)]])
+            .with_half_space(HalfSpace::ground(-10.0));
+        assert_eq!((w.boxes.len(), w.half_spaces.len()), (2, 1));
     }
 
     #[test]
