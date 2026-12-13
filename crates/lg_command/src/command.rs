@@ -110,6 +110,15 @@ pub enum Command {
         keep_ids: bool,
     },
 
+    /// Change a reflected *resource* (a World singleton such as `MoveConfig`). With a
+    /// `path`, set that one field; without, `value` is a partial patch of the resource.
+    SetResource {
+        resource: String,
+        #[serde(default)]
+        path: String,
+        value: Value,
+    },
+
     // ---- history (need a `History`) ----------------------------------------------
     Undo,
     Redo,
@@ -147,6 +156,14 @@ pub enum Command {
         #[serde(default)]
         filter: EntityFilter,
     },
+    /// Every registered resource type, whether this world has it, and its JSON Schema.
+    ListResources,
+    /// A resource's value, or one field of it (`path`).
+    GetResource {
+        resource: String,
+        #[serde(default)]
+        path: String,
+    },
 }
 
 fn empty_object() -> Value {
@@ -171,6 +188,7 @@ impl Command {
             Command::RemoveComponent { .. } => "remove_component",
             Command::Batch { .. } => "batch",
             Command::ImportScene { .. } => "import_scene",
+            Command::SetResource { .. } => "set_resource",
             Command::Undo => "undo",
             Command::Redo => "redo",
             Command::ListEntities { .. } => "list_entities",
@@ -179,6 +197,8 @@ impl Command {
             Command::ListComponentTypes => "list_component_types",
             Command::DescribeType { .. } => "describe_type",
             Command::ExportScene { .. } => "export_scene",
+            Command::ListResources => "list_resources",
+            Command::GetResource { .. } => "get_resource",
         }
     }
 
@@ -196,6 +216,7 @@ impl Command {
                 | Command::RemoveComponent { .. }
                 | Command::Batch { .. }
                 | Command::ImportScene { .. }
+                | Command::SetResource { .. }
         )
     }
 
@@ -313,6 +334,9 @@ pub enum Response {
     Scene {
         scene: Scene,
     },
+    Resources {
+        resources: Vec<ResourceInfo>,
+    },
 }
 
 /// An entity as tools see it.
@@ -338,6 +362,19 @@ pub struct ComponentTypeInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub docs: Option<String>,
     /// JSON Schema of the component's value.
+    pub schema: serde_json::Value,
+}
+
+/// A registered resource type.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ResourceInfo {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docs: Option<String>,
+    /// Does this world currently have the resource? (Registered types may be absent,
+    /// e.g. `MoveConfig` before the game inserted one.)
+    pub present: bool,
+    /// JSON Schema of the resource's value.
     pub schema: serde_json::Value,
 }
 

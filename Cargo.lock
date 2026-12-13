@@ -543,6 +543,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
 name = "foreign-types"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -965,6 +971,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lg_remote"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "lg_command",
+ "lg_core",
+ "lg_ecs",
+ "lg_engine",
+ "lg_math",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "lg_render"
 version = "0.1.0"
 dependencies = [
@@ -1041,6 +1061,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "mcp"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "lg_command",
+ "lg_core",
+ "lg_ecs",
+ "lg_engine",
+ "lg_math",
+ "lg_remote",
+ "log",
+ "serde_json",
 ]
 
 [[package]]
@@ -1729,6 +1764,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",

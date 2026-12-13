@@ -775,3 +775,180 @@ fn ids_are_never_reused() {
         "id_taken"
     );
 }
+
+#[test]
+fn resources_get_set_and_undo() {
+    let mut w = world();
+    let mut h = History::new();
+    // Registered but absent: a clear error, and list_resources says so.
+    let e = fail(
+        &mut h,
+        &mut w,
+        r#"{"op": "get_resource", "resource": "MoveConfig"}"#,
+    );
+    assert_eq!(e.kind(), "resource_missing");
+    let Response::Resources { resources } = run(&mut h, &mut w, r#"{"op": "list_resources"}"#)
+    else {
+        panic!()
+    };
+    assert_eq!(resources.len(), 1);
+    assert!(!resources[0].present);
+
+    w.insert_resource(MoveConfig::default());
+    let r = run(
+        &mut h,
+        &mut w,
+        r#"{"op": "get_resource", "resource": "MoveConfig", "path": "gravity"}"#,
+    );
+    assert_eq!(
+        r,
+        Response::Value {
+            value: Value::Float(20.0)
+        }
+    );
+
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "set_resource", "resource": "MoveConfig", "path": "gravity", "value": 15}"#,
+    );
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "set_resource", "resource": "MoveConfig", "value": {"max_speed": 9, "auto_bunnyhop": true}}"#,
+    );
+    let cfg = *w.resource::<MoveConfig>().unwrap();
+    assert_eq!(
+        (cfg.gravity, cfg.max_speed, cfg.auto_bunnyhop),
+        (15.0, 9.0, true)
+    );
+    assert_eq!(
+        h.drain_events().last(),
+        Some(&ChangeEvent::ResourceChanged {
+            resource: "MoveConfig".into()
+        })
+    );
+
+    run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    assert_eq!(*w.resource::<MoveConfig>().unwrap(), MoveConfig::default());
+    run(&mut h, &mut w, r#"{"op": "redo"}"#);
+    assert_eq!(w.resource::<MoveConfig>().unwrap().gravity, 15.0);
+
+    let e = fail(
+        &mut h,
+        &mut w,
+        r#"{"op": "set_resource", "resource": "MoveConfg", "value": {}}"#,
+    );
+    assert!(e.to_string().contains("did you mean `MoveConfig`"), "{e}");
+    let e = fail(
+        &mut h,
+        &mut w,
+        r#"{"op": "set_resource", "resource": "MoveConfig", "path": "gravty", "value": 1}"#,
+    );
+    assert!(e.to_string().contains("gravity"), "{e}");
+}
+
+#[test]
+fn execute_value_adds_euler_helpers_and_accepts_them_back() {
+    let mut w = world();
+    let mut h = History::new();
+    let ok = |h: &mut History, w: &mut World, j: serde_json::Value| {
+        h.execute_value(w, &j)
+            .unwrap_or_else(|e| panic!("{e}: {j}"))
+    };
+    ok(
+        &mut h,
+        &mut w,
+        serde_json::json!({"op": "spawn", "name": "Lamp", "components": {"Transform": {}}}),
+    );
+    ok(
+        &mut h,
+        &mut w,
+        serde_json::json!({"op": "set_field", "entity": "Lamp", "component": "Transform",
+                           "path": "rotation", "value": {"yaw_pitch_roll_deg": [90, 0, 0]}}),
+    );
+    let got = ok(
+        &mut h,
+        &mut w,
+        serde_json::json!({"op": "get_entity", "entity": "Lamp"}),
+    );
+    let rot = &got["entity"]["values"]["Transform"]["rotation"];
+    assert_eq!(
+        rot["euler_deg"],
+        serde_json::json!([90.0, 0.0, 0.0]),
+        "{got}"
+    );
+    // Keys keep declaration order (preserve_order).
+    let keys: Vec<&String> = rot.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["x", "y", "z", "w", "euler_deg"]);
+
+    let field = ok(
+        &mut h,
+        &mut w,
+        serde_json::json!({"op": "get_field", "entity": "Lamp", "component": "Transform", "path": "rotation"}),
+    );
+    assert!(field["value"]["euler_deg"].is_array(), "{field}");
+
+    // Sending the annotated value back is accepted (helper ignored) and changes nothing.
+    let before = snapshot(&mut w);
+    let transform = got["entity"]["values"]["Transform"].clone();
+    ok(
+        &mut h,
+        &mut w,
+        serde_json::json!({"op": "set_component", "entity": "Lamp", "component": "Transform", "value": transform}),
+    );
+    assert_eq!(snapshot(&mut w), before);
+
+    // Scene exports stay clean.
+    let scene = ok(&mut h, &mut w, serde_json::json!({"op": "export_scene"}));
+    assert!(!scene.to_string().contains("euler_deg"));
+
+    // Errors come back as CommandError.
+    let e = h
+        .execute_value(&mut w, &serde_json::json!({"op": "warp"}))
+        .unwrap_err();
+    assert_eq!(e.kind(), "invalid_command");
+}
+
+#[test]
+fn scene_paths_allowlist() {
+    let dir = std::env::temp_dir().join(format!("lg_scene_paths_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("scenes")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let paths = crate::ScenePaths::new(&dir);
+
+    let ok = paths.resolve("scenes/a.json", true).unwrap();
+    assert!(ok.ends_with("scenes/a.json"));
+    // Subfolders are created for writes; `./` is fine; absolute inside is fine.
+    assert!(paths.resolve("./scenes/sub/b.json", true).is_ok());
+    assert!(dir.join("scenes/sub").is_dir());
+    let abs = dir.join("scenes/c.json");
+    assert!(paths.resolve(abs.to_str().unwrap(), true).is_ok());
+
+    for (bad, why) in [
+        ("", "empty"),
+        ("../x.json", "`..`"),
+        ("scenes/../src/x.json", "`..`"),
+        ("/etc/passwd.json", "absolute"),
+        ("src/x.json", "folder `src` is not allowed"),
+        ("scenes/a.txt", ".json"),
+        ("scenes", "folder, not a file"),
+        ("x.json", "not allowed"),
+    ] {
+        let e = paths.resolve(bad, true).unwrap_err();
+        assert_eq!(e.kind(), "path_not_allowed", "{bad}");
+        assert!(e.to_string().contains(why), "{bad}: {e}");
+        assert!(e.to_string().contains("scenes/"), "lists the rules: {e}");
+    }
+
+    // A symlink inside an allowed folder that points outside is caught.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.join("src"), dir.join("scenes/escape")).unwrap();
+        let e = paths.resolve("scenes/escape/x.json", true).unwrap_err();
+        assert!(e.to_string().contains("symlink"), "{e}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

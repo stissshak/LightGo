@@ -1,0 +1,24 @@
+[package]
+name = "lg_remote"
+description = "LightGo remote control endpoint: lets local tools (the MCP server, scripts) drive a running app over loopback TCP with newline-delimited JSON. Networking on its own thread; the World is touched only in `pump`."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Headless on purpose (no lg_render / lg_platform): the client, a future editor and the
+# dedicated server can all host it. Screenshots are produced by the host, not by us.
+[dependencies]
+lg_core.workspace = true
+lg_ecs.workspace = true
+lg_engine.workspace = true
+lg_command.workspace = true
+serde_json.workspace = true
+log.workspace = true
+# `demo` (the reference headless host): entity positions and its "screenshot", a
+# top-down plot encoded as PNG (png feature only; hosts with a GPU encode their own).
+lg_math.workspace = true
+image.workspace = true
+
+[lints]
+workspace = true

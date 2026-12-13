@@ -17,6 +17,9 @@
 //! - [`execute`]: run one command (all-or-nothing). [`History`]: the same with
 //!   undo/redo (each mutation records its inverse command) and [`ChangeEvent`]s.
 //! - [`scene`]: JSON scene files with a version field; loading = a batch of spawns.
+//!   [`ScenePaths`] confines file access by tools to allowed project folders.
+//! - [`schema`]: JSON Schema of every command (tool input schemas for the MCP server).
+//! - [`History::execute_value`]: the JSON-in/JSON-out entry point used by tools.
 //!
 //! Component types come from the world's [`TypeRegistry`](lg_reflect::TypeRegistry)
 //! (see `lg_reflect`); register yours (and `lg_engine::reflect::register_types`) first.
@@ -36,17 +39,18 @@ mod exec;
 mod history;
 pub mod identity;
 pub mod scene;
+pub mod schema;
 
 #[cfg(test)]
 mod tests;
 
 pub use command::{
     Command, CompareOp, ComponentTypeInfo, EntityFilter, EntityInfo, EntityRef, FieldCondition,
-    Outcome, Response,
+    Outcome, ResourceInfo, Response,
 };
 pub use error::CommandError;
 pub use event::ChangeEvent;
 pub use exec::{execute, execute_with_events};
 pub use history::History;
 pub use identity::{EntityId, Name};
-pub use scene::{Scene, SceneEntity, load_scene, save_scene};
+pub use scene::{Scene, SceneEntity, ScenePaths, load_scene, save_scene};

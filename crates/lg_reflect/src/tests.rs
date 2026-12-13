@@ -474,3 +474,75 @@ fn registry_rejects_name_clash() {
     r.register::<Health>(); // same type: fine
     r.register::<other::Health>();
 }
+
+#[test]
+fn quat_accepts_yaw_pitch_roll_and_ignores_euler_helper() {
+    let q = Quat::from_value(&Value::parse_json(r#"{"yaw_pitch_roll_deg": [90, 0, 0]}"#).unwrap())
+        .unwrap();
+    let expected = crate::rotation::quat_from_yaw_pitch_roll_deg(90.0, 0.0, 0.0);
+    assert!(q.abs_diff_eq(expected, 1e-6), "{q}");
+
+    // Through a Transform path write, too.
+    let mut t = Transform::IDENTITY;
+    set_path(
+        &mut t,
+        "rotation",
+        Value::parse_json(r#"{"yaw_pitch_roll_deg": [0, 0, 45]}"#).unwrap(),
+    )
+    .unwrap();
+    assert!(t.rotation.abs_diff_eq(
+        crate::rotation::quat_from_yaw_pitch_roll_deg(0.0, 0.0, 45.0),
+        1e-6
+    ));
+
+    // Output helper: added by schema, accepted (and ignored) on input.
+    let mut v = t.to_value();
+    crate::rotation::add_euler_helpers(&Transform::schema(), &mut v);
+    let rot = v.as_map().unwrap().get("rotation").unwrap().clone();
+    let euler = rot.as_map().unwrap().get("euler_deg").unwrap().clone();
+    assert_eq!(euler.to_string(), "[0.0,0.0,45.0]");
+    assert_eq!(
+        Transform::from_value(&v).unwrap(),
+        t,
+        "helper is ignored on input"
+    );
+
+    // Mixing forms is an error with a clear message; bad shapes say where.
+    let e = Quat::from_value(
+        &Value::parse_json(r#"{"yaw_pitch_roll_deg": [1, 2, 3], "w": 1}"#).unwrap(),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("cannot be combined with `w`"), "{e}");
+    let e = Quat::from_value(&Value::parse_json(r#"{"yaw_pitch_roll_deg": [1, 2]}"#).unwrap())
+        .unwrap_err();
+    assert!(e.to_string().contains("yaw_pitch_roll_deg"), "{e}");
+}
+
+#[test]
+fn registry_resources_get_patch_set_path() {
+    let mut world = World::new();
+    world.registry_mut().register_resource::<Health>();
+    let reg = world.registry().unwrap().clone();
+    let h = reg.resource("Health").unwrap().clone();
+    assert!(h.get(&world).is_none(), "registered but not inserted");
+    assert!(h.patch(&mut world, &Value::Map(Map::new())).is_err());
+
+    world.insert_resource(Health { hp: 10 });
+    assert_eq!(h.get(&world).unwrap().to_string(), r#"{"hp":10}"#);
+    assert_eq!(
+        h.set_path(&mut world, "hp", Value::Int(20)).unwrap(),
+        Value::Int(10)
+    );
+    assert!(h.set_path(&mut world, "hp", Value::Int(999)).is_err());
+    h.patch(&mut world, &Value::parse_json(r#"{"hp": 30}"#).unwrap())
+        .unwrap();
+    assert_eq!(world.resource::<Health>(), Some(&Health { hp: 30 }));
+    assert_eq!(h.get_path(&world, "hp").unwrap(), Value::Int(30));
+
+    let Err(err) = reg.resource_or_err("Helth") else {
+        panic!("expected an error")
+    };
+    assert!(err.to_string().contains("did you mean `Health`"), "{err}");
+    assert_eq!(reg.resources().count(), 1);
+    assert_eq!(reg.len(), 0, "resources are a separate namespace");
+}

@@ -61,6 +61,14 @@ pub enum CommandError {
     Scene(String),
     /// A filter referred to something invalid.
     InvalidFilter(String),
+    /// Unknown resource type name (message lists the registered ones).
+    UnknownResource(ReflectError),
+    /// The resource type is registered but this world has no value of it.
+    ResourceMissing {
+        resource: String,
+    },
+    /// A scene file path outside the allowed folders (see `scene::ScenePaths`).
+    PathNotAllowed(String),
 }
 
 impl CommandError {
@@ -84,6 +92,9 @@ impl CommandError {
             CommandError::NeedsHistory => "needs_history",
             CommandError::Scene(_) => "invalid_scene",
             CommandError::InvalidFilter(_) => "invalid_filter",
+            CommandError::UnknownResource(_) => "unknown_resource",
+            CommandError::ResourceMissing { .. } => "resource_missing",
+            CommandError::PathNotAllowed(_) => "path_not_allowed",
         }
     }
 
@@ -148,6 +159,13 @@ impl fmt::Display for CommandError {
             }
             CommandError::Scene(msg) => write!(f, "invalid scene: {msg}"),
             CommandError::InvalidFilter(msg) => write!(f, "invalid filter: {msg}"),
+            CommandError::UnknownResource(e) => write!(f, "{e}"),
+            CommandError::PathNotAllowed(msg) => write!(f, "path not allowed: {msg}"),
+            CommandError::ResourceMissing { resource } => write!(
+                f,
+                "resource `{resource}` is registered but this world has none (the app has not \
+                 inserted it); list_resources shows which are present"
+            ),
         }
     }
 }

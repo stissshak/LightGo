@@ -4,6 +4,7 @@ use lg_math::{Quat, Transform, Vec2, Vec3, Vec4};
 
 use crate::__private::{apply_field, check_keys, check_required, expect_list, expect_map, field};
 use crate::error::ReflectError;
+use crate::rotation;
 use crate::schema::{FieldSchema, Schema, SchemaKind};
 use crate::value::{Map, Value};
 
@@ -325,26 +326,84 @@ impl Reflect for Quat {
         )
         .with_docs(
             "Rotation quaternion (x, y, z, w), should be unit length. Identity (no rotation) \
-             is {x: 0, y: 0, z: 0, w: 1}; a yaw of angle a around +Y is \
-             {x: 0, y: sin(a/2), z: 0, w: cos(a/2)}. Also accepts [x, y, z, w].",
+             is {x: 0, y: 0, z: 0, w: 1}. Easier input: {\"yaw_pitch_roll_deg\": [yaw, pitch, \
+             roll]} in degrees (yaw turns left around +Y, pitch looks up, roll around the view \
+             axis). Also accepts [x, y, z, w]. Output may include a read-only \"euler_deg\": \
+             [yaw, pitch, roll], ignored on input.",
         )
     }
     fn to_value(&self) -> Value {
         Vec4::from(*self).to_value()
     }
     fn from_value(value: &Value) -> Result<Self, ReflectError> {
+        if let Some(q) = quat_from_ypr(value)? {
+            return Ok(q);
+        }
         // glam's `Quat` has private fields, so go through `Vec4` (same x, y, z, w layout).
         // `from_vec4` does not normalize: we store exactly what we are given, which keeps
         // undo exact. Normalizing user input is the caller's (editor's) choice.
-        Vec4::from_value(value)
+        Vec4::from_value(&strip_euler_helper(value))
             .map(Quat::from_vec4)
             .map_err(|e| retype(e, "Vec4", "Quat"))
     }
     fn apply(&mut self, patch: &Value) -> Result<(), ReflectError> {
+        if let Some(q) = quat_from_ypr(patch)? {
+            *self = q;
+            return Ok(());
+        }
         let mut v = Vec4::from(*self);
-        v.apply(patch).map_err(|e| retype(e, "Vec4", "Quat"))?;
+        v.apply(&strip_euler_helper(patch))
+            .map_err(|e| retype(e, "Vec4", "Quat"))?;
         *self = Quat::from_vec4(v);
         Ok(())
+    }
+}
+
+/// `{"yaw_pitch_roll_deg": [y, p, r]}` (plus, optionally, an ignored `euler_deg`) as a
+/// quaternion; `Ok(None)` if `value` is not in that form. See [`crate::rotation`].
+fn quat_from_ypr(value: &Value) -> Result<Option<Quat>, ReflectError> {
+    let Value::Map(map) = value else {
+        return Ok(None);
+    };
+    let Some(ypr) = map.get(rotation::YPR_INPUT_KEY) else {
+        return Ok(None);
+    };
+    if let Some(other) = map
+        .keys()
+        .find(|k| *k != rotation::YPR_INPUT_KEY && *k != rotation::EULER_OUTPUT_KEY)
+    {
+        return Err(ReflectError::new(format!(
+            "Quat: `{}` cannot be combined with `{other}`; give either \
+             {{\"yaw_pitch_roll_deg\": [yaw, pitch, roll]}} or x, y, z, w",
+            rotation::YPR_INPUT_KEY
+        )));
+    }
+    let items = expect_list(ypr, 3, "yaw_pitch_roll_deg [yaw, pitch, roll]")
+        .map_err(|e| e.at(rotation::YPR_INPUT_KEY))?;
+    let mut deg = [0.0f32; 3];
+    for (i, (slot, v)) in deg.iter_mut().zip(items).enumerate() {
+        *slot = f32::from_value(v).map_err(|e| e.at(i.to_string()).at(rotation::YPR_INPUT_KEY))?;
+        if !slot.is_finite() {
+            return Err(ReflectError::new("angles must be finite numbers")
+                .at(i.to_string())
+                .at(rotation::YPR_INPUT_KEY));
+        }
+    }
+    Ok(Some(rotation::quat_from_yaw_pitch_roll_deg(
+        deg[0], deg[1], deg[2],
+    )))
+}
+
+/// Drop the read-only `euler_deg` output helper so a value read from a tool can be sent
+/// back unchanged.
+fn strip_euler_helper(value: &Value) -> std::borrow::Cow<'_, Value> {
+    match value {
+        Value::Map(map) if map.contains_key(rotation::EULER_OUTPUT_KEY) => {
+            let mut map = map.clone();
+            map.remove(rotation::EULER_OUTPUT_KEY);
+            std::borrow::Cow::Owned(Value::Map(map))
+        }
+        _ => std::borrow::Cow::Borrowed(value),
     }
 }
 

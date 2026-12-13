@@ -1,0 +1,384 @@
+//! The tool catalogue: names, descriptions written for an LLM, and input schemas.
+//!
+//! An LLM picks and fills tools from exactly three things: the name, the description and
+//! the JSON Schema of the arguments. So descriptions say *when* to use a tool and what
+//! comes back, and schemas are precise (they come from `lg_command::schema`, the same
+//! source the Command API is checked against).
+
+use lg_command::schema::{OPS, filter_schema, op_params_schema};
+use serde_json::{Value, json};
+
+/// What a tool does when called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Run this Command API `op` with the tool arguments as the command's fields.
+    Command(&'static str),
+    Status,
+    Connect,
+    Disconnect,
+    SaveScene,
+    LoadScene,
+    Screenshot,
+    Logs,
+    Play,
+    Pause,
+    Step,
+    ExecuteCommand,
+}
+
+/// One tool.
+#[derive(Debug, Clone)]
+pub struct Tool {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub description: String,
+    pub input_schema: Value,
+    /// No side effects (MCP `readOnlyHint`): clients may run these without asking.
+    pub read_only: bool,
+    pub action: Action,
+}
+
+impl Tool {
+    /// The `tools/list` entry.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "title": self.title,
+            "description": self.description,
+            "inputSchema": self.input_schema,
+            "annotations": {
+                "title": self.title,
+                "readOnlyHint": self.read_only,
+                "destructiveHint": !self.read_only && matches!(self.action, Action::Command("despawn" | "remove_component") | Action::LoadScene),
+                "openWorldHint": false,
+            },
+        })
+    }
+}
+
+fn object(props: Value, required: &[&str]) -> Value {
+    json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
+}
+
+const ENTITY_NOTE: &str = " Entities are named by stable id (number) or unique name (string).";
+
+/// Tools that map 1:1 to a Command API op: (op, title, description, read-only).
+const COMMAND_TOOLS: &[(&str, &str, &str, bool)] = &[
+    (
+        "list_entities",
+        "List entities",
+        "List entities in the world: id, name and component type names. Filter by name, \
+      components (with/without) or field conditions (where); set include_values to also get \
+      every component's values. Start here to find what to edit.",
+        true,
+    ),
+    (
+        "get_entity",
+        "Get entity",
+        "One entity with all its component values. Rotations include a read-only euler_deg \
+      [yaw, pitch, roll] helper.",
+        true,
+    ),
+    (
+        "get_field",
+        "Get field",
+        "Read one field of a component by path (e.g. Transform, \"translation.y\").",
+        true,
+    ),
+    (
+        "list_component_types",
+        "List component types",
+        "Every component type that can be added or edited, with docs and full JSON Schema. Use \
+      it (or describe_type) before spawn/add_component to learn the value shapes.",
+        true,
+    ),
+    (
+        "describe_type",
+        "Describe type",
+        "The JSON Schema of one component type, or of one field inside it (path). Shows docs, \
+      ranges and read-only fields.",
+        true,
+    ),
+    (
+        "spawn",
+        "Spawn entity",
+        "Create an entity with optional unique name and components, e.g. \
+      {\"name\": \"Box\", \"components\": {\"Transform\": {\"translation\": [0, 1, 0]}}}. \
+      Returns the new id. Undoable.",
+        false,
+    ),
+    (
+        "set_field",
+        "Set field",
+        "Set one field of a component by path, e.g. component \"Transform\", path \
+      \"translation.y\", value 2.5. Vectors accept [x, y, z]; rotations accept \
+      {\"yaw_pitch_roll_deg\": [yaw, pitch, roll]}. Values are type- and range-checked. \
+      Undoable.",
+        false,
+    ),
+    (
+        "set_component",
+        "Set component",
+        "Update several fields of a component at once with a partial value: only the given \
+      fields change, e.g. {\"translation\": {\"y\": 2}, \"scale\": [2, 2, 2]}. Undoable.",
+        false,
+    ),
+    (
+        "add_component",
+        "Add component",
+        "Add a component the entity does not have yet (use set_component to change an existing \
+      one). Partial types fill missing fields with defaults. Undoable.",
+        false,
+    ),
+    (
+        "remove_component",
+        "Remove component",
+        "Remove a component from an entity. Undoable.",
+        false,
+    ),
+    (
+        "despawn",
+        "Despawn entity",
+        "Delete an entity. Undoable (its reflected components are restored by undo).",
+        false,
+    ),
+    (
+        "rename",
+        "Rename entity",
+        "Set an entity's unique name, or remove it with null. Undoable.",
+        false,
+    ),
+    (
+        "batch",
+        "Batch",
+        "Run several commands as one all-or-nothing step (if one fails, nothing changes) that a \
+      single undo reverts. Each command is an object with \"op\" and that op's fields (the \
+      same fields as the tool of that name).",
+        false,
+    ),
+    (
+        "undo",
+        "Undo",
+        "Undo the last change (any tool edit, batch or scene import).",
+        false,
+    ),
+    ("redo", "Redo", "Redo the last undone change.", false),
+    (
+        "list_resources",
+        "List resources",
+        "World-wide settings that can be tuned (e.g. MoveConfig: player speed, gravity, jump \
+      height), whether present, with JSON Schema.",
+        true,
+    ),
+    (
+        "get_resource",
+        "Get resource",
+        "Read a resource, or one field of it by path.",
+        true,
+    ),
+    (
+        "set_resource",
+        "Set resource",
+        "Change a resource: one field by path (e.g. resource \"MoveConfig\", path \"gravity\", \
+      value 15), or a partial object without path. In a live app this takes effect on the \
+      next tick. Undoable.",
+        false,
+    ),
+    (
+        "export_scene",
+        "Export scene",
+        "The world (or the entities matching filter) as a scene document (JSON), as save_scene \
+      would write it.",
+        true,
+    ),
+    (
+        "import_scene",
+        "Import scene",
+        "Spawn every entity of a scene document given inline (one undo step). keep_ids=false \
+      assigns fresh ids, to import the same scene twice.",
+        false,
+    ),
+];
+
+/// The full catalogue, in the order `tools/list` shows it.
+#[must_use]
+pub fn tools() -> Vec<Tool> {
+    let mut out = vec![
+        Tool {
+            name: "status",
+            title: "Connection status",
+            description: "Where the tools operate: a live running LightGo app (with its name, \
+                          tick, mode, fps, pause state) or the offline in-memory world (scene \
+                          files). Call this first."
+                .into(),
+            input_schema: object(json!({}), &[]),
+            read_only: true,
+            action: Action::Status,
+        },
+        Tool {
+            name: "connect",
+            title: "Connect to a live app",
+            description: "Connect to a running LightGo app (client, editor or headless host) on \
+                          this machine. After connecting, every world tool edits the live game. \
+                          Fails with a hint if no app is listening."
+                .into(),
+            input_schema: object(
+                json!({
+                    "port": {"type": "integer", "minimum": 1, "maximum": 65535,
+                             "description": "TCP port on 127.0.0.1 (default 27016 or LIGHTGO_REMOTE_PORT)."},
+                    "token": {"type": "string", "description": "Shared token if the app requires one (default: LIGHTGO_REMOTE_TOKEN)."}
+                }),
+                &[],
+            ),
+            read_only: false,
+            action: Action::Connect,
+        },
+        Tool {
+            name: "disconnect",
+            title: "Disconnect",
+            description: "Leave the live app and go back to the offline world.".into(),
+            input_schema: object(json!({}), &[]),
+            read_only: false,
+            action: Action::Disconnect,
+        },
+    ];
+    for (op, title, desc, read_only) in COMMAND_TOOLS {
+        let mut schema = op_params_schema(op).expect("every listed op has a schema");
+        if let Some(obj) = schema.as_object_mut() {
+            obj.remove("description");
+        }
+        let mentions_entity = schema["properties"].get("entity").is_some();
+        out.push(Tool {
+            name: op,
+            title,
+            description: format!("{desc}{}", if mentions_entity { ENTITY_NOTE } else { "" }),
+            input_schema: schema,
+            read_only: *read_only,
+            action: Action::Command(op),
+        });
+    }
+    out.extend([
+        Tool {
+            name: "save_scene",
+            title: "Save scene file",
+            description: "Write the world (or the entities matching filter) to a scene file. \
+                          path is project-relative and must be a .json file inside an allowed \
+                          folder (scenes/ or assets/ by default), e.g. \"scenes/arena.json\"."
+                .into(),
+            input_schema: object(
+                json!({
+                    "path": {"type": "string", "description": "Project-relative .json path, e.g. \"scenes/arena.json\"."},
+                    "filter": filter_schema()
+                }),
+                &["path"],
+            ),
+            read_only: false,
+            action: Action::SaveScene,
+        },
+        Tool {
+            name: "load_scene",
+            title: "Load scene file",
+            description: "Load a scene file (project-relative .json inside scenes/ or assets/). \
+                          By default its entities are added to the world as one undoable step. \
+                          replace=true (offline only) first clears the world and the undo \
+                          history, like opening a file."
+                .into(),
+            input_schema: object(
+                json!({
+                    "path": {"type": "string", "description": "Project-relative .json path, e.g. \"scenes/arena.json\"."},
+                    "replace": {"type": "boolean", "default": false, "description": "Offline only: replace the whole world."},
+                    "keep_ids": {"type": "boolean", "default": true, "description": "Keep the file's entity ids (fails if one is taken); false assigns fresh ids."}
+                }),
+                &["path"],
+            ),
+            read_only: false,
+            action: Action::LoadScene,
+        },
+        Tool {
+            name: "screenshot",
+            title: "Screenshot",
+            description: "Capture what the live app currently shows, as a PNG image. Live mode \
+                          only."
+                .into(),
+            input_schema: object(json!({}), &[]),
+            read_only: true,
+            action: Action::Screenshot,
+        },
+        Tool {
+            name: "get_logs",
+            title: "Get logs",
+            description: "Recent log lines of the live app (last 2000 kept), oldest first. \
+                          Filter by minimum level, target prefix (e.g. \"lg_render\") or text. \
+                          Use after to get only lines newer than a previous call's next_seq."
+                .into(),
+            input_schema: object(
+                json!({
+                    "level": {"type": "string", "enum": ["error", "warn", "info", "debug", "trace"],
+                              "description": "Least severe level to include (warn = warnings and errors)."},
+                    "target": {"type": "string", "description": "Only targets starting with this, e.g. \"lg_net\"."},
+                    "contains": {"type": "string", "description": "Only lines containing this text (case-insensitive)."},
+                    "lines": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 100,
+                              "description": "At most this many (the most recent)."},
+                    "after": {"type": "integer", "minimum": 0, "description": "Only lines with seq greater than this."}
+                }),
+                &[],
+            ),
+            read_only: true,
+            action: Action::Logs,
+        },
+        Tool {
+            name: "play",
+            title: "Play",
+            description: "Resume the live app's simulation.".into(),
+            input_schema: object(json!({}), &[]),
+            read_only: false,
+            action: Action::Play,
+        },
+        Tool {
+            name: "pause",
+            title: "Pause",
+            description: "Pause the live app's simulation (rendering and these tools keep \
+                          working). Use step to advance tick by tick."
+                .into(),
+            input_schema: object(json!({}), &[]),
+            read_only: false,
+            action: Action::Pause,
+        },
+        Tool {
+            name: "step",
+            title: "Step ticks",
+            description: "While paused, advance the live simulation by exactly this many ticks \
+                          (64 ticks = 1 second at 64 Hz)."
+                .into(),
+            input_schema: object(
+                json!({"ticks": {"type": "integer", "minimum": 1, "maximum": 100000, "default": 1}}),
+                &[],
+            ),
+            read_only: false,
+            action: Action::Step,
+        },
+        Tool {
+            name: "execute_command",
+            title: "Execute command",
+            description: format!(
+                "Run any LightGo Command API command given as JSON, for anything the other \
+                 tools do not cover. The command is an object with \"op\" and that op's \
+                 fields; the tool of the same name documents them. ops: {}.",
+                OPS.join(", ")
+            ),
+            input_schema: object(
+                json!({"command": {
+                    "type": "object",
+                    "required": ["op"],
+                    "properties": {"op": {"type": "string", "enum": OPS}},
+                    "description": "e.g. {\"op\": \"get_field\", \"entity\": \"Crate\", \"component\": \"Transform\", \"path\": \"translation\"}"
+                }}),
+                &["command"],
+            ),
+            read_only: false,
+            action: Action::ExecuteCommand,
+        },
+    ]);
+    out
+}

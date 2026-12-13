@@ -13,7 +13,9 @@
 //!   gives standard JSON Schema for LLM tool definitions.
 //! - [`path`]: get/set a field by path, `"translation.x"`, fully type-checked.
 //! - [`TypeRegistry`]: component name -> type-erased operations on an `lg_ecs::World`
-//!   (insert from a `Value`, read as a `Value`, list an entity's components).
+//!   (insert from a `Value`, read as a `Value`, list an entity's components); also
+//!   reflected *resources* (`register_resource`), for tuning singletons like `MoveConfig`.
+//! - [`rotation`]: yaw/pitch/roll in degrees <-> `Quat` for tool input and output.
 //!
 //! ```
 //! use lg_reflect::{Reflect, Value, path};
@@ -65,6 +67,7 @@ mod error;
 pub mod path;
 mod reflect;
 mod registry;
+pub mod rotation;
 mod schema;
 mod value;
 
@@ -77,7 +80,7 @@ mod tests;
 pub use error::{ReflectError, did_you_mean, suggestion_suffix};
 pub use lg_reflect_derive::Reflect;
 pub use reflect::Reflect;
-pub use registry::{ComponentRegistration, ReflectWorldExt, TypeRegistry};
+pub use registry::{ComponentRegistration, ReflectWorldExt, ResourceRegistration, TypeRegistry};
 pub use schema::{FieldSchema, Range, Schema, SchemaKind, VariantData, VariantSchema};
 pub use value::{Map, Value};
 

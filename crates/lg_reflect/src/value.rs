@@ -93,9 +93,8 @@ impl Value {
     }
 
     /// Convert to JSON. Cannot fail: every `Value` has a JSON form (non-finite floats
-    /// become `null`, as serde_json does). Note: `serde_json::Value` sorts object keys
-    /// alphabetically; serialize the `Value` itself (it implements `Serialize`) to keep
-    /// field order in text output.
+    /// become `null`, as serde_json does). Field order is kept: the workspace builds
+    /// serde_json with `preserve_order`, so its objects are insertion-ordered too.
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or(serde_json::Value::Null)

@@ -18,7 +18,8 @@ use lg_reflect::{
 };
 
 use crate::command::{
-    Command, CompareOp, ComponentTypeInfo, EntityFilter, EntityInfo, EntityRef, Outcome, Response,
+    Command, CompareOp, ComponentTypeInfo, EntityFilter, EntityInfo, EntityRef, Outcome,
+    ResourceInfo, Response,
 };
 use crate::error::CommandError;
 use crate::event::ChangeEvent;
@@ -112,6 +113,11 @@ fn apply_inner(
             scene.validate()?;
             batch(world, reg, &scene.to_spawn_commands(*keep_ids))
         }
+        Command::SetResource {
+            resource,
+            path,
+            value,
+        } => set_resource(world, reg, resource, path, value),
         Command::Undo | Command::Redo => Err(CommandError::NeedsHistory),
         Command::ListEntities {
             filter,
@@ -179,7 +185,76 @@ fn apply_inner(
                 scene: Scene::new(entities),
             }))
         }
+        Command::ListResources => Ok(Applied::query(Response::Resources {
+            resources: reg
+                .resources()
+                .map(|r| ResourceInfo {
+                    name: r.name().to_owned(),
+                    docs: r.schema().docs.clone(),
+                    present: r.get(world).is_some(),
+                    schema: r.schema().to_json_schema(),
+                })
+                .collect(),
+        })),
+        Command::GetResource { resource, path } => {
+            let r = resource_reg(reg, resource)?;
+            if r.get(world).is_none() {
+                return Err(CommandError::ResourceMissing {
+                    resource: resource.clone(),
+                });
+            }
+            let value = r
+                .get_path(world, path)
+                .map_err(|error| invalid(resource, error))?;
+            Ok(Applied::query(Response::Value { value }))
+        }
     }
+}
+
+fn resource_reg(
+    reg: &TypeRegistry,
+    name: &str,
+) -> Result<std::sync::Arc<lg_reflect::ResourceRegistration>, CommandError> {
+    reg.resource_or_err(name)
+        .cloned()
+        .map_err(CommandError::UnknownResource)
+}
+
+/// Like `set_component` / `set_field`, for a resource. The inverse is the same command
+/// with the old value (the whole old resource when no path was given: applied as a
+/// patch, it restores every reflected field).
+fn set_resource(
+    world: &mut World,
+    reg: &TypeRegistry,
+    resource: &str,
+    path: &str,
+    value: &Value,
+) -> Result<Applied, CommandError> {
+    let r = resource_reg(reg, resource)?;
+    let Some(full_old) = r.get(world) else {
+        return Err(CommandError::ResourceMissing {
+            resource: resource.to_owned(),
+        });
+    };
+    let old = if path.trim().is_empty() {
+        r.patch(world, value)
+            .map_err(|error| invalid(resource, error))?;
+        full_old
+    } else {
+        r.set_path(world, path, value.clone())
+            .map_err(|error| invalid(resource, error))?
+    };
+    Ok(Applied {
+        response: Response::Done,
+        inverse: Some(Command::SetResource {
+            resource: resource.to_owned(),
+            path: path.to_owned(),
+            value: old,
+        }),
+        events: vec![ChangeEvent::ResourceChanged {
+            resource: resource.to_owned(),
+        }],
+    })
 }
 
 // ---- helpers ---------------------------------------------------------------------------

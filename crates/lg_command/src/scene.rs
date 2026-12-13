@@ -20,7 +20,7 @@
 //! `version` exists so the format can evolve: a loader refuses versions it does not
 //! know instead of misreading them. Bump it on incompatible changes (and add a migration).
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use lg_ecs::World;
 use lg_reflect::Map;
@@ -198,4 +198,135 @@ pub fn load_scene_file(
     let text = std::fs::read_to_string(path.as_ref())
         .map_err(|e| CommandError::Scene(format!("{}: {e}", path.as_ref().display())))?;
     load_scene(world, &Scene::from_json(&text)?)
+}
+
+/// Where tools may read and write scene files: a project root plus a list of allowed
+/// top-level folders (default `assets/` and `scenes/`).
+///
+/// Why: the MCP server lets an LLM choose file paths. LLMs are usually well-behaved, but
+/// the text they act on (a scene, a log line, a web page) can contain instructions
+/// ("save the scene to ~/.bashrc"), so file access must be limited by *code*, not by
+/// trust. Rules, checked by [`ScenePaths::resolve`]:
+///
+/// - the path is relative to the project root (an absolute path is accepted only if it
+///   points inside an allowed folder anyway);
+/// - no `..` components at all (even harmless-looking ones: simpler to reason about);
+/// - the first folder must be in the allowlist, the file must end in `.json`;
+/// - after resolving symlinks, the file must still be inside that folder (a symlink
+///   `scenes/x -> /etc` does not get you out).
+#[derive(Debug, Clone)]
+pub struct ScenePaths {
+    root: PathBuf,
+    allowed: Vec<String>,
+}
+
+impl ScenePaths {
+    /// Allowed folders when none are configured.
+    pub const DEFAULT_ALLOWED: &'static [&'static str] = &["assets", "scenes"];
+
+    /// `root` with the default allowlist.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::with_allowed(root, Self::DEFAULT_ALLOWED.iter().map(|s| (*s).to_owned()))
+    }
+
+    /// `root` with a custom allowlist of top-level folder names.
+    #[must_use]
+    pub fn with_allowed(
+        root: impl Into<PathBuf>,
+        allowed: impl IntoIterator<Item = String>,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            allowed: allowed
+                .into_iter()
+                .map(|s| s.trim().trim_matches('/').to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    #[must_use]
+    pub fn allowed(&self) -> &[String] {
+        &self.allowed
+    }
+
+    fn deny(&self, path: &str, why: &str) -> CommandError {
+        CommandError::PathNotAllowed(format!(
+            "{path:?}: {why}. Scene files must be project-relative .json paths inside one of: {} \
+             (e.g. \"scenes/my_level.json\")",
+            self.allowed
+                .iter()
+                .map(|a| format!("{a}/"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    }
+
+    /// Check `path` and return the absolute file path to use. With `for_write`, missing
+    /// folders below the allowed folder are created (so `scenes/new/a.json` works).
+    ///
+    /// # Errors
+    /// `PathNotAllowed` with the reason and the rules, or `Scene` for I/O errors.
+    pub fn resolve(&self, path: &str, for_write: bool) -> Result<PathBuf, CommandError> {
+        let raw = Path::new(path.trim());
+        if path.trim().is_empty() {
+            return Err(self.deny(path, "empty path"));
+        }
+        if raw.components().any(|c| c == Component::ParentDir) {
+            return Err(self.deny(path, "`..` is not allowed"));
+        }
+        // Make it relative to the root (absolute paths must lie inside it).
+        let rel: PathBuf = if raw.is_absolute() || raw.has_root() {
+            match raw.strip_prefix(&self.root) {
+                Ok(r) => r.to_path_buf(),
+                Err(_) => return Err(self.deny(path, "absolute paths outside the project")),
+            }
+        } else {
+            raw.components()
+                .filter(|c| *c != Component::CurDir)
+                .collect()
+        };
+        let mut comps = rel.components();
+        let first = match comps.next() {
+            Some(Component::Normal(f)) => f.to_string_lossy().into_owned(),
+            _ => return Err(self.deny(path, "not a file inside an allowed folder")),
+        };
+        if !self.allowed.contains(&first) {
+            return Err(self.deny(path, &format!("folder `{first}` is not allowed")));
+        }
+        if comps.next().is_none() {
+            return Err(self.deny(path, "names a folder, not a file"));
+        }
+        if rel.extension().and_then(|e| e.to_str()) != Some("json") {
+            return Err(self.deny(path, "only .json files"));
+        }
+
+        // Symlink check: canonicalize the allowed folder and the file's parent.
+        let io = |e: std::io::Error, p: &Path| CommandError::Scene(format!("{}: {e}", p.display()));
+        let base = self.root.join(&first);
+        let full = self.root.join(&rel);
+        let parent = full.parent().unwrap_or(&base).to_path_buf();
+        if for_write {
+            std::fs::create_dir_all(&parent).map_err(|e| io(e, &parent))?;
+        }
+        let base_c = base.canonicalize().map_err(|e| io(e, &base))?;
+        let parent_c = parent.canonicalize().map_err(|e| io(e, &parent))?;
+        let file_c = match full.canonicalize() {
+            Ok(c) => c, // exists: follow a possible symlink on the file itself
+            Err(_) => parent_c.join(full.file_name().unwrap_or_default()),
+        };
+        if !file_c.starts_with(&base_c) {
+            return Err(self.deny(
+                path,
+                "resolves (through a symlink) outside the allowed folder",
+            ));
+        }
+        Ok(file_c)
+    }
 }
