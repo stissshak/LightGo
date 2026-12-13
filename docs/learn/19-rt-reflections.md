@@ -175,13 +175,19 @@ for glossy surfaces).
 
 ## 7. Cost
 
-Measured on the RTX 4060 Laptop, 1920x1080 output, Balanced preset (TAA, render scale
-0.83 = 1594x896 traced), `shade` pass GPU ms (the only pass that changes; the specular
-history pass already ran):
+Measured on the RTX 4060 Laptop, 1920x1080 at native render scale (TAA), spawn view,
+`shade` pass GPU ms (the only pass that changes noticeably; the specular history pass
+already ran before):
 
 | Scene | reflections off | on (cutoff 0.6) | extra |
 |-------|-----------------|-----------------|-------|
-| see the report table in the commit / AGENTS.md | | | |
+| default level | 0.88 | 1.28 | +0.40 |
+| lights_demo | 1.94 | 2.51 | +0.57 |
+| pbr_demo (with the sample models) | 1.42 | 2.41 | +0.99 |
+
+At the Balanced preset's render scale 0.83 (1594x896): default +0.17 ms (0.49 -> 0.66),
+pbr_demo +0.69 ms (0.85 -> 1.54). Within the 1.5 ms budget; pbr_demo is the worst case
+(dozens of smooth spheres and the glossy floor all in view).
 
 The cost scales with the number of pixels below the cutoff (a scene of rough concrete
 costs almost nothing) and with the render scale. Lowering the cutoff (0.4) skips the

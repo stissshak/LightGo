@@ -197,6 +197,15 @@ id + 1, triangle; G-buffer binding 11); `hybrid_shade.comp` then runs the same s
 pixel's camera ray with that triangle instead of tracing it. Edit shading in
 `scene_shading.glsl` only. GPU timer labels: `raster` + `shade` vs `trace`.
 
+**RT reflections** (`docs/learn/19-rt-reflections.md`; `RenderSettings.reflections`, off by
+default, + `reflection_cutoff` 0.6; client `LIGHTGO_REFLECTIONS=on|off|<cutoff>`; debug view
+`Reflections`): in `scene_shading.glsl`, pixels below the cutoff trace one VNDF-sampled GGX
+ray (`trace_reflection`: simplified hit material, 1 shadow ray per light, sky on miss) that
+replaces the sky-only specular ambient (linear blend over the last 0.1 roughness), written
+to `lit_specular` (temporal specular history + clamp; no virtual motion / spatial filter
+yet). Cutoff = `TracePushConstants.reflection_cutoff` (offset 236, 0 = off). CPU copies and
+tests: `pbr.rs` `sample_ggx_vndf`, `ggx_vndf_pdf`, `reflection_blend`.
+
 **Arena volumes** (`docs/learn/16-arena-gameplay-volumes.md`, `crates/lg_engine/src/gameplay.rs`,
 `crates/lg_game/src/gameplay.rs`): `TriggerVolume` + `JumpPad` / `Teleporter` (destination
 by entity `Name`, exit faces its -Z). Applied right after `step` by `step_with_volumes` on
