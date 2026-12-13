@@ -1,0 +1,59 @@
+// SMAA 1x pass 1/3: luma edge detection (Jimenez et al. 2012, "SMAA: Enhanced
+// Subpixel Morphological Antialiasing"; compute port of `SMAALumaEdgeDetectionPS` from
+// the MIT-licensed reference SMAA.hlsl, see crates/lg_render/data/smaa/README.md).
+//
+// Each pixel records whether there is an edge on its *left* (r) and *top* (g) side:
+// the luma difference to that neighbor is above a threshold, and not much smaller than
+// the biggest difference around ("local contrast adaptation": next to a strong edge, a
+// weak parallel edge is a texture detail, not an edge to smooth).
+//
+// The dispatch covers one extra column and row: they get "no edge", so the later passes'
+// searches stop at the render rectangle instead of reading stale edges beyond it (the
+// images are bigger than the rectangle, see post_common.glsl).
+#version 460
+
+#include "post_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// SMAA_PRESET_HIGH.
+const float SMAA_THRESHOLD = 0.1;
+const float SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR = 2.0;
+
+float luma(ivec2 q) {
+    q = clamp(q, ivec2(0), ivec2(pc.render_size) - 1);
+    return perceptual_luma(texelFetch(sampler2D(post_tex[pc.src], s_linear), q, 0).rgb);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(pc.render_size);
+    if (p.x > size.x || p.y > size.y || any(greaterThanEqual(p, imageSize(smaa_edges_img)))) {
+        return;
+    }
+    if (p.x == size.x || p.y == size.y) {
+        imageStore(smaa_edges_img, p, vec4(0.0));  // the border: no edges
+        return;
+    }
+    float l = luma(p);
+    float l_left = luma(p + ivec2(-1, 0));
+    float l_top = luma(p + ivec2(0, -1));
+    vec4 delta;
+    delta.xy = abs(l - vec2(l_left, l_top));
+    vec2 edges = step(vec2(SMAA_THRESHOLD), delta.xy);
+    if (dot(edges, vec2(1.0)) == 0.0) {
+        imageStore(smaa_edges_img, p, vec4(0.0));
+        return;
+    }
+    float l_right = luma(p + ivec2(1, 0));
+    float l_bottom = luma(p + ivec2(0, 1));
+    delta.zw = abs(l - vec2(l_right, l_bottom));
+    vec2 max_delta = max(delta.xy, delta.zw);
+    float l_leftleft = luma(p + ivec2(-2, 0));
+    float l_toptop = luma(p + ivec2(0, -2));
+    delta.zw = abs(vec2(l_left, l_top) - vec2(l_leftleft, l_toptop));
+    max_delta = max(max_delta.xy, delta.zw);
+    float final_delta = max(max_delta.x, max_delta.y);
+    edges.xy *= step(final_delta, SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR * delta.xy);
+    imageStore(smaa_edges_img, p, vec4(edges, 0.0, 0.0));
+}

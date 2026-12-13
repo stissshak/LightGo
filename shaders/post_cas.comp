@@ -1,0 +1,55 @@
+// Contrast Adaptive Sharpening, after AA and upscaling (output resolution). Implemented
+// from AMD FidelityFX CAS's published algorithm (MIT; see docs/learn/15 and post/math.rs
+// `cas_channel`, the CPU copy with tests).
+//
+// A sharpening filter subtracts a bit of the neighbors from each pixel. Applied evenly,
+// that makes hard edges ring (dark/bright halos) and clips them. CAS measures, per pixel
+// and channel, how much room the 3x3 neighborhood has before 0 or 1 (min and max over
+// the cross plus the corners), and sharpens soft detail fully but edges that already span
+// the range hardly at all. Input must be in 0..1 (it is: tonemapped color).
+#version 460
+
+#include "post_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+vec3 load(ivec2 p) {
+    ivec2 q = clamp(p, ivec2(0), ivec2(pc.output_size) - 1);
+    return clamp(texelFetch(sampler2D(post_tex[pc.src], s_linear), q, 0).rgb, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (c.x >= int(pc.output_size.x) || c.y >= int(pc.output_size.y)) {
+        return;
+    }
+    // a b c
+    // d e f
+    // g h i
+    vec3 a = load(c + ivec2(-1, -1));
+    vec3 b = load(c + ivec2(0, -1));
+    vec3 cc = load(c + ivec2(1, -1));
+    vec3 d = load(c + ivec2(-1, 0));
+    vec3 e = load(c);
+    vec3 f = load(c + ivec2(1, 0));
+    vec3 g = load(c + ivec2(-1, 1));
+    vec3 h = load(c + ivec2(0, 1));
+    vec3 i = load(c + ivec2(1, 1));
+
+    // Soft min and max: the cross, plus the full 3x3 (so the result is 0..2).
+    vec3 mn = min(min(min(d, e), min(f, b)), h);
+    vec3 mn2 = min(mn, min(min(a, cc), min(g, i)));
+    mn += mn2;
+    vec3 mx = max(max(max(d, e), max(f, b)), h);
+    vec3 mx2 = max(mx, max(max(a, cc), max(g, i)));
+    mx += mx2;
+
+    // Headroom: how far the neighborhood is from black and from white, relative to its
+    // brightness. sqrt shapes the response (as in CAS).
+    vec3 amp = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-5)), 0.0, 1.0));
+    // Negative lobe -1/8 (gentle) .. -1/5 (strong).
+    float peak = -1.0 / mix(8.0, 5.0, clamp(pc.sharpness, 0.0, 1.0));
+    vec3 w = amp * peak;
+    vec3 color = ((b + d + f + h) * w + e) / (1.0 + 4.0 * w);
+    imageStore(post_img[pc.dst], c, vec4(clamp(color, 0.0, 1.0), 1.0));
+}

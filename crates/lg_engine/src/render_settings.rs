@@ -4,9 +4,14 @@
 //! files do not save it (it describes the viewer's machine, not the level).
 //!
 //! The engine does not depend on the renderer: the apps copy these fields into
-//! `lg_render::DenoiseSettings` every frame. See `docs/learn/14-denoising.md`.
+//! `lg_render::DenoiseSettings` and `lg_render::PostSettings` every frame. See
+//! `docs/learn/14-denoising.md` and `docs/learn/15-anti-aliasing-and-upscaling.md`.
+//!
+//! Anti-aliasing, render scale and sharpening are *player* options (the client saves
+//! them in its settings file); [`QualityPreset`] bundles common choices.
 
-/// Resource: how the ray traced lighting is denoised, and which debug view is shown.
+/// Resource: how the ray traced lighting is denoised, how the image is anti-aliased and
+/// upscaled, and which debug view is shown.
 #[derive(Debug, Clone, Copy, PartialEq, lg_reflect::Reflect)]
 #[reflect(default)]
 pub struct RenderSettings {
@@ -23,6 +28,18 @@ pub struct RenderSettings {
     pub temporal_alpha: f32,
     /// What the viewport shows: the final image or an intermediate buffer.
     pub debug_view: DebugView,
+    /// Anti-aliasing: Off (sharpest, edges shimmer), Fxaa (cheap, soft), Smaa (sharp edges,
+    /// single frame), Taa (smoothest and most stable, slight blur and ghosting in motion;
+    /// also the upscaler when render_scale < 1).
+    pub aa: AntiAliasing,
+    /// Fraction of the window (per side) that is ray traced, 0.5..1. Below 1 the image is
+    /// upscaled: by the TAA (TAAU) when aa is Taa, by a bicubic filter otherwise. 0.67 traces
+    /// 45% of the pixels.
+    #[reflect(range(0.5, 1.0))]
+    pub render_scale: f32,
+    /// Contrast Adaptive Sharpening after AA and upscaling, 0 (off)..1 (strong).
+    #[reflect(range(0.0, 1.0))]
+    pub sharpen: f32,
 }
 
 impl Default for RenderSettings {
@@ -32,7 +49,150 @@ impl Default for RenderSettings {
             atrous_iterations: 5,
             temporal_alpha: 0.1,
             debug_view: DebugView::Final,
+            ..Self::from_preset(QualityPreset::DEFAULT)
         }
+    }
+}
+
+impl RenderSettings {
+    /// The default settings with `preset`'s anti-aliasing, render scale and sharpening.
+    #[must_use]
+    pub fn from_preset(preset: QualityPreset) -> Self {
+        let (aa, render_scale, sharpen) = preset.values();
+        Self {
+            denoiser: true,
+            atrous_iterations: 5,
+            temporal_alpha: 0.1,
+            debug_view: DebugView::Final,
+            aa,
+            render_scale,
+            sharpen,
+        }
+    }
+
+    /// Set the anti-aliasing, render scale and sharpening of `preset` (the rest stays).
+    pub fn apply_preset(&mut self, preset: QualityPreset) {
+        (self.aa, self.render_scale, self.sharpen) = preset.values();
+    }
+
+    /// The preset these settings match, if any (menus show it as selected).
+    #[must_use]
+    pub fn preset(&self) -> Option<QualityPreset> {
+        QualityPreset::ALL
+            .into_iter()
+            .find(|p| p.values() == (self.aa, self.render_scale, self.sharpen))
+    }
+}
+
+/// Anti-aliasing mode (same variants as `lg_render::AntiAliasing`). See
+/// `docs/learn/15-anti-aliasing-and-upscaling.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, lg_reflect::Reflect)]
+pub enum AntiAliasing {
+    /// No anti-aliasing: sharpest, no smearing, edges shimmer.
+    Off,
+    /// FXAA: one cheap pass that blurs along detected edges.
+    Fxaa,
+    /// SMAA 1x: pattern-aware edge blending, sharper than FXAA.
+    Smaa,
+    /// Temporal AA (and the upscaler at render scales below 1).
+    #[default]
+    Taa,
+}
+
+impl AntiAliasing {
+    /// Every mode, in menu order.
+    pub const ALL: [Self; 4] = [Self::Off, Self::Fxaa, Self::Smaa, Self::Taa];
+
+    /// Menu label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Fxaa => "FXAA",
+            Self::Smaa => "SMAA 1x",
+            Self::Taa => "TAA",
+        }
+    }
+
+    /// Short lower-case name (the client's `LIGHTGO_AA` values; same as
+    /// `lg_render::AntiAliasing::name`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Fxaa => "fxaa",
+            Self::Smaa => "smaa",
+            Self::Taa => "taa",
+        }
+    }
+
+    /// Inverse of [`AntiAliasing::name`] (case-insensitive).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|v| v.name().eq_ignore_ascii_case(name.trim()))
+    }
+}
+
+/// A named bundle of anti-aliasing, render scale and sharpening (the player-facing
+/// "graphics quality" choice).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QualityPreset {
+    /// SMAA at native resolution, no sharpening: crisp, nothing temporal (no ghosting, no
+    /// motion blur-like softness), the lowest latency to a readable image. What many
+    /// competitive players pick.
+    Competitive,
+    /// TAA at native resolution with light sharpening: the smoothest, most stable image.
+    Balanced,
+    /// TAA upscaling from 67% (45% of the pixels traced) with CAS sharpening: frame rate
+    /// first.
+    Performance,
+}
+
+impl QualityPreset {
+    /// Every preset, in menu order.
+    pub const ALL: [Self; 3] = [Self::Competitive, Self::Balanced, Self::Performance];
+    /// What a fresh install uses.
+    pub const DEFAULT: Self = Self::Balanced;
+
+    /// `(aa, render_scale, sharpen)`.
+    #[must_use]
+    pub fn values(self) -> (AntiAliasing, f32, f32) {
+        match self {
+            Self::Competitive => (AntiAliasing::Smaa, 1.0, 0.0),
+            // TAA's history resampling softens a little; a light CAS gives it back.
+            Self::Balanced => (AntiAliasing::Taa, 1.0, 0.2),
+            Self::Performance => (AntiAliasing::Taa, 0.67, 0.5),
+        }
+    }
+
+    /// Menu label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Competitive => "Competitive",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+        }
+    }
+
+    /// Short lower-case name (the client's `LIGHTGO_QUALITY` values).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Competitive => "competitive",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+
+    /// Inverse of [`QualityPreset::name`] (case-insensitive).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|v| v.name().eq_ignore_ascii_case(name.trim()))
     }
 }
 
@@ -154,6 +314,30 @@ mod tests {
             r.set_path(&mut world, "debug_view", Value::from("Sparkles"))
                 .is_err()
         );
+        // Anti-aliasing: enum by variant name, ranges enforced.
+        r.set_path(&mut world, "aa", Value::from("Smaa")).unwrap();
+        r.set_path(&mut world, "render_scale", Value::Float(0.67))
+            .unwrap();
+        r.set_path(&mut world, "sharpen", Value::Float(0.5))
+            .unwrap();
+        let s = *world.resource::<RenderSettings>().unwrap();
+        assert_eq!(
+            (s.aa, s.render_scale, s.sharpen),
+            (AntiAliasing::Smaa, 0.67, 0.5)
+        );
+        assert!(r.set_path(&mut world, "aa", Value::from("Msaa")).is_err());
+        assert!(
+            r.set_path(&mut world, "render_scale", Value::Float(0.25))
+                .is_err()
+        );
+        assert!(
+            r.set_path(&mut world, "render_scale", Value::Float(1.5))
+                .is_err()
+        );
+        assert!(
+            r.set_path(&mut world, "sharpen", Value::Float(-0.1))
+                .is_err()
+        );
         // Partial JSON fills the rest from Default.
         let built: RenderSettings = lg_reflect::from_json(r#"{"denoiser": false}"#).unwrap();
         assert_eq!(
@@ -163,6 +347,48 @@ mod tests {
                 ..RenderSettings::default()
             }
         );
+    }
+
+    #[test]
+    fn presets() {
+        // The default is Balanced; every preset is recognized after being applied.
+        assert_eq!(
+            RenderSettings::default().preset(),
+            Some(QualityPreset::Balanced)
+        );
+        for p in QualityPreset::ALL {
+            let mut s = RenderSettings {
+                denoiser: false,
+                debug_view: DebugView::Depth,
+                ..RenderSettings::default()
+            };
+            s.apply_preset(p);
+            assert_eq!(s.preset(), Some(p));
+            // Only the three AA fields change.
+            assert!(!s.denoiser && s.debug_view == DebugView::Depth);
+            assert_eq!(QualityPreset::from_name(p.name()), Some(p));
+            assert!(!p.label().is_empty());
+            // Every preset is inside the reflected ranges.
+            let (_, scale, sharpen) = p.values();
+            assert!((0.5..=1.0).contains(&scale) && (0.0..=1.0).contains(&sharpen));
+        }
+        // The owner's spec: Competitive = no temporal AA, native, no sharpening;
+        // Balanced = TAA native; Performance = TAA at 0.67 with CAS.
+        let (aa, scale, sharpen) = QualityPreset::Competitive.values();
+        assert!(aa != AntiAliasing::Taa && scale == 1.0 && sharpen == 0.0);
+        assert_eq!(QualityPreset::Balanced.values().0, AntiAliasing::Taa);
+        assert_eq!(QualityPreset::Balanced.values().1, 1.0);
+        let (aa, scale, sharpen) = QualityPreset::Performance.values();
+        assert!(aa == AntiAliasing::Taa && scale == 0.67 && sharpen > 0.0);
+        // A custom mix matches no preset.
+        let custom = RenderSettings {
+            aa: AntiAliasing::Fxaa,
+            ..RenderSettings::default()
+        };
+        assert_eq!(custom.preset(), None);
+        for aa in AntiAliasing::ALL {
+            assert_eq!(AntiAliasing::from_name(aa.name()), Some(aa));
+        }
     }
 
     #[test]

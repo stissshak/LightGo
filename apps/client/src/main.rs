@@ -19,8 +19,10 @@
 //!
 //! Controls: click to capture the mouse, WASD to move, Space to jump, Ctrl or C to crouch,
 //! mouse to look, left mouse fires, R reloads, 1 / 2 select rifle / rocket launcher
-//! (online), F3 toggles the HUD's FPS / network line. Escape releases the mouse;
-//! Escape again (or closing the window) quits.
+//! (online), F3 toggles the HUD's FPS / network line. Graphics: F4 cycles the quality
+//! presets (Competitive, Balanced, Performance), F5 the anti-aliasing (Off, FXAA, SMAA,
+//! TAA), F6 the render scale (100, 83, 67, 50%); the choice is saved (`settings.rs`).
+//! Escape releases the mouse; Escape again (or closing the window) quits.
 //!
 //! Environment variables:
 //! - `LIGHTGO_SMOKE_TEST_SECS=4 cargo run -p client` resizes the window halfway through
@@ -33,6 +35,12 @@
 //!   `RenderSettings` resource; tools can change it live with `set_resource`).
 //!   `LIGHTGO_DENOISE=0` starts with the denoiser off; `LIGHTGO_SHADOW_SAMPLES=1`
 //!   overrides the level's `Environment.shadow_samples` (see `docs/learn/14-denoising.md`).
+//! - Graphics options (`docs/learn/15-anti-aliasing-and-upscaling.md`), for this run only
+//!   (not saved): `LIGHTGO_QUALITY=competitive|balanced|performance` (a preset), then
+//!   `LIGHTGO_AA=off|fxaa|smaa|taa`, `LIGHTGO_RENDER_SCALE=0.67` (0.5..1),
+//!   `LIGHTGO_SHARPEN=0.5` (CAS, 0..1). The saved choice lives in `client_settings.json`
+//!   in the user config folder (`LIGHTGO_CLIENT_SETTINGS=file.json` moves it).
+//! - `LIGHTGO_WINDOW_SIZE=1920x1080` opens the window at that size (benchmarks).
 //! - `LIGHTGO_AUTO_STRAFE=1.5` (offline) holds strafe right/left, switching direction
 //!   every 1.5 s: a scripted moving camera for screenshots of the denoiser's ghosting.
 //! - `LIGHTGO_LEVEL=path/to/level.glb` loads another glTF/GLB file;
@@ -67,6 +75,7 @@ mod net_game;
 mod players;
 mod remote;
 mod session;
+mod settings;
 
 use std::collections::HashSet;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -150,6 +159,9 @@ struct Client {
     screenshot_delay: Duration,
     /// `LIGHTGO_AUTO_STRAFE`: seconds between strafe direction changes (scripted input).
     auto_strafe: Option<f32>,
+    /// The graphics options as last loaded or saved: when the world's differ (F4-F6, a
+    /// tool), they are saved.
+    graphics_saved: settings::Graphics,
 }
 
 struct SmokeTest {
@@ -199,6 +211,7 @@ impl Client {
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|s| *s > 0.0),
+            graphics_saved: settings::Graphics::default(),
         }
     }
 }
@@ -257,7 +270,7 @@ impl App for Client {
         {
             session.set_sensitivity(sensitivity.to_radians());
         }
-        init_render_settings(session.world_mut());
+        self.graphics_saved = init_render_settings(session.world_mut());
         // Until the first once-per-second update, the HUD's status line shows the title.
         self.hud.set_stats(0.0, session.title());
         self.session = Some(session);
@@ -292,6 +305,25 @@ impl App for Client {
         let captured = window.is_cursor_captured() && !just_captured;
         if input.was_key_pressed(KeyCode::F3) {
             self.hud.toggle_status();
+        }
+        // Graphics hotkeys: change the RenderSettings resource (saved below).
+        let graphics_keys: [(KeyCode, fn(&mut RenderSettings)); 3] = [
+            (KeyCode::F4, settings::cycle_preset),
+            (KeyCode::F5, settings::cycle_aa),
+            (KeyCode::F6, settings::cycle_scale),
+        ];
+        for (key, change) in graphics_keys {
+            if input.was_key_pressed(key)
+                && let Some(session) = &mut self.session
+            {
+                let mut s = session
+                    .world()
+                    .resource::<RenderSettings>()
+                    .copied()
+                    .unwrap_or_default();
+                change(&mut s);
+                session.world_mut().insert_resource(s);
+            }
         }
 
         if let Some(smoke) = &mut self.smoke_test {
@@ -363,6 +395,20 @@ impl App for Client {
         );
         renderer.set_level_instances(&self.level_instances)?;
         renderer.set_denoise_settings(&denoise_settings(session.world()));
+        renderer.set_post_settings(&post_settings(session.world()));
+        // The player (F4-F6) or a tool changed the graphics options: remember the choice.
+        let graphics = settings::Graphics::of(
+            &session
+                .world()
+                .resource::<RenderSettings>()
+                .copied()
+                .unwrap_or_default(),
+        );
+        if graphics != self.graphics_saved {
+            log::info!("Graphics: {}", graphics.describe());
+            graphics.save();
+            self.graphics_saved = graphics;
+        }
         // The lights as they are now (tools may add, move or recolor them).
         self.light_gather
             .update(session.world(), view.camera.translation, renderer);
@@ -387,6 +433,11 @@ impl App for Client {
                 }
             }
             let passes = renderer.take_gpu_pass_times();
+            status.push_str(" | ");
+            status.push_str(&graphics.describe());
+            if let Some((r, o)) = renderer.resolution().filter(|(r, o)| r != o) {
+                status.push_str(&format!(" {}x{}->{}x{}", r.0, r.1, o.0, o.1));
+            }
             log::info!(
                 "{status} | {fps:.1} FPS | {} | eye ({:.2}, {:.2}, {:.2}){}",
                 format_waits(&waits, &passes),
@@ -494,13 +545,47 @@ fn format_waits(waits: &WaitStats, passes: &[lg_render::GpuPassTime]) -> String 
 }
 
 /// Put a [`RenderSettings`] resource into the session's world (tools read and change it
-/// with `get_resource` / `set_resource`), from the environment variables
-/// `LIGHTGO_DEBUG_VIEW` and `LIGHTGO_DENOISE`; apply `LIGHTGO_SHADOW_SAMPLES`.
-fn init_render_settings(world: &mut World) {
+/// with `get_resource` / `set_resource`): the saved graphics options (`settings.rs`),
+/// then the environment variables `LIGHTGO_QUALITY`, `LIGHTGO_AA`,
+/// `LIGHTGO_RENDER_SCALE`, `LIGHTGO_SHARPEN`, `LIGHTGO_DEBUG_VIEW` and `LIGHTGO_DENOISE`;
+/// apply `LIGHTGO_SHADOW_SAMPLES`. Returns the graphics options in effect (the baseline
+/// for "did the player change them?").
+fn init_render_settings(world: &mut World) -> settings::Graphics {
     let mut settings = world
         .resource::<RenderSettings>()
         .copied()
         .unwrap_or_default();
+    settings::Graphics::load().apply(&mut settings);
+    let env = |k: &str| std::env::var(k).ok();
+    if let Some(name) = env("LIGHTGO_QUALITY") {
+        match lg_engine::QualityPreset::from_name(&name) {
+            Some(p) => settings.apply_preset(p),
+            None => log::warn!(
+                "LIGHTGO_QUALITY={name:?} unknown; one of: {}",
+                lg_engine::QualityPreset::ALL
+                    .map(lg_engine::QualityPreset::name)
+                    .join(", ")
+            ),
+        }
+    }
+    if let Some(name) = env("LIGHTGO_AA") {
+        match lg_engine::AntiAliasing::from_name(&name) {
+            Some(aa) => settings.aa = aa,
+            None => log::warn!("LIGHTGO_AA={name:?} unknown; one of: off, fxaa, smaa, taa"),
+        }
+    }
+    let number = |k: &str, lo: f32, hi: f32| {
+        env(k)
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(lo, hi))
+    };
+    if let Some(scale) = number("LIGHTGO_RENDER_SCALE", 0.5, 1.0) {
+        settings.render_scale = scale;
+    }
+    if let Some(sharpen) = number("LIGHTGO_SHARPEN", 0.0, 1.0) {
+        settings.sharpen = sharpen;
+    }
     if let Ok(name) = std::env::var("LIGHTGO_DEBUG_VIEW") {
         match lg_engine::DebugView::from_name(&name) {
             Some(view) => settings.debug_view = view,
@@ -524,12 +609,15 @@ fn init_render_settings(world: &mut World) {
         env.shadow_samples = n.clamp(1, 8);
         world.insert_resource(env);
     }
+    let graphics = settings::Graphics::of(&settings);
     log::info!(
-        "Render settings: denoiser {}, {} a-trous iteration(s), debug view {}",
+        "Render settings: {}, denoiser {}, {} a-trous iteration(s), debug view {}",
+        graphics.describe(),
         if settings.denoiser { "on" } else { "off" },
         settings.atrous_iterations,
         settings.debug_view.name()
     );
+    graphics
 }
 
 /// The world's [`RenderSettings`] as the renderer's denoiser settings (field by field:
@@ -544,6 +632,20 @@ fn denoise_settings(world: &World) -> lg_render::DenoiseSettings {
         atrous_iterations: s.atrous_iterations,
         temporal_alpha: s.temporal_alpha,
         debug_view: lg_render::DebugView::from_name(s.debug_view.name()).unwrap_or_default(),
+    }
+}
+
+/// The world's [`RenderSettings`] as the renderer's post-processing settings
+/// (anti-aliasing, render scale, sharpening).
+fn post_settings(world: &World) -> lg_render::PostSettings {
+    let s = world
+        .resource::<RenderSettings>()
+        .copied()
+        .unwrap_or_default();
+    lg_render::PostSettings {
+        aa: lg_render::AntiAliasing::from_name(s.aa.name()).unwrap_or_default(),
+        render_scale: s.render_scale,
+        sharpen: s.sharpen,
     }
 }
 
@@ -735,9 +837,17 @@ impl LightGather {
 fn main() -> Result<()> {
     lg_core::log_init::init();
     let args = parse_args()?;
-    let config = WindowConfig {
+    let mut config = WindowConfig {
         title: "LightGo".to_owned(),
         ..WindowConfig::default()
     };
+    // `LIGHTGO_WINDOW_SIZE=1920x1080`: open at that size (benchmarks at a fixed output).
+    if let Some((w, h)) = std::env::var("LIGHTGO_WINDOW_SIZE").ok().and_then(|v| {
+        let (w, h) = v.trim().split_once(['x', 'X'])?;
+        Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+    }) {
+        config.width = w.clamp(64, 8192);
+        config.height = h.clamp(64, 8192);
+    }
     lg_platform::run(config, Client::new(args))
 }

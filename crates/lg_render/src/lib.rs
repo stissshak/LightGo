@@ -14,6 +14,11 @@
 //! one shadow ray per light. [`Renderer::set_denoise_settings`] switches it and picks
 //! debug views.
 //!
+//! Milestone 7b (stage 1): anti-aliasing (FXAA, SMAA, TAA), a render scale below native
+//! with upscaling (TAAU, or bicubic for the other modes) and CAS sharpening, all after
+//! the tonemap ([`post`], `docs/learn/15-anti-aliasing-and-upscaling.md`), chosen with
+//! [`Renderer::set_post_settings`].
+//!
 //! Feature `egui`: a painter for [egui](https://github.com/emilk/egui) GUIs
 //! ([`Renderer::set_egui`]), drawn last, on top of the frame and the overlay. The editor
 //! (`apps/editor`) uses it; see `docs/learn/11-editor.md`.
@@ -34,6 +39,7 @@ mod lights;
 mod overlay;
 mod overlay_pass;
 pub mod pbr;
+pub mod post;
 mod renderer;
 mod scene;
 mod screenshot;
@@ -46,6 +52,7 @@ pub use dynamic::{DynamicInstance, MaterialDesc, MeshHandle};
 pub use gpu_timer::GpuPassTime;
 pub use lights::{Environment, Light, LightType, MAX_LIGHTS};
 pub use overlay::{Anchor, Color, Overlay, OverlayVertex, srgb_to_linear, text_size};
+pub use post::{AntiAliasing, PostSettings};
 pub use renderer::{
     FrameParams, LevelInstance, PresentModePreference, Renderer, RendererOptions, Screenshot,
     Viewport, WaitStats,

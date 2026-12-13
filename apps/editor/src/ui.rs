@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, Pos2, Stroke};
 use lg_command::{Command, EntityRef};
-use lg_engine::{DebugView, RenderSettings};
+use lg_engine::{AntiAliasing, DebugView, QualityPreset, RenderSettings};
 use lg_math::{Transform, Vec2, Vec3};
 use lg_reflect::ReflectWorldExt;
 
@@ -1266,10 +1266,11 @@ pub fn find_gltf_files(root: &std::path::Path, allowed: &[String]) -> Vec<String
     out
 }
 
-/// View > denoiser toggle and debug views: the `RenderSettings` resource (see
-/// `docs/learn/14-denoising.md`). A viewer setting, not an edit of the level: set directly
-/// (no undo), in the active world (the play copy while playing) *and* the edit world, so
-/// it survives Stop. Tools change the same resource with `set_resource`.
+/// View > denoiser toggle, debug views and anti-aliasing: the `RenderSettings` resource
+/// (see `docs/learn/14-denoising.md` and `15-anti-aliasing-and-upscaling.md`). A viewer
+/// setting, not an edit of the level: set directly (no undo), in the active world (the
+/// play copy while playing) *and* the edit world, so it survives Stop. Tools change the
+/// same resource with `set_resource`.
 fn render_settings_menu(ui: &mut egui::Ui, doc: &mut Doc) {
     let current = doc
         .world()
@@ -1284,11 +1285,43 @@ fn render_settings_menu(ui: &mut egui::Ui, doc: &mut Doc) {
             ui.radio_value(&mut s.debug_view, view, view.label());
         }
     });
+    ui.menu_button("Anti-aliasing", |ui| anti_aliasing_menu(ui, &mut s));
     if s != current {
         doc.edit_world_mut().insert_resource(s);
         let (world, _, _) = doc.split();
         world.insert_resource(s);
     }
+}
+
+/// View > Anti-aliasing: presets, mode, render scale, sharpening.
+fn anti_aliasing_menu(ui: &mut egui::Ui, s: &mut RenderSettings) {
+    ui.label(egui::RichText::new("Preset").weak());
+    let current = s.preset();
+    for p in QualityPreset::ALL {
+        if ui.radio(current == Some(p), p.label()).clicked() {
+            s.apply_preset(p);
+        }
+    }
+    ui.separator();
+    ui.label(egui::RichText::new("Mode").weak());
+    for aa in AntiAliasing::ALL {
+        ui.radio_value(&mut s.aa, aa, aa.label());
+    }
+    ui.separator();
+    ui.add(
+        egui::Slider::new(&mut s.render_scale, 0.5..=1.0)
+            .text("Render scale")
+            .fixed_decimals(2),
+    )
+    .on_hover_text(
+        "Fraction of the viewport (per side) that is ray traced; TAA upscales (TAAU), \
+         the other modes use a bicubic filter",
+    );
+    ui.add(
+        egui::Slider::new(&mut s.sharpen, 0.0..=1.0)
+            .text("Sharpen (CAS)")
+            .fixed_decimals(2),
+    );
 }
 
 #[cfg(test)]

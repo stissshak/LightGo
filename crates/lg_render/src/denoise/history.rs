@@ -21,7 +21,8 @@ pub const CAMERA_CUT_DISTANCE: f32 = 2.5;
 pub enum ResetReason {
     /// Nothing was rendered before (or since the scene was loaded).
     FirstFrame,
-    /// The traced rectangle changed size (window resize, editor panels moved).
+    /// The traced rectangle or the output rectangle changed size (window resize, editor
+    /// panels moved, render scale changed).
     Resized,
     /// The app asked for it ([`crate::FrameParams::reset_history`]).
     Requested,
@@ -29,15 +30,23 @@ pub enum ResetReason {
     CameraCut,
     /// The denoiser was just switched on: its history is stale.
     DenoiserEnabled,
+    /// Temporal anti-aliasing was just switched on: its history is stale (and the camera
+    /// starts jittering).
+    TemporalAaEnabled,
 }
 
 /// What the history check needs to know about a frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameState {
-    /// Size of the traced rectangle in pixels.
+    /// Size of the traced rectangle in pixels (the render resolution).
     pub size: (u32, u32),
+    /// Size of the rectangle shown (the output resolution: window or editor viewport).
+    /// The TAA history lives at this size.
+    pub output_size: (u32, u32),
     pub camera_position: Vec3,
     pub denoise_enabled: bool,
+    /// Temporal anti-aliasing (jitter + history) is on.
+    pub temporal_aa: bool,
 }
 
 /// Should this frame start a fresh history? `prev` is the last *rendered* frame (`None`
@@ -53,10 +62,12 @@ pub fn reset_reason(
     };
     if requested {
         Some(ResetReason::Requested)
-    } else if prev.size != cur.size {
+    } else if prev.size != cur.size || prev.output_size != cur.output_size {
         Some(ResetReason::Resized)
     } else if cur.denoise_enabled && !prev.denoise_enabled {
         Some(ResetReason::DenoiserEnabled)
+    } else if cur.temporal_aa && !prev.temporal_aa {
+        Some(ResetReason::TemporalAaEnabled)
     } else if prev.camera_position.distance(cur.camera_position) > CAMERA_CUT_DISTANCE
         || !cur.camera_position.is_finite()
     {
@@ -74,7 +85,8 @@ pub struct History {
     /// Last rendered frame's view-projection matrix.
     prev_view_proj: Mat4,
     /// Which of the two copies of the double-buffered images (G-buffer depth/normal/id,
-    /// moments, histories) this frame *writes*; the other one holds last frame's.
+    /// moments, histories, the TAA history) this frame *writes*; the other one holds last
+    /// frame's.
     parity: u32,
 }
 
@@ -191,8 +203,10 @@ mod tests {
     fn state(size: (u32, u32), x: f32) -> FrameState {
         FrameState {
             size,
+            output_size: size,
             camera_position: Vec3::new(x, 1.7, 0.0),
             denoise_enabled: true,
+            temporal_aa: true,
         }
     }
 
@@ -228,6 +242,35 @@ mod tests {
             Some(ResetReason::DenoiserEnabled)
         );
         assert_eq!(reset_reason(Some(&a), &off, false), None);
+        // Render scale changed: the traced size changes, the output does not.
+        let scaled = FrameState {
+            size: (640, 360),
+            ..a
+        };
+        assert_eq!(
+            reset_reason(Some(&a), &scaled, false),
+            Some(ResetReason::Resized)
+        );
+        // An output size change that rounds to the same render size (half scale: 1281 and
+        // 1280 both trace 640 pixels) still resets: the TAA history is at output size.
+        let wider = FrameState {
+            output_size: (1281, 720),
+            ..a
+        };
+        assert_eq!(
+            reset_reason(Some(&a), &wider, false),
+            Some(ResetReason::Resized)
+        );
+        // TAA switched on: its history is stale; switched off: nothing to reset.
+        let no_taa = FrameState {
+            temporal_aa: false,
+            ..a
+        };
+        assert_eq!(
+            reset_reason(Some(&no_taa), &a, false),
+            Some(ResetReason::TemporalAaEnabled)
+        );
+        assert_eq!(reset_reason(Some(&a), &no_taa, false), None);
     }
 
     #[test]

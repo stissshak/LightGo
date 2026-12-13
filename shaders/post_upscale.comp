@@ -1,0 +1,23 @@
+// Plain spatial upscale (render resolution -> output resolution) for the modes without a
+// history (Off, FXAA, SMAA) when the render scale is below 1: one Catmull-Rom bicubic
+// sample per output pixel (post_common.glsl). Sharper than bilinear, but it cannot invent
+// detail: TAA's upscaler (TAAU) gathers new samples every frame, this one has only the
+// render pixels. CAS sharpening afterwards hides some of the softness.
+#version 460
+
+#include "post_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (c.x >= int(pc.output_size.x) || c.y >= int(pc.output_size.y)) {
+        return;
+    }
+    // This output pixel's center in render pixels.
+    vec2 p = (vec2(c) + 0.5) * vec2(pc.render_size) / vec2(pc.output_size);
+    vec3 color = sample_catmull_rom(pc.src, p, pc.render_size);
+    // The cubic's negative lobes can overshoot at hard edges: keep it in the 0..1 the
+    // tonemap produced.
+    imageStore(post_img[pc.dst], c, vec4(clamp(color, 0.0, 1.0), 1.0));
+}

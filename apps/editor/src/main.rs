@@ -643,6 +643,7 @@ impl App for Editor {
             self.title = title;
         }
         renderer.set_denoise_settings(&denoise_settings(doc.world()));
+        renderer.set_post_settings(&post_settings(doc.world()));
         let ppp = self.egui_ctx.pixels_per_point();
         let cut = std::mem::take(&mut self.camera_cut) | self.ui.take_camera_cut();
         renderer.render_frame(&FrameParams {
@@ -880,6 +881,20 @@ fn denoise_settings(world: &World) -> lg_render::DenoiseSettings {
         atrous_iterations: s.atrous_iterations,
         temporal_alpha: s.temporal_alpha,
         debug_view: lg_render::DebugView::from_name(s.debug_view.name()).unwrap_or_default(),
+    }
+}
+
+/// The world's [`RenderSettings`] as the renderer's anti-aliasing / upscaling settings
+/// (same mapping as the client's).
+fn post_settings(world: &World) -> lg_render::PostSettings {
+    let s = world
+        .resource::<RenderSettings>()
+        .copied()
+        .unwrap_or_default();
+    lg_render::PostSettings {
+        aa: lg_render::AntiAliasing::from_name(s.aa.name()).unwrap_or_default(),
+        render_scale: s.render_scale,
+        sharpen: s.sharpen,
     }
 }
 

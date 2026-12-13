@@ -13,7 +13,7 @@
 //! too, so tools can add and tune them like any level piece.
 //!
 //! Resources: `MoveConfig` (movement tuning), so a tool can try "gravity 15" live with
-//! `set_resource` (and undo it); `RenderSettings` (denoiser, debug views: rendering
+//! `set_resource` (and undo it); `RenderSettings` (denoiser, debug views, anti-aliasing, render scale: rendering
 //! only, not saved in scenes); `Environment` (sky, ambient, exposure), which scene files
 //! also save (`register_scene_resource`: it describes the level, unlike movement tuning).
 //!
