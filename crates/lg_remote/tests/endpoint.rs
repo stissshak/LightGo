@@ -540,3 +540,71 @@ fn validate_world_rolls_back_rejected_edits() {
     stop.store(true, Ordering::Relaxed);
     thread.join().unwrap();
 }
+
+/// An editor-style host: its own `History`, shared by local edits and remote commands
+/// (`pump_with_history`). One undo stack, events left for the app to drain.
+#[test]
+fn pump_with_history_shares_one_undo_stack() {
+    let mut config = RemoteConfig::new("editor_test");
+    config.port = 0;
+    let mut endpoint = RemoteEndpoint::start(config).unwrap();
+    let addr = endpoint.local_addr();
+    let mut app = demo_app(64);
+    let world = app.world_mut();
+    let mut history = lg_command::History::new();
+
+    // A "local" (inspector) edit first.
+    history
+        .execute_value(
+            world,
+            &json!({"op": "set_field", "entity": "Crate", "component": "Transform",
+                    "path": "translation.x", "value": 4.0}),
+        )
+        .unwrap();
+    history.drain_events();
+
+    // The remote client sets y, then undoes: the undo must hit the remote edit only.
+    let client = std::thread::spawn(move || {
+        let mut c = RemoteClient::connect(addr, None, T).unwrap();
+        exec(
+            &mut c,
+            json!({"op": "set_field", "entity": "Crate", "component": "Transform",
+                   "path": "translation.y", "value": 9.0}),
+        )
+        .unwrap();
+        let status = c.call("status", json!({}), T).unwrap();
+        assert_eq!(status["can_undo"], true);
+        exec(&mut c, json!({"op": "undo"})).unwrap();
+        exec(&mut c, json!({"op": "undo"})).unwrap();
+    });
+    let mut events = Vec::new();
+    while !client.is_finished() {
+        endpoint.pump_with_history(world, &mut history, &mut NoHooks);
+        events.extend(history.drain_events());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    client.join().unwrap();
+    endpoint.pump_with_history(world, &mut history, &mut NoHooks);
+    events.extend(history.drain_events());
+
+    // Both undos went through the shared stack: the remote edit, then the local one.
+    let get = |w: &mut World, path: &str| {
+        lg_command::History::new()
+            .execute_value(
+                w,
+                &json!({"op": "get_field", "entity": "Crate", "component": "Transform", "path": path}),
+            )
+            .unwrap()["value"]
+            .as_f64()
+            .unwrap()
+    };
+    assert_ne!(
+        get(world, "translation.x"),
+        4.0,
+        "the local edit was undone remotely"
+    );
+    assert!(!history.can_undo());
+    assert!(history.can_redo());
+    // The events of remote commands reached the app: set y, undo y, undo x.
+    assert_eq!(events.len(), 3, "{events:?}");
+}

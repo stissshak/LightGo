@@ -321,21 +321,45 @@ impl RemoteEndpoint {
         self.shared.clients.load(Ordering::Relaxed)
     }
 
-    /// The app's one undo history for remote commands. An editor sharing the same world
-    /// should run its own commands through this too, so undo covers both.
+    /// The undo history [`RemoteEndpoint::pump`] runs remote commands through. (An app
+    /// with its own history passes it to [`RemoteEndpoint::pump_with_history`] instead.)
     pub fn history_mut(&mut self) -> &mut History {
         &mut self.history
     }
 
     /// Handle queued requests (at most `max_requests_per_pump`), in arrival order.
     /// Call once per frame from the thread that owns `world`. Returns how many ran.
+    ///
+    /// Commands use the endpoint's own [`History`] ([`RemoteEndpoint::history_mut`]); its
+    /// change events are dropped, since nobody else reads them. An app with its own undo
+    /// stack (the editor) uses [`RemoteEndpoint::pump_with_history`] instead.
     pub fn pump(&mut self, world: &mut World, host: &mut dyn RemoteHost) -> usize {
+        let mut history = std::mem::take(&mut self.history);
+        let handled = self.pump_with_history(world, &mut history, host);
+        history.drain_events();
+        self.history = history;
+        handled
+    }
+
+    /// Like [`RemoteEndpoint::pump`], but commands run through the caller's `history`.
+    ///
+    /// Why: the editor wants *one* undo stack for everything, so Ctrl+Z undoes the last
+    /// edit whether a human made it in the inspector or an LLM made it through MCP, and
+    /// the LLM's `undo` undoes the human's last edit too. The change events of remote
+    /// commands stay in `history` for the app to drain (the editor refreshes panels, drops
+    /// a selection whose entity was deleted, marks the scene as modified).
+    pub fn pump_with_history(
+        &mut self,
+        world: &mut World,
+        history: &mut History,
+        host: &mut dyn RemoteHost,
+    ) -> usize {
         let mut handled = 0;
         while handled < self.max_per_pump {
             match self.requests.try_recv() {
                 Ok(req) => {
                     handled += 1;
-                    self.dispatch(world, host, req);
+                    self.dispatch(world, history, host, req);
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
@@ -354,7 +378,13 @@ impl RemoteEndpoint {
         }
     }
 
-    fn dispatch(&mut self, world: &mut World, host: &mut dyn RemoteHost, req: Incoming) {
+    fn dispatch(
+        &self,
+        world: &mut World,
+        history: &mut History,
+        host: &mut dyn RemoteHost,
+        req: Incoming,
+    ) {
         let Incoming {
             method,
             params,
@@ -376,13 +406,9 @@ impl RemoteEndpoint {
                         return reply.err(e);
                     }
                 }
-                let result = self
-                    .history
+                let result = history
                     .execute_value_checked(world, command, &mut |w| host.validate_world(w))
                     .map_err(|e| RemoteError::new(e.kind(), e.to_string()));
-                // The events are for a local editor; nobody drains them here, so don't let
-                // them pile up.
-                self.history.drain_events();
                 reply.send_result(result);
             }
             "status" => {
@@ -393,8 +419,8 @@ impl RemoteEndpoint {
                 }
                 status.extend(host.status(world));
                 status.insert("entities".into(), json!(world.len()));
-                status.insert("can_undo".into(), json!(self.history.can_undo()));
-                status.insert("can_redo".into(), json!(self.history.can_redo()));
+                status.insert("can_undo".into(), json!(history.can_undo()));
+                status.insert("can_redo".into(), json!(history.can_redo()));
                 status.insert("clients".into(), json!(self.client_count()));
                 reply.ok(Value::Object(status));
             }
