@@ -143,6 +143,12 @@ fn walls_block_and_player_slides_along() {
     );
     assert!(s.velocity.x.abs() < 1e-4);
     assert!(s.on_ground);
+    // Sliding along the wall must not be faster than running freely.
+    assert!(
+        s.horizontal_speed() <= cfg().max_speed + 1e-4,
+        "speed {}",
+        s.horizontal_speed()
+    );
 }
 
 #[test]

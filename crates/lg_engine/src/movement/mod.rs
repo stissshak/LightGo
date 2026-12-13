@@ -274,6 +274,7 @@ pub fn step(
         // ground snap below, which keeps the math (and the feel) simple and stable.
         s.velocity.y = 0.0;
         apply_friction(&mut s.velocity, cfg, dt);
+        let speed_before = s.velocity.length();
         accelerate(
             &mut s.velocity,
             wish_dir,
@@ -282,6 +283,17 @@ pub fn step(
             cfg.ground_accel,
             dt,
         );
+        // Acceleration alone must never push the *total* ground speed past `max_speed`
+        // (like Source's WalkMove clamp). Without this, running diagonally into a wall is
+        // faster than running freely: the wall removes the into-wall part each tick, the
+        // along-wish-direction cap never triggers, and speed along the wall keeps growing.
+        // We clamp to `max(max_speed, speed_before)` so landing from a fast bhop keeps its
+        // speed (friction alone bleeds it off).
+        let limit = max_speed.max(speed_before);
+        let speed = s.velocity.length();
+        if speed > limit {
+            s.velocity *= limit / speed;
+        }
         (s.position, s.velocity) =
             step_slide_move(world, cfg, half, s.position, s.velocity, dt, true);
     } else {
