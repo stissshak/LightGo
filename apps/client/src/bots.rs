@@ -1,4 +1,5 @@
-//! Fake players for testing the renderer without networking (`LIGHTGO_DEMO_BOTS=N`).
+//! Fake players for testing the renderer without networking (`LIGHTGO_DEMO_BOTS=N` with
+//! `LIGHTGO_SIMPLE_OFFLINE=1`; normal offline play hosts real bots, see `net_game.rs`).
 //!
 //! They are **render-only**: no ECS entities, no collision, no simulation. Each frame we
 //! compute where they are from the render time and hand the renderer a list of
