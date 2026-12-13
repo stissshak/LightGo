@@ -13,7 +13,8 @@
 //! too, so tools can add and tune them like any level piece.
 //!
 //! Resources: `MoveConfig` (movement tuning), so a tool can try "gravity 15" live with
-//! `set_resource` (and undo it); `Environment` (sky, ambient, exposure), which scene files
+//! `set_resource` (and undo it); `RenderSettings` (denoiser, debug views: rendering
+//! only, not saved in scenes); `Environment` (sky, ambient, exposure), which scene files
 //! also save (`register_scene_resource`: it describes the level, unlike movement tuning).
 //!
 //! Not registered on purpose: `CurrentInput` (per-tick network input, overwritten every
@@ -28,6 +29,7 @@ use crate::level::{BoxCollider, MaterialOverride, StaticMesh};
 use crate::lights::{DirectionalLight, Environment, PointLight, SpotLight};
 use crate::movement::{MoveConfig, MoveState};
 use crate::player::Player;
+use crate::render_settings::RenderSettings;
 
 /// Add the engine's components to `registry`.
 pub fn register_types(registry: &mut TypeRegistry) {
@@ -44,6 +46,7 @@ pub fn register_types(registry: &mut TypeRegistry) {
         .register::<PointLight>()
         .register::<SpotLight>()
         .register_resource::<MoveConfig>()
+        .register_resource::<RenderSettings>()
         .register_scene_resource::<Environment>();
 }
 

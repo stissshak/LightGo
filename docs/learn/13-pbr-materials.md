@@ -299,7 +299,8 @@ illuminate neighbors; an emissive panel needs a point light next to it for that)
 Milestone 12 traced one shadow ray per light per pixel toward a random point of the
 light's disk, with white noise (a hash). Two cheap improvements, before M7's denoiser:
 
-1. **`Environment.shadow_samples`** (1–8, default 4): N rays per light per pixel, the
+1. **`Environment.shadow_samples`** (1–8, default 4; 2 since the M7 denoiser, see
+   `14-denoising.md`): N rays per light per pixel, the
    lit fraction is the visibility. Only where it helps: a light of radius 0 casts a hard
    shadow (all N rays would be the same ray), and a light whose contribution at this
    pixel is tiny (luminance × exposure < 0.01) gets one ray.

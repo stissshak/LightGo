@@ -297,6 +297,13 @@ The `Environment` resource holds the sky colors (`zenith_color`, `horizon_color`
 it is saved in scene files. For a night scene: lower the sun's `illuminance`, darken the
 sky and ambient colors, and add point lights.
 
+The `RenderSettings` resource is a viewer setting (not saved in scenes): `denoiser`
+(filter the ray traced lighting; on by default), `atrous_iterations` (0..5 spatial
+passes), `temporal_alpha` (0.02..1: weight of the newest frame) and `debug_view`
+(`Final`, `Noisy`, `Lighting`, `MotionVectors`, `HistoryLength`, `Variance`, `Normals`,
+`Depth`). Use it to check lighting for noise: `set_resource` `debug_view` to `"Noisy"`,
+take a `screenshot`, set it back to `"Final"`.
+
 ## 5. Troubleshooting
 
 Tool failures come back as `error (<kind>): <message>`; the message says what would be

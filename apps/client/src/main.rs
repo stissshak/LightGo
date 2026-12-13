@@ -26,7 +26,15 @@
 //! - `LIGHTGO_SMOKE_TEST_SECS=4 cargo run -p client` resizes the window halfway through
 //!   (exercising swapchain recreation) and then exits through the normal shutdown path, so
 //!   validation output for the whole lifetime can be checked without a human.
-//! - `LIGHTGO_SCREENSHOT=out.png` saves one frame as a PNG about one second after start.
+//! - `LIGHTGO_SCREENSHOT=out.png` saves one frame as a PNG about one second after start
+//!   (`LIGHTGO_SCREENSHOT_DELAY_SECS=3` waits longer, e.g. for the denoiser to converge).
+//! - `LIGHTGO_DEBUG_VIEW=motion` starts with a renderer debug view: `final`, `noisy`,
+//!   `lighting`, `motion`, `history`, `variance`, `normals`, `depth` (the
+//!   `RenderSettings` resource; tools can change it live with `set_resource`).
+//!   `LIGHTGO_DENOISE=0` starts with the denoiser off; `LIGHTGO_SHADOW_SAMPLES=1`
+//!   overrides the level's `Environment.shadow_samples` (see `docs/learn/14-denoising.md`).
+//! - `LIGHTGO_AUTO_STRAFE=1.5` (offline) holds strafe right/left, switching direction
+//!   every 1.5 s: a scripted moving camera for screenshots of the denoiser's ghosting.
 //! - `LIGHTGO_LEVEL=path/to/level.glb` loads another glTF/GLB file;
 //!   `LIGHTGO_LEVEL=scenes/foo.json` loads a scene file (e.g. saved with the MCP
 //!   `save_scene` tool) whose meshes come from the default test level (offline only).
@@ -66,9 +74,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use lg_ecs::Entity;
 use lg_ecs::World;
 use lg_engine::{
-    Environment, FrameInput, GatheredLight, LightKind, MaterialOverride, StaticMesh, gather_lights,
+    Environment, FrameInput, GatheredLight, LightKind, MaterialOverride, RenderSettings,
+    StaticMesh, gather_lights,
 };
 use lg_game::MeshLibrary;
 use lg_math::{Transform, Vec2, Vec3};
@@ -88,7 +98,7 @@ use crate::players::{PlayerMeshes, player_tint};
 use crate::remote::{ClientHooks, ClientRemote};
 use crate::session::{Session, SimControl};
 
-/// How long after start `LIGHTGO_SCREENSHOT` takes its picture.
+/// How long after start `LIGHTGO_SCREENSHOT` takes its picture (by default).
 const SCREENSHOT_DELAY: Duration = Duration::from_secs(1);
 
 struct Client {
@@ -136,6 +146,10 @@ struct Client {
     /// Set from `LIGHTGO_SCREENSHOT`: where to save one screenshot; taken (`None`) once
     /// requested.
     screenshot: Option<PathBuf>,
+    /// `LIGHTGO_SCREENSHOT_DELAY_SECS` (default [`SCREENSHOT_DELAY`]).
+    screenshot_delay: Duration,
+    /// `LIGHTGO_AUTO_STRAFE`: seconds between strafe direction changes (scripted input).
+    auto_strafe: Option<f32>,
 }
 
 struct SmokeTest {
@@ -176,6 +190,15 @@ impl Client {
                     resized: false,
                 }),
             screenshot: std::env::var_os("LIGHTGO_SCREENSHOT").map(PathBuf::from),
+            screenshot_delay: std::env::var("LIGHTGO_SCREENSHOT_DELAY_SECS")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .map_or(SCREENSHOT_DELAY, Duration::from_secs_f32),
+            auto_strafe: std::env::var("LIGHTGO_AUTO_STRAFE")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|s| *s > 0.0),
         }
     }
 }
@@ -234,6 +257,7 @@ impl App for Client {
         {
             session.set_sensitivity(sensitivity.to_radians());
         }
+        init_render_settings(session.world_mut());
         // Until the first once-per-second update, the HUD's status line shows the title.
         self.hud.set_stats(0.0, session.title());
         self.session = Some(session);
@@ -300,11 +324,17 @@ impl App for Client {
 
         // Only a captured mouse controls the player: while the cursor is free the user is
         // clicking around the desktop, not aiming.
-        let frame_input = if captured {
+        let mut frame_input = if captured {
             frame_input(input)
         } else {
             FrameInput::default()
         };
+        if let Some(period) = self.auto_strafe {
+            // Scripted test input (wall clock is fine: it only replaces the keyboard).
+            let leg = (self.start.elapsed().as_secs_f32() / period) as u32;
+            frame_input.right = leg.is_multiple_of(2);
+            frame_input.left = !frame_input.right;
+        }
         let sim = match &mut self.remote {
             Some(remote) => &mut remote.hooks.sim,
             None => &mut self.no_remote_sim,
@@ -332,6 +362,7 @@ impl App for Client {
             &mut self.warned_meshes,
         );
         renderer.set_level_instances(&self.level_instances)?;
+        renderer.set_denoise_settings(&denoise_settings(session.world()));
         // The lights as they are now (tools may add, move or recolor them).
         self.light_gather
             .update(session.world(), view.camera.translation, renderer);
@@ -355,9 +386,10 @@ impl App for Client {
                     status.push_str(" | PAUSED (remote)");
                 }
             }
+            let passes = renderer.take_gpu_pass_times();
             log::info!(
                 "{status} | {fps:.1} FPS | {} | eye ({:.2}, {:.2}, {:.2}){}",
-                format_waits(&waits),
+                format_waits(&waits, &passes),
                 eye.x,
                 eye.y,
                 eye.z,
@@ -369,7 +401,8 @@ impl App for Client {
         }
 
         let running = now - self.start;
-        if let Some(path) = self.screenshot.take_if(|_| running >= SCREENSHOT_DELAY) {
+        let delay = self.screenshot_delay;
+        if let Some(path) = self.screenshot.take_if(|_| running >= delay) {
             renderer.request_screenshot(path);
         }
         // Rendering (not gameplay) may use wall-clock time: it only animates visuals.
@@ -384,6 +417,7 @@ impl App for Client {
                     &mut self.instances,
                     player.transform,
                     player_tint(player.id),
+                    u64::from(player.id),
                 );
             }
         }
@@ -439,16 +473,78 @@ fn frame_input(input: &InputState) -> FrameInput {
     }
 }
 
-/// Average blocking time per frame, e.g. `wait/frame: gpu 0.2 acquire 50.4 present 0.0 ms`.
-fn format_waits(waits: &WaitStats) -> String {
+/// Average blocking time per frame and GPU time per pass, e.g.
+/// `wait/frame: gpu 0.2 acquire 50.4 present 0.0 ms | GPU ms: trace 1.10 temporal 0.05 ...`.
+fn format_waits(waits: &WaitStats, passes: &[lg_render::GpuPassTime]) -> String {
     let per_frame_ms = |d: Duration| d.as_secs_f64() * 1e3 / f64::from(waits.frames.max(1));
+    let mut gpu = String::new();
+    for p in passes {
+        gpu.push_str(&format!(
+            " {} {:.2}",
+            p.label,
+            p.average.as_secs_f64() * 1e3
+        ));
+    }
     format!(
-        "wait/frame: gpu {:.1} acquire {:.1} present {:.1} ms | trace {:.2} ms GPU",
+        "wait/frame: gpu {:.1} acquire {:.1} present {:.1} ms | GPU ms:{gpu}",
         per_frame_ms(waits.fence),
         per_frame_ms(waits.acquire),
         per_frame_ms(waits.present),
-        waits.trace_gpu.as_secs_f64() * 1e3 / f64::from(waits.traced.max(1))
     )
+}
+
+/// Put a [`RenderSettings`] resource into the session's world (tools read and change it
+/// with `get_resource` / `set_resource`), from the environment variables
+/// `LIGHTGO_DEBUG_VIEW` and `LIGHTGO_DENOISE`; apply `LIGHTGO_SHADOW_SAMPLES`.
+fn init_render_settings(world: &mut World) {
+    let mut settings = world
+        .resource::<RenderSettings>()
+        .copied()
+        .unwrap_or_default();
+    if let Ok(name) = std::env::var("LIGHTGO_DEBUG_VIEW") {
+        match lg_engine::DebugView::from_name(&name) {
+            Some(view) => settings.debug_view = view,
+            None => log::warn!(
+                "LIGHTGO_DEBUG_VIEW={name:?} unknown; one of: {}",
+                lg_engine::DebugView::ALL
+                    .map(lg_engine::DebugView::name)
+                    .join(", ")
+            ),
+        }
+    }
+    if let Ok(v) = std::env::var("LIGHTGO_DENOISE") {
+        settings.denoiser = !matches!(v.trim(), "0" | "false" | "off" | "no");
+    }
+    world.insert_resource(settings);
+    if let Some(n) = std::env::var("LIGHTGO_SHADOW_SAMPLES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        let mut env = world.resource::<Environment>().copied().unwrap_or_default();
+        env.shadow_samples = n.clamp(1, 8);
+        world.insert_resource(env);
+    }
+    log::info!(
+        "Render settings: denoiser {}, {} a-trous iteration(s), debug view {}",
+        if settings.denoiser { "on" } else { "off" },
+        settings.atrous_iterations,
+        settings.debug_view.name()
+    );
+}
+
+/// The world's [`RenderSettings`] as the renderer's denoiser settings (field by field:
+/// the engine does not depend on the renderer).
+fn denoise_settings(world: &World) -> lg_render::DenoiseSettings {
+    let s = world
+        .resource::<RenderSettings>()
+        .copied()
+        .unwrap_or_default();
+    lg_render::DenoiseSettings {
+        enabled: s.denoiser,
+        atrous_iterations: s.atrous_iterations,
+        temporal_alpha: s.temporal_alpha,
+        debug_view: lg_render::DebugView::from_name(s.debug_view.name()).unwrap_or_default(),
+    }
 }
 
 /// A warning suffix for the FPS line when the frame rate is low *because the compositor is
@@ -549,8 +645,8 @@ fn gather_level_instances(
     warned: &mut HashSet<String>,
 ) {
     out.clear();
-    for (transform, mesh, color) in
-        world.query_ref::<(&Transform, &StaticMesh, Option<&MaterialOverride>)>()
+    for (entity, transform, mesh, color) in
+        world.query_ref::<(Entity, &Transform, &StaticMesh, Option<&MaterialOverride>)>()
     {
         match library.index_of(&mesh.mesh) {
             Some(index) => out.push(LevelInstance {
@@ -558,6 +654,9 @@ fn gather_level_instances(
                 roughness: color.and_then(|c| c.roughness),
                 metallic: color.and_then(|c| c.metallic),
                 emissive: color.and_then(|c| c.emissive),
+                // The entity identifies the piece across frames (motion vectors when a
+                // tool moves it). `+ 1`: key 0 means "no identity".
+                key: entity.to_bits().wrapping_add(1),
                 ..LevelInstance::new(index, *transform)
             }),
             // A mesh of a library missing on this machine: known, silently not drawn.

@@ -14,7 +14,8 @@
 //!
 //! One descriptor set per frame in flight: each frame binds its own TLAS and instance-data
 //! buffer (see `dynamic::FrameInstances`), and a set must not be rewritten while a
-//! submitted frame may still read it.
+//! submitted frame may still read it. Set 1 is the bindless texture array
+//! (`textures.rs`), set 2 the G-buffer the pass writes (`denoise/pass.rs`).
 
 use anyhow::{Context, Result};
 use ash::vk;
@@ -23,7 +24,8 @@ use lg_math::Mat4;
 use crate::vulkan::device::Device;
 use crate::vulkan::shader;
 
-/// Format of the image the compute shader writes.
+/// Format of the renderer's output image (written by the denoiser's composite pass, then
+/// blitted to the swapchain).
 ///
 /// 16-bit float RGBA because (1) we compute *linear* light, and 8 bits per channel in
 /// linear space visibly bands in dark areas; (2) it can hold values above 1.0, which the
@@ -42,15 +44,19 @@ const GROUP_SIZE: u32 = 8;
 /// |--------|-----------|
 /// | 0      | inv_view  |
 /// | 64     | inv_proj  |
-/// | 128    | render_size (uvec2: the traced rectangle, top-left of the image) |
-/// | 136    | time      |
-/// | 140    | pixel_spread (radians one pixel spans: the ray cone spread, see `pbr.rs`) |
+/// | 128    | prev_view_proj (last frame's world -> clip: motion vectors) |
+/// | 192    | render_size (uvec2: the traced rectangle, top-left of the image) |
+/// | 200    | time      |
+/// | 204    | pixel_spread (radians one pixel spans: the ray cone spread, see `pbr.rs`) |
+/// | 208    | parity (which copy of the double-buffered G-buffer images to write) |
 ///
 /// Lighting (sun, lights, sky, exposure) used to live here too; it moved into the
 /// lighting buffer (binding 5, see `lights.rs`), which has room for hundreds of lights.
 pub struct TracePushConstants {
     pub inv_view: Mat4,
     pub inv_proj: Mat4,
+    /// Last frame's view-projection matrix (this frame's after a history reset).
+    pub prev_view_proj: Mat4,
     /// Width and height in pixels of the region to trace, starting at the image's top-left
     /// corner. Normally the whole image; smaller when the frame is shown in a sub-rectangle
     /// of the window (the editor viewport), so we trace only the pixels that are shown.
@@ -59,11 +65,13 @@ pub struct TracePushConstants {
     /// Angle in radians one pixel spans (`pbr::pixel_spread_angle`): how fast a primary
     /// ray's cone widens, for texture LOD.
     pub pixel_spread: f32,
+    /// Index (0/1) of this frame's G-buffer copies (`denoise::history::History`).
+    pub parity: u32,
 }
 
 impl TracePushConstants {
-    /// Size in bytes: two 4x4 float matrices, a uvec2 and two floats.
-    const SIZE: u32 = 2 * 64 + 2 * 4 + 2 * 4;
+    /// Size in bytes: three 4x4 float matrices, a uvec2, two floats and a uint.
+    const SIZE: u32 = 3 * 64 + 2 * 4 + 2 * 4 + 4;
 
     /// Serialize in the shader's layout. Built field by field rather than by casting the
     /// struct to bytes, so no `unsafe` (and no padding surprises) are involved.
@@ -72,18 +80,19 @@ impl TracePushConstants {
             .to_cols_array() // column-major, which is also GLSL's default for mat4
             .iter()
             .chain(self.inv_proj.to_cols_array().iter())
+            .chain(self.prev_view_proj.to_cols_array().iter())
             .flat_map(|f| f.to_ne_bytes())
             .chain(self.render_size.iter().flat_map(|u| u.to_ne_bytes()))
             .chain(self.time.to_ne_bytes())
             .chain(self.pixel_spread.to_ne_bytes())
+            .chain(self.parity.to_ne_bytes())
             .collect()
     }
 }
 
 /// What every descriptor set points at. Rewritten when any of them is replaced (new
-/// swapchain size -> new output image; new scene or new dynamic mesh -> new tables).
+/// scene or new dynamic mesh -> new tables).
 pub struct TraceResources {
-    pub image_view: vk::ImageView,
     /// Mesh-info table (storage buffer, binding 2). Materials are reached through it by
     /// address, textures through set 1 (`textures.rs`).
     pub mesh_infos: vk::Buffer,
@@ -112,13 +121,15 @@ pub struct TracePass {
 
 impl TracePass {
     /// `texture_layout`: the bindless texture array's set layout, bound as set 1 (one set
-    /// for all frames, see `textures.rs`).
+    /// for all frames, see `textures.rs`). `gbuffer_layout`: the G-buffer's, set 2
+    /// (`denoise/pass.rs`).
     pub fn new(
         device: &Device,
         frames_in_flight: usize,
         texture_layout: vk::DescriptorSetLayout,
+        gbuffer_layout: vk::DescriptorSetLayout,
     ) -> Result<Self> {
-        // Vulkan only guarantees 128 bytes of push constants; our block is 144. Every GPU
+        // Vulkan only guarantees 128 bytes of push constants; our block is 212. Every GPU
         // with hardware ray tracing offers at least 256, but check instead of assuming.
         anyhow::ensure!(
             device.limits.max_push_constants_size >= TracePushConstants::SIZE,
@@ -143,13 +154,9 @@ impl TracePass {
                 .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                // A storage image is read/written with imageLoad/imageStore at integer
-                // pixel coordinates (unlike a sampled texture, which is filtered).
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            // Binding 1 was the output image: the shader now writes the G-buffer (set 2,
+            // storage images: read/written with imageLoad/imageStore at integer pixel
+            // coordinates, unlike sampled textures, which are filtered).
             // Binding 2: the mesh-info table (read-only storage buffer: std430 layout,
             // indexed with a run-time index). Binding 3 used to be the material table;
             // materials are now reached by address from the mesh info.
@@ -186,8 +193,9 @@ impl TracePass {
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
                 .offset(0)
                 .size(TracePushConstants::SIZE)];
-            // Set 0: per frame (this pass's own sets); set 1: the texture array.
-            let set_layouts = [this.set_layout, texture_layout];
+            // Set 0: per frame (this pass's own sets); set 1: the texture array; set 2: the
+            // G-buffer and lighting outputs.
+            let set_layouts = [this.set_layout, texture_layout, gbuffer_layout];
             this.pipeline_layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&set_layouts)
@@ -219,9 +227,6 @@ impl TracePass {
                 .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
                 .descriptor_count(count),
             vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(count),
-            vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(3 * count),
         ];
@@ -250,10 +255,6 @@ impl TracePass {
     /// slot whose fence the caller just waited on (growing that frame's TLAS).
     pub fn write_set(&self, frame: usize, res: &TraceResources, bindings: FrameBindings) {
         let set = self.sets[frame];
-        let image_info = [vk::DescriptorImageInfo::default()
-            .image_view(res.image_view)
-            // Storage images must be in the GENERAL layout when the shader accesses them.
-            .image_layout(vk::ImageLayout::GENERAL)];
         let whole = |buffer| {
             [vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
@@ -282,28 +283,24 @@ impl TracePass {
                 .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
                 .descriptor_count(1)
                 .push_next(&mut as_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&image_info),
             storage(2, &mesh_info),
             storage(4, &instance_info),
             storage(5, &lights_info),
         ];
-        // SAFETY: the set is not in use by the GPU (see doc comment); the TLAS, view and
+        // SAFETY: the set is not in use by the GPU (see doc comment); the TLAS and
         // buffers are valid and outlive every use of the set (the renderer rewrites the
         // set whenever it replaces one of them).
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
     }
 
     /// Record the dispatch: one invocation per pixel of `extent`, using frame `frame`'s set.
-    /// The output image must already be in the GENERAL layout.
+    /// The G-buffer images (`gbuffer` set) are always in the GENERAL layout.
     pub fn record(
         &self,
         cmd: vk::CommandBuffer,
         frame: usize,
         textures: vk::DescriptorSet,
+        gbuffer: vk::DescriptorSet,
         push: &TracePushConstants,
         extent: vk::Extent2D,
     ) {
@@ -318,7 +315,7 @@ impl TracePass {
                 vk::PipelineBindPoint::COMPUTE,
                 self.pipeline_layout,
                 0,
-                &[self.sets[frame], textures],
+                &[self.sets[frame], textures, gbuffer],
                 &[],
             );
             self.device.cmd_push_constants(
@@ -364,9 +361,11 @@ mod tests {
         let push = TracePushConstants {
             inv_view: Mat4::IDENTITY,
             inv_proj: Mat4::from_scale(lg_math::Vec3::splat(2.0)),
+            prev_view_proj: Mat4::from_scale(lg_math::Vec3::splat(3.0)),
             render_size: [640, 360],
             time: 1.5,
             pixel_spread: 0.25,
+            parity: 1,
         };
         let bytes = push.to_bytes();
         assert_eq!(bytes.len(), TracePushConstants::SIZE as usize);
@@ -374,10 +373,12 @@ mod tests {
             |offset: usize| f32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap());
         assert_eq!(float_at(0), 1.0); // inv_view[0][0]
         assert_eq!(float_at(64), 2.0); // inv_proj[0][0]
+        assert_eq!(float_at(128), 3.0); // prev_view_proj[0][0]
         let u32_at =
             |offset: usize| u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap());
-        assert_eq!((u32_at(128), u32_at(132)), (640, 360)); // render_size
-        assert_eq!(float_at(136), 1.5); // time
-        assert_eq!(float_at(140), 0.25); // pixel_spread
+        assert_eq!((u32_at(192), u32_at(196)), (640, 360)); // render_size
+        assert_eq!(float_at(200), 1.5); // time
+        assert_eq!(float_at(204), 0.25); // pixel_spread
+        assert_eq!(u32_at(208), 1); // parity
     }
 }

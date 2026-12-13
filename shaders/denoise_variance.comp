@@ -1,0 +1,72 @@
+// Denoiser pass 2: variance estimation (SVGF section 4.2).
+//
+// The a-trous filter needs to know *how noisy* each pixel still is: where the estimate
+// is noisy it blurs across luminance differences, where it has converged it keeps real
+// lighting edges. The temporal pass tracked E[l] and E[l^2] of the luminance, so
+// variance = E[l^2] - E[l]^2.
+//
+// A pixel with a short history (just disoccluded) has seen too few frames for that to
+// mean anything; then we estimate the moments *spatially* instead, from a 7x7
+// neighborhood of the same surface (depth/normal weights), and boost the result: we would
+// rather blur a fresh pixel too much than leave it noisy. The same neighborhood also
+// gives a smoother color for those pixels.
+#version 460
+
+#define DENOISE_SET 0
+#include "gbuffer.glsl"
+#include "denoise_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const float MIN_HISTORY_FOR_TEMPORAL_VARIANCE = 4.0;  // denoise/math.rs
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (!inside(p)) {
+        return;
+    }
+    uint cur = pc.cur;
+    uvec2 dn = imageLoad(gb_depth_normal[cur], p).xy;
+    float z = decode_depth(dn);
+    vec4 color = imageLoad(filter_img[pc.src], p);
+    if (z <= 0.0) {
+        imageStore(filter_img[pc.dst], p, vec4(0.0));
+        return;
+    }
+    float len = imageLoad(hist_specular[cur], p).a;
+    vec2 moments = imageLoad(hist_moments[cur], p).xy;
+    float variance;
+    if (len < MIN_HISTORY_FOR_TEMPORAL_VARIANCE) {
+        vec3 n = decode_normal(dn);
+        float slope = imageLoad(gb_motion, p).w;  // from the temporal pass
+        vec3 sum_color = vec3(0.0);
+        vec2 sum_moments = vec2(0.0);
+        float sum_w = 0.0;
+        for (int y = -3; y <= 3; ++y) {
+            for (int x = -3; x <= 3; ++x) {
+                ivec2 q = p + ivec2(x, y);
+                if (!inside(q)) {
+                    continue;
+                }
+                uvec2 qdn = imageLoad(gb_depth_normal[cur], q).xy;
+                float zq = decode_depth(qdn);
+                if (zq <= 0.0) {
+                    continue;
+                }
+                float offset = length(vec2(x, y));
+                float w = normal_weight(n, decode_normal(qdn), pc.phi_normal)
+                        * exp(-depth_exponent(z, zq, slope, offset, pc.phi_depth));
+                sum_color += w * imageLoad(filter_img[pc.src], q).rgb;
+                sum_moments += w * imageLoad(hist_moments[cur], q).xy;
+                sum_w += w;
+            }
+        }
+        // The center always has weight 1, so sum_w >= 1.
+        color.rgb = sum_color / sum_w;
+        moments = sum_moments / sum_w;
+        variance = max(moments.y - moments.x * moments.x, 0.0) * (4.0 / max(len, 1.0));
+    } else {
+        variance = max(moments.y - moments.x * moments.x, 0.0);
+    }
+    imageStore(filter_img[pc.dst], p, vec4(color.rgb, variance));
+}

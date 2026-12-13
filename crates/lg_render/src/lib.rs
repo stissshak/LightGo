@@ -9,6 +9,11 @@
 //! the overlay API; the Vulkan plumbing lives in the private `vulkan` module, one file
 //! per concept.
 //!
+//! Milestone 7a: the lighting is denoised (an SVGF-style spatiotemporal filter over a
+//! G-buffer, see [`denoise`] and `docs/learn/14-denoising.md`), so soft shadows can use
+//! one shadow ray per light. [`Renderer::set_denoise_settings`] switches it and picks
+//! debug views.
+//!
 //! Feature `egui`: a painter for [egui](https://github.com/emilk/egui) GUIs
 //! ([`Renderer::set_egui`]), drawn last, on top of the frame and the overlay. The editor
 //! (`apps/editor`) uses it; see `docs/learn/11-editor.md`.
@@ -17,6 +22,7 @@
 //! `docs/learn/03-ray-tracing-basics.md`, `docs/learn/05-scenes-and-shadows.md` and
 //! `docs/learn/08-overlay-and-hud.md`.
 
+pub mod denoise;
 mod dynamic;
 #[cfg(feature = "egui")]
 mod egui_pass;
@@ -35,7 +41,9 @@ mod textures;
 mod trace_pass;
 mod vulkan;
 
+pub use denoise::{DebugView, DenoiseSettings};
 pub use dynamic::{DynamicInstance, MaterialDesc, MeshHandle};
+pub use gpu_timer::GpuPassTime;
 pub use lights::{Environment, Light, LightType, MAX_LIGHTS};
 pub use overlay::{Anchor, Color, Overlay, OverlayVertex, srgb_to_linear, text_size};
 pub use renderer::{

@@ -56,7 +56,10 @@ impl Bots {
     pub fn push_instances(&self, time: f32, out: &mut Vec<DynamicInstance>) {
         for i in 0..self.count {
             let tint = TINTS[i as usize % TINTS.len()];
-            self.meshes.push(out, bot_pose(i, self.count, time), tint);
+            // Keys far above network player ids (bots and players never mix, but cheap).
+            let id = (1 << 32) + u64::from(i);
+            self.meshes
+                .push(out, bot_pose(i, self.count, time), tint, id);
         }
     }
 }

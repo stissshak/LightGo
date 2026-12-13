@@ -209,7 +209,10 @@ impl Default for Environment {
             ambient_ground_color: Vec3::new(0.14, 0.13, 0.11),
             ambient_intensity: 1.0,
             exposure: 0.6,
-            shadow_samples: 4,
+            // 2, not more: the denoiser (docs/learn/14) makes 1 ray look cleaner than 4
+            // raw ones; the second ray halves how much it leans on history (less lag when
+            // lights or shadow casters move) for ~0.1 ms at 720p in lights_demo.
+            shadow_samples: 2,
         }
     }
 }

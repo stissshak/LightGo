@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, Pos2, Stroke};
 use lg_command::{Command, EntityRef};
+use lg_engine::{DebugView, RenderSettings};
 use lg_math::{Transform, Vec2, Vec3};
 use lg_reflect::ReflectWorldExt;
 
@@ -125,6 +126,9 @@ pub struct EditorUi {
     pub show_colliders: bool,
     /// The Environment window (sky, ambient light, exposure) is open.
     pub show_environment: bool,
+    /// The fly camera jumped this frame (focus, reset): the renderer's denoiser must drop
+    /// its history (`FrameParams::reset_history`). Cleared by `take_camera_cut`.
+    camera_cut: bool,
     /// Inspector state of the Environment window (separate keys from the entity's).
     environment_state: InspectorState,
     /// Mesh selected in the Assets tab.
@@ -155,6 +159,7 @@ impl Default for EditorUi {
             show_bottom: true,
             show_colliders: false,
             show_environment: false,
+            camera_cut: false,
             environment_state: InspectorState::default(),
             asset: None,
             import_path: String::new(),
@@ -189,8 +194,14 @@ impl EditorUi {
         self.selected = id;
     }
 
+    /// Did the camera jump since the last call (focus, reset camera)?
+    pub fn take_camera_cut(&mut self) -> bool {
+        std::mem::take(&mut self.camera_cut)
+    }
+
     /// Point the fly camera at entity `id`.
     pub fn focus(&mut self, doc: &Doc, id: u64) {
+        self.camera_cut = true;
         let world = doc.world();
         let Some(e) = lg_command::identity::find_by_id(world, id) else {
             return;
@@ -516,8 +527,11 @@ impl EditorUi {
                     }
                     if ui.button("Reset camera").clicked() {
                         self.camera = FlyCamera::default();
+                        self.camera_cut = true;
                         ui.close();
                     }
+                    ui.separator();
+                    render_settings_menu(ui, doc);
                     ui.separator();
                     ui.menu_button("Snapping", |ui| {
                         if settings::snap_menu(ui, &mut self.settings) {
@@ -1250,6 +1264,31 @@ pub fn find_gltf_files(root: &std::path::Path, allowed: &[String]) -> Vec<String
     }
     out.sort();
     out
+}
+
+/// View > denoiser toggle and debug views: the `RenderSettings` resource (see
+/// `docs/learn/14-denoising.md`). A viewer setting, not an edit of the level: set directly
+/// (no undo), in the active world (the play copy while playing) *and* the edit world, so
+/// it survives Stop. Tools change the same resource with `set_resource`.
+fn render_settings_menu(ui: &mut egui::Ui, doc: &mut Doc) {
+    let current = doc
+        .world()
+        .resource::<RenderSettings>()
+        .copied()
+        .unwrap_or_default();
+    let mut s = current;
+    ui.checkbox(&mut s.denoiser, "Denoiser")
+        .on_hover_text("Filter the ray traced lighting (soft shadows) over time and space");
+    ui.menu_button("Debug view", |ui| {
+        for view in DebugView::ALL {
+            ui.radio_value(&mut s.debug_view, view, view.label());
+        }
+    });
+    if s != current {
+        doc.edit_world_mut().insert_resource(s);
+        let (world, _, _) = doc.split();
+        world.insert_resource(s);
+    }
 }
 
 #[cfg(test)]

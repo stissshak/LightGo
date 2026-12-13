@@ -54,6 +54,7 @@ pub mod lights;
 pub mod movement;
 pub mod player;
 pub mod reflect;
+pub mod render_settings;
 pub mod sim_math;
 
 pub use app::{App, AppExit, CurrentTick, FixedDt, FrameAlpha, FrameDt, FrameTicks, Plugin, Stage};
@@ -75,3 +76,4 @@ pub use player::{
     CurrentInput, MovementPlugin, Player, SharedCollision, player_bundle, player_movement_system,
     spawn_player,
 };
+pub use render_settings::{DebugView, RenderSettings};

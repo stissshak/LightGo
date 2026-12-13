@@ -36,7 +36,7 @@ use lg_command::{EntityFilter, save_scene};
 use lg_ecs::{Entity, World};
 use lg_engine::{
     App, Camera, CameraSnapshot, CurrentInput, CurrentTick, FrameInput, FrameTicks, InputMapper,
-    MoveConfig, MovementPlugin, RenderSnapshot, Stage, level_collision_system,
+    MoveConfig, MovementPlugin, RenderSettings, RenderSnapshot, Stage, level_collision_system,
     reflect::register_world_types, spawn_player, sync_level_collision,
 };
 use lg_math::Vec3;
@@ -85,6 +85,9 @@ impl PlaySession {
         app.add_system(Stage::FixedUpdate, level_collision_system);
         app.add_system(Stage::FixedUpdate, local_input_system);
         app.add_plugin(MovementPlugin);
+        // Viewer settings (denoiser, debug view) exist in the play world too, so the copy
+        // below carries the edit world's choice over (`patch` needs a resource to patch).
+        app.world_mut().insert_resource(RenderSettings::default());
         // After the plugin, which inserts the default MoveConfig: the edit world's tuned
         // resources win.
         copy_resources(edit_world, app.world_mut());

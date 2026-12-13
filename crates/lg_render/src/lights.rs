@@ -113,8 +113,9 @@ pub struct Environment {
     pub shadow_samples: u32,
 }
 
-/// Default of [`Environment::shadow_samples`].
-pub const DEFAULT_SHADOW_SAMPLES: u32 = 4;
+/// Default of [`Environment::shadow_samples`] (2 since the denoiser: see
+/// `docs/learn/14-denoising.md` for the measurements).
+pub const DEFAULT_SHADOW_SAMPLES: u32 = 2;
 /// Largest [`Environment::shadow_samples`].
 pub const MAX_SHADOW_SAMPLES: u32 = 8;
 
@@ -227,6 +228,12 @@ impl LightingState {
         self.lights
             .extend_from_slice(&lights[..lights.len().min(MAX_LIGHTS)]);
         self.environment = *environment;
+    }
+
+    /// The exposure (a multiplier before tonemapping, which the denoiser's composite
+    /// pass applies).
+    pub fn exposure(&self) -> f32 {
+        self.environment.exposure.max(0.0)
     }
 
     /// The header and light array for one frame. `frame` seeds the soft-shadow noise.
