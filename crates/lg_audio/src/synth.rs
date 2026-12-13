@@ -25,8 +25,11 @@
 /// Sample rate of the generated sounds (Hz).
 pub const SAMPLE_RATE: u32 = 22_050;
 
+/// A sound recipe: returns mono samples in -1..1 at [`SAMPLE_RATE`].
+pub type Recipe = fn() -> Vec<f32>;
+
 /// The placeholder sounds: file stem and recipe.
-pub const SOUNDS: [(&str, fn() -> Vec<f32>); 9] = [
+pub const SOUNDS: [(&str, Recipe); 9] = [
     ("rifle_shot", rifle_shot),
     ("rocket_launch", rocket_launch),
     ("explosion", explosion),

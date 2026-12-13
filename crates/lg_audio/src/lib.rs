@@ -97,10 +97,12 @@ impl Volumes {
     }
 }
 
-/// The real output (kira + cpal) or nothing.
+/// The real output (kira + cpal) or nothing. (The variants differ in size by ~1 KB;
+/// there is exactly one per app, so that is irrelevant.)
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     Kira {
-        manager: AudioManager<DefaultBackend>,
+        manager: Box<AudioManager<DefaultBackend>>,
         /// The sound-effects sub-track: every effect plays here, so its volume is the SFX
         /// slider. (Music would get its own track and slider.)
         sfx: TrackHandle,
@@ -325,7 +327,7 @@ impl Default for Audio {
 /// Start kira on the default output device. Kira's backend (cpal) picks WASAPI on
 /// Windows and ALSA on Linux; PipeWire and PulseAudio desktops serve ALSA clients through
 /// their compatibility plugin, so one code path covers them all.
-fn open_device() -> Result<(AudioManager<DefaultBackend>, TrackHandle, String), String> {
+fn open_device() -> Result<(Box<AudioManager<DefaultBackend>>, TrackHandle, String), String> {
     use kira::backend::cpal::cpal::traits::{DeviceTrait, HostTrait};
     let host = kira::backend::cpal::cpal::default_host();
     let device = host
@@ -344,7 +346,7 @@ fn open_device() -> Result<(AudioManager<DefaultBackend>, TrackHandle, String), 
     let sfx = manager
         .add_sub_track(TrackBuilder::new().sound_capacity(256))
         .map_err(|e| e.to_string())?;
-    Ok((manager, sfx, description))
+    Ok((Box::new(manager), sfx, description))
 }
 
 /// The game's sound effects.

@@ -91,9 +91,8 @@ impl FootstepTracker {
         vertical_speed: f32,
         dt: f32,
     ) -> Option<MovementSound> {
-        let Some((prev, was_on_ground)) = self.last.replace((feet, on_ground)) else {
-            return None;
-        };
+        // The first update only remembers where we are.
+        let (prev, was_on_ground) = self.last.replace((feet, on_ground))?;
         if feet.distance(prev) > self.cfg.teleport || !feet.is_finite() {
             self.reset();
             self.last = Some((feet, on_ground));
