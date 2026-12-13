@@ -18,7 +18,7 @@
 
 use anyhow::{Context, Result};
 use ash::vk;
-use lg_math::{Mat4, Vec4};
+use lg_math::Mat4;
 
 use crate::vulkan::device::Device;
 use crate::vulkan::shader;
@@ -36,35 +36,30 @@ pub const STORAGE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const GROUP_SIZE: u32 = 8;
 
 /// Push constant block, laid out exactly like the GLSL `PushConstants` block
-/// (std430 rules: mat4 = 64 bytes; vec4 = 16 bytes on a 16-byte boundary; float = 4):
+/// (std430 rules: mat4 = 64 bytes; uvec2 = 8 bytes on an 8-byte boundary; float = 4):
 ///
 /// | offset | field     |
 /// |--------|-----------|
 /// | 0      | inv_view  |
 /// | 64     | inv_proj  |
-/// | 128    | sun_dir   |
-/// | 144    | sun_color |
-/// | 160    | time      |
-/// | 164    | exposure  |
-/// | 168    | render_size (uvec2: the traced rectangle, top-left of the image) |
+/// | 128    | render_size (uvec2: the traced rectangle, top-left of the image) |
+/// | 136    | time      |
+///
+/// Lighting (sun, lights, sky, exposure) used to live here too; it moved into the
+/// lighting buffer (binding 5, see `lights.rs`), which has room for hundreds of lights.
 pub struct TracePushConstants {
     pub inv_view: Mat4,
     pub inv_proj: Mat4,
-    /// xyz: unit vector pointing toward the sun; w unused.
-    pub sun_dir: Vec4,
-    /// rgb: sun intensity (linear); a unused.
-    pub sun_color: Vec4,
-    pub time: f32,
-    pub exposure: f32,
     /// Width and height in pixels of the region to trace, starting at the image's top-left
     /// corner. Normally the whole image; smaller when the frame is shown in a sub-rectangle
     /// of the window (the editor viewport), so we trace only the pixels that are shown.
     pub render_size: [u32; 2],
+    pub time: f32,
 }
 
 impl TracePushConstants {
-    /// Size in bytes: two 4x4 float matrices, two vec4, two floats.
-    const SIZE: u32 = 2 * 64 + 2 * 16 + 2 * 4 + 2 * 4;
+    /// Size in bytes: two 4x4 float matrices, a uvec2 and a float.
+    const SIZE: u32 = 2 * 64 + 2 * 4 + 4;
 
     /// Serialize in the shader's layout. Built field by field rather than by casting the
     /// struct to bytes, so no `unsafe` (and no padding surprises) are involved.
@@ -73,11 +68,9 @@ impl TracePushConstants {
             .to_cols_array() // column-major, which is also GLSL's default for mat4
             .iter()
             .chain(self.inv_proj.to_cols_array().iter())
-            .chain(self.sun_dir.to_array().iter())
-            .chain(self.sun_color.to_array().iter())
-            .chain([self.time, self.exposure].iter())
             .flat_map(|f| f.to_ne_bytes())
             .chain(self.render_size.iter().flat_map(|u| u.to_ne_bytes()))
+            .chain(self.time.to_ne_bytes())
             .collect()
     }
 }
@@ -99,6 +92,8 @@ pub struct FrameBindings {
     pub tlas: vk::AccelerationStructureKHR,
     /// This frame's per-instance data, indexed by instance id (binding 4).
     pub instance_data: vk::Buffer,
+    /// This frame's lights and environment (binding 5, see `lights.rs`).
+    pub lights: vk::Buffer,
 }
 
 pub struct TracePass {
@@ -113,7 +108,7 @@ pub struct TracePass {
 
 impl TracePass {
     pub fn new(device: &Device, frames_in_flight: usize) -> Result<Self> {
-        // Vulkan only guarantees 128 bytes of push constants; our block is 168. Every GPU
+        // Vulkan only guarantees 128 bytes of push constants; our block is 140. Every GPU
         // with hardware ray tracing offers at least 256, but check instead of assuming.
         anyhow::ensure!(
             device.limits.max_push_constants_size >= TracePushConstants::SIZE,
@@ -161,6 +156,13 @@ impl TracePass {
             // bindings 2-3 it changes every frame, so each frame's set points at its own.
             vk::DescriptorSetLayoutBinding::default()
                 .binding(4)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            // Binding 5: lights + environment, rewritten by the CPU every frame (per-frame
+            // buffer like binding 4).
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(5)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
@@ -214,7 +216,7 @@ impl TracePass {
                 .descriptor_count(count),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(3 * count),
+                .descriptor_count(4 * count),
         ];
         let layouts = vec![this.set_layout; frames_in_flight];
         // SAFETY: valid device and create infos; the pool is sized for exactly these sets.
@@ -254,6 +256,7 @@ impl TracePass {
         let mesh_info = whole(res.mesh_infos);
         let material_info = whole(res.materials);
         let instance_info = whole(bindings.instance_data);
+        let lights_info = whole(bindings.lights);
         let tlases = [bindings.tlas];
         // AS descriptors are not an image or buffer, so their info goes in an extension
         // struct chained onto the write (and the count must be set explicitly).
@@ -281,6 +284,7 @@ impl TracePass {
             storage(2, &mesh_info),
             storage(3, &material_info),
             storage(4, &instance_info),
+            storage(5, &lights_info),
         ];
         // SAFETY: the set is not in use by the GPU (see doc comment); the TLAS, view and
         // buffers are valid and outlive every use of the set (the renderer rewrites the
@@ -354,11 +358,8 @@ mod tests {
         let push = TracePushConstants {
             inv_view: Mat4::IDENTITY,
             inv_proj: Mat4::from_scale(lg_math::Vec3::splat(2.0)),
-            sun_dir: Vec4::new(0.0, 1.0, 0.0, 0.0),
-            sun_color: Vec4::new(3.0, 2.0, 1.0, 0.0),
-            time: 1.5,
-            exposure: 0.75,
             render_size: [640, 360],
+            time: 1.5,
         };
         let bytes = push.to_bytes();
         assert_eq!(bytes.len(), TracePushConstants::SIZE as usize);
@@ -366,12 +367,9 @@ mod tests {
             |offset: usize| f32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap());
         assert_eq!(float_at(0), 1.0); // inv_view[0][0]
         assert_eq!(float_at(64), 2.0); // inv_proj[0][0]
-        assert_eq!(float_at(132), 1.0); // sun_dir.y
-        assert_eq!(float_at(148), 2.0); // sun_color.g
-        assert_eq!(float_at(160), 1.5); // time
-        assert_eq!(float_at(164), 0.75); // exposure
         let u32_at =
             |offset: usize| u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap());
-        assert_eq!((u32_at(168), u32_at(172)), (640, 360)); // render_size
+        assert_eq!((u32_at(128), u32_at(132)), (640, 360)); // render_size
+        assert_eq!(float_at(136), 1.5); // time
     }
 }

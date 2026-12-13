@@ -2,8 +2,9 @@
 //!
 //! Milestone 3 ray traces a loaded scene ([`Renderer::load_scene`]): a compute shader
 //! shoots one camera ray per pixel at a top-level acceleration structure (TLAS) holding
-//! one instance per scene node, shades hits with a sun (plus a shadow ray) and a sky
-//! ambient term, and tonemaps. The caller supplies the camera every frame
+//! one instance per scene node, shades hits with the lights given to
+//! [`Renderer::set_lighting`] (one shadow ray each) plus a sky ambient term, and
+//! tonemaps (see `lights.rs` and `docs/learn/12-lights.md`). The caller supplies the camera every frame
 //! ([`FrameParams`]), plus any moving objects ([`FrameParams::instances`], meshes
 //! registered with [`Renderer::add_mesh`]; see `dynamic.rs`). See `docs/learn/03-ray-tracing-basics.md` and
 //! `docs/learn/05-scenes-and-shadows.md`.
@@ -32,13 +33,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use ash::vk;
 use lg_assets::{MeshAsset, SceneAsset};
-use lg_math::{Mat4, Transform, Vec3, Vec4, camera};
+use lg_math::{Mat4, Transform, Vec4, camera};
 use raw_window_handle::HasDisplayHandle;
 
 use crate::dynamic::{
     DynamicInstance, DynamicMeshes, FrameInstances, GpuInstanceData, MaterialDesc, MeshHandle,
     grown_capacity,
 };
+use crate::gpu_timer::GpuTimer;
+use crate::lights::{Environment, FrameLights, GpuLight, Light, LightingState};
 use crate::overlay::Overlay;
 use crate::overlay_pass::OverlayPass;
 use crate::scene::{GpuMesh, GpuScene, ShadingTables};
@@ -89,6 +92,12 @@ pub struct WaitStats {
     pub acquire: Duration,
     /// Inside `vkQueuePresentKHR`.
     pub present: Duration,
+    /// GPU time of the ray tracing dispatch (timestamp queries), summed over
+    /// `traced` frames. Unlike the waits, this is how long the GPU *worked*: the number
+    /// to compare when measuring shading cost (vsync or a compositor cannot hide it).
+    pub trace_gpu: Duration,
+    /// Frames whose `trace_gpu` was measured (0 if the GPU has no timestamps).
+    pub traced: u32,
 }
 
 /// What to draw this frame: where the camera is, how wide it sees, and where the moving
@@ -172,14 +181,6 @@ const INITIAL_MAX_INSTANCES: u32 = 16;
 /// length decides how far we see.
 const Z_NEAR: f32 = 0.05;
 const Z_FAR: f32 = 1000.0;
-/// Unit vector toward the sun: about 45 degrees up, from the +X/+Z quadrant, so walls cast
-/// long diagonal shadows across the floor.
-const SUN_DIRECTION: Vec3 = Vec3::new(0.55, 0.70, 0.45);
-/// Sun intensity in linear RGB, slightly warm. The units are arbitrary ("what looks right
-/// with exposure 1"); they already include Lambert's 1/pi.
-const SUN_COLOR: Vec3 = Vec3::new(2.6, 2.45, 2.2);
-/// Brightness multiplier before tonemapping (a camera's exposure).
-const EXPOSURE: f32 = 0.6;
 
 /// The Vulkan renderer.
 pub struct Renderer {
@@ -188,6 +189,8 @@ pub struct Renderer {
     // GPU memory -> allocator -> device -> surface -> instance. TLASes reference the
     // scene's BLASes by address, so they go first.
     trace_pass: TracePass,
+    /// Timestamp queries around the trace dispatch (`None`: not supported).
+    gpu_timer: Option<GpuTimer>,
     /// The 2D overlay's raster pipeline, font atlas and per-frame vertex buffers.
     overlay_pass: OverlayPass,
     /// The egui painter: textures, pipeline, per-frame geometry (feature `egui`).
@@ -202,6 +205,14 @@ pub struct Renderer {
     /// One TLAS + instance-data buffer per frame in flight, indexed by `frame_index` (see
     /// `dynamic::FrameInstances`). Each grows on its own when a frame needs more room.
     frame_instances: Vec<FrameInstances>,
+    /// One lighting buffer per frame in flight (binding 5), fixed size (`MAX_LIGHTS`).
+    frame_lights: Vec<FrameLights>,
+    /// The lights and environment of the next frames ([`Renderer::set_lighting`]).
+    lighting: LightingState,
+    /// Reused per-frame encoding of `lighting`.
+    gpu_lights: Vec<GpuLight>,
+    /// Frames rendered so far: seeds the per-frame noise of soft shadows.
+    frame_counter: u32,
     /// Mesh-info + material tables for the shader: scene meshes, then dynamic meshes.
     tables: ShadingTables,
     /// The loaded scene (empty until [`Renderer::load_scene`]).
@@ -264,7 +275,11 @@ impl Renderer {
         let frame_instances = (0..FRAMES_IN_FLIGHT)
             .map(|i| create_frame_instances(&device, &allocator, i, INITIAL_MAX_INSTANCES))
             .collect::<Result<Vec<_>>>()?;
+        let frame_lights = (0..FRAMES_IN_FLIGHT)
+            .map(|i| FrameLights::new(&device, &allocator, i))
+            .collect::<Result<Vec<_>>>()?;
         let trace_pass = TracePass::new(&device, FRAMES_IN_FLIGHT)?;
+        let gpu_timer = GpuTimer::new(&device, &instance.instance, FRAMES_IN_FLIGHT)?;
         // Built for the usual swapchain format; `recreate_swapchain` rebuilds its pipeline
         // if the surface gives us another one.
         let overlay_pass = OverlayPass::new(
@@ -283,11 +298,16 @@ impl Renderer {
 
         let mut renderer = Self {
             trace_pass,
+            gpu_timer,
             overlay_pass,
             #[cfg(feature = "egui")]
             egui_pass,
             storage_image: None,
             frame_instances,
+            frame_lights,
+            lighting: LightingState::new(),
+            gpu_lights: Vec::new(),
+            frame_counter: 0,
             tables,
             scene,
             dynamic,
@@ -411,6 +431,18 @@ impl Renderer {
             );
         }
         Ok(())
+    }
+
+    /// Set the lights and environment drawn from now on (until the next call). Call it
+    /// every frame, or whenever they may have changed: it only copies the list (the GPU
+    /// buffer is written at the start of each frame).
+    ///
+    /// Until the first call the renderer draws a default sun ([`Light::default_sun`]) and
+    /// [`Environment::default`]. An empty list means no direct light at all (only the
+    /// ambient term). At most [`crate::MAX_LIGHTS`] are drawn (a warning is logged once
+    /// if more are given).
+    pub fn set_lighting(&mut self, lights: &[Light], environment: &Environment) {
+        self.lighting.set(lights, environment);
     }
 
     /// Hand over an egui frame (from `egui::Context::run_ui` + `tessellate`): drawn by the
@@ -537,6 +569,20 @@ impl Renderer {
         // they can hold. Only this slot: the other one may still be in flight, and grows
         // when its own turn comes. No GPU-wide stall needed.
         self.ensure_instance_capacity()?;
+        // ...and to read the GPU time this slot measured last time.
+        if let Some(t) = self
+            .gpu_timer
+            .as_mut()
+            .and_then(|t| t.take(self.frame_index))
+        {
+            self.wait_stats.trace_gpu += t;
+            self.wait_stats.traced += 1;
+        }
+        // Same moment for the lights: this slot's lighting buffer is free to overwrite.
+        let header = self
+            .lighting
+            .encode(self.frame_counter, &mut self.gpu_lights);
+        self.frame_lights[self.frame_index].write(&header, &self.gpu_lights)?;
         // Same moment for the overlay: this slot's vertex buffer is no longer read by the
         // GPU, so it can be overwritten (or replaced by a bigger one).
         let overlay_vertices = params.overlay.map_or(&[][..], Overlay::vertices);
@@ -678,7 +724,13 @@ impl Renderer {
         };
         record_to_general(device, cmd, storage.image);
         let push = frame_push_constants(traced, params);
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.record_start(cmd, self.frame_index);
+        }
         self.trace_pass.record(cmd, self.frame_index, &push, traced);
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.record_end(cmd, self.frame_index);
+        }
 
         // 3c. Copy to the swapchain image (into the viewport rectangle).
         let mut swap_state = record_blit_to_swapchain(
@@ -803,6 +855,7 @@ impl Renderer {
         }
 
         self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
+        self.frame_counter = self.frame_counter.wrapping_add(1);
         Ok(())
     }
 
@@ -925,6 +978,7 @@ impl Renderer {
             FrameBindings {
                 tlas: instances.tlas.accel.handle,
                 instance_data: instances.data.buffer,
+                lights: self.frame_lights[f].buffer.buffer,
             },
         );
     }
@@ -972,7 +1026,7 @@ fn create_frame_instances(
         .with_context(|| format!("failed to create the TLAS of frame slot {slot}"))
 }
 
-/// The camera matrices and lighting constants for one frame.
+/// The camera matrices for one frame.
 ///
 /// The shader turns pixels into rays, so it needs the *inverse* matrices: the inverse
 /// view matrix is simply the camera's own transform (camera space -> world space).
@@ -987,11 +1041,8 @@ fn frame_push_constants(extent: vk::Extent2D, params: &FrameParams) -> TracePush
     TracePushConstants {
         inv_view,
         inv_proj: proj.inverse(),
-        sun_dir: SUN_DIRECTION.normalize().extend(0.0),
-        sun_color: SUN_COLOR.extend(0.0),
-        time: params.time,
-        exposure: EXPOSURE,
         render_size: [extent.width, extent.height],
+        time: params.time,
     }
 }
 

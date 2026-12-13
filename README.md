@@ -3,7 +3,8 @@
 An engine with good network code and RT: a 3D engine for online shooters, written in Rust on Vulkan with hardware ray tracing.
 
 Status: early development (milestone 5: online play on a dedicated server, with client-side
-prediction; ray traced glTF test level with sun shadows).
+prediction; ray traced glTF test level; lights as editable entities with ray traced soft
+shadows).
 
 Regenerate the test level with `cargo run -p levelgen`.
 
@@ -70,6 +71,11 @@ local axes), drag a handle (Ctrl snaps, Esc cancels), Ctrl+Z/Ctrl+Y undo/redo, C
 editor hosts the MCP endpoint by default (port 27016; `--port N`, `--no-remote`), so an LLM
 can edit the same scene while you work, with one shared undo history. How it works:
 `docs/learn/11-editor.md`.
+
+Lights: Create > Directional / Point / Spot Light, Create > Environment... for the sky,
+ambient light and exposure. A demo at dusk with 20 lights:
+`cargo run --release -p client` with `LIGHTGO_LEVEL=scenes/lights_demo.json` (or open it in
+the editor). Units and shading: `docs/learn/12-lights.md`.
 
 ## LLM interface (MCP)
 

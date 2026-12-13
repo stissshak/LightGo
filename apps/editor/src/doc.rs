@@ -247,7 +247,10 @@ impl Doc {
         let file = self.paths.resolve(path, false)?;
         let text = std::fs::read_to_string(&file)
             .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
-        let scene = Scene::from_json(&text)?;
+        let mut scene = Scene::from_json(&text)?;
+        // Like every level load: a scene without a directional light gets the default
+        // sun, inside the same undo step.
+        lg_game::add_default_sun(&mut scene);
         let count = scene.entities.len();
         let mut commands = self.despawn_all_commands();
         commands.push(Command::ImportScene {
@@ -385,7 +388,12 @@ mod tests {
         d.new_scene().unwrap();
         assert_eq!(d.world().len(), 0);
         d.open("scenes/t.json").unwrap();
-        assert_eq!(d.world().len(), 2);
+        // a, b, and the default "Sun" every level without a directional light gets.
+        assert_eq!(d.world().len(), 3);
+        assert_eq!(
+            lg_command::identity::find_by_name(d.world(), lg_game::DEFAULT_SUN_NAME).len(),
+            1
+        );
         // Opening was one undo step: back to the empty scene, then to a and b.
         d.undo().unwrap();
         assert_eq!(d.world().len(), 0);

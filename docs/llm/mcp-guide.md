@@ -262,8 +262,31 @@ taken); offline, `"replace": true` starts over from the file.
 {"name": "set_resource", "arguments": {"resource": "MoveConfig", "path": "jump_height", "value": 1.4}}
 ```
 
-Live it takes effect on the next tick; `undo` restores it. Resources are not saved in
+Live it takes effect on the next tick; `undo` restores it. `MoveConfig` is not saved in
 scene files, and the limits in section 2 assume the defaults.
+
+### 4.9 Lights and the sky
+
+Lights are entities: `Transform` + one of `DirectionalLight` (sun; `illuminance`, default
+8.17), `PointLight` (`intensity`, `range` in m, `radius`) or `SpotLight` (adds
+`inner_angle_deg` / `outer_angle_deg`, half angles). Directional and spot lights shine
+along the entity's -Z: aim them with `rotation` (pitch -90 = straight down). `color` is
+linear RGB `[r, g, b]` (a tint; brightness is the intensity). A point light of intensity
+I lights a surface d meters away like I / d² (8 at 1 m = full sunlight; 20-60 for a lamp
+lighting a room). Every level has a "Sun" (added on load if it has no directional light).
+
+```json
+{"name": "spawn", "arguments": {"name": "Lamp", "components": {"Transform": {"translation": [0, 2.5, -4]}, "PointLight": {"color": [1, 0.8, 0.6], "intensity": 30, "range": 8}}}}
+{"name": "spawn", "arguments": {"name": "Spot", "components": {"Transform": {"translation": [3, 5, 0], "rotation": {"yaw_pitch_roll_deg": [0, -90, 0]}}, "SpotLight": {"intensity": 80}}}}
+{"name": "set_field", "arguments": {"entity": "Sun", "component": "DirectionalLight", "path": "illuminance", "value": 2}}
+{"name": "set_resource", "arguments": {"resource": "Environment", "path": "exposure", "value": 1.0}}
+```
+
+The `Environment` resource holds the sky colors (`zenith_color`, `horizon_color`,
+`ground_color`), the ambient light (`ambient_sky_color`, `ambient_ground_color`,
+`ambient_intensity`) and `exposure` (linear; x2 = one stop brighter). Unlike `MoveConfig`
+it is saved in scene files. For a night scene: lower the sun's `illuminance`, darken the
+sky and ambient colors, and add point lights.
 
 ## 5. Troubleshooting
 

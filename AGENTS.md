@@ -32,7 +32,7 @@ or any crate whose `unsafe` code changed.
 | `crates/lg_ecs` | archetype ECS (`World`, queries, resources, `Schedule`); contains `unsafe` | no |
 | `crates/lg_reflect`, `lg_reflect_derive` | `#[derive(Reflect)]`, `Value`, JSON Schema, `TypeRegistry` | no |
 | `crates/lg_command` | Command API: ids/names, commands, undo `History`, scene files, schemas, type catalog | no |
-| `crates/lg_engine` | `App` + fixed 64 Hz loop, deterministic movement, combat, level components, `sim_math` | no |
+| `crates/lg_engine` | `App` + fixed 64 Hz loop, deterministic movement, combat, level components, lights (`lights.rs`: entities + `Environment`), `sim_math` | no |
 | `crates/lg_assets` | glTF loading into CPU data | no |
 | `crates/lg_net` | UDP transport, snapshots, prediction, interpolation | no |
 | `crates/lg_game` | game rules shared by server and client: level loading, spawns, combat, server/client loops, bots | no |
@@ -84,7 +84,9 @@ or any crate whose `unsafe` code changed.
    schema docs tools show; `#[reflect(readonly)]`, `#[reflect(range(min, max))]`,
    `#[reflect(skip)]` as needed (see `crates/lg_reflect/src/lib.rs`).
 2. Register it in `crates/lg_engine/src/reflect.rs` (`register_types`, or
-   `register_resource` for a resource), or in the app that owns it.
+   `register_resource` for a resource; `register_scene_resource` if scene files should
+   save it, like `Environment`), or in the app that owns it. Name color fields
+   `*color*` (`Vec3` RGB or `Vec4` RGBA, linear): the editor shows a color picker for them.
 3. Update the registered-type lists asserted in `crates/lg_command/src/tests.rs` and
    `crates/lg_engine/src/reflect.rs`; it then appears in `list_component_types` and in the
    MCP `lightgo://catalog` automatically (`crates/lg_command/src/catalog.rs` test checks

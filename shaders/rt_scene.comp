@@ -1,18 +1,19 @@
-// Milestone 3: ray traced scene with sun shadows.
+// Ray traced scene: lights with ray traced (soft) shadows, sky, ambient, tonemap.
 //
 // One compute shader invocation per pixel:
 // 1. Primary ray from the camera into the TLAS (ray query, closest hit).
 // 2. On a hit: find the triangle's vertices through buffer references (GPU pointers),
 //    interpolate the normal, move it to world space, look up the material.
-// 3. Shadow ray from the hit point toward the sun: any hit at all means "in shadow".
-//    Level geometry and dynamic objects (players) live in the same TLAS, so both cast and
-//    receive shadows with no special cases.
-// 4. Lambert (diffuse) lighting from the sun + a hemisphere sky ambient term.
-// 5. On a miss: sky gradient with a sun disk.
+// 3. For every light (binding 5): skip it if the point is out of its range or cone, or
+//    faces away; otherwise one shadow ray toward a random point of the light's disk
+//    (soft shadows; terminate on first hit). Level geometry and dynamic objects (players)
+//    live in the same TLAS, so both cast and receive shadows with no special cases.
+// 4. Lambert (diffuse): albedo / pi * sum(light * cos), plus a hemisphere sky ambient term.
+// 5. On a miss: sky gradient with a sun disk (the first directional light).
 // 6. Exposure + ACES-style tonemap, write linear [0, 1] color. The blit to the sRGB
 //    swapchain image does the sRGB encoding, so we must NOT gamma-correct here.
 //
-// See docs/learn/05-scenes-and-shadows.md for the why of each step.
+// See docs/learn/05-scenes-and-shadows.md and docs/learn/12-lights.md for the why.
 #version 460
 #extension GL_EXT_ray_query : require
 // Buffer references: declare a buffer *type*, then turn a 64-bit device address into a
@@ -63,16 +64,38 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Ind
     uint i[];
 };
 
+// Lights and environment, rewritten by the CPU every frame. Must match `lights.rs`
+// (header of six vec4s = 96 bytes, then 64 bytes per light; only vec4s, so std430 adds no
+// hidden padding).
+struct Light {
+    vec4 position;   // xyz: world position (point/spot); w: kind (0 dir, 1 point, 2 spot)
+    vec4 direction;  // xyz: unit vector the light travels along; w: range in meters
+    vec4 radiance;   // rgb: color * intensity; w: emitter radius (m), or tan(angular
+                     // radius) for directional lights
+    vec4 params;     // x: cos(outer angle), y: 1 / (cos(inner) - cos(outer)), z: shadows
+};
+layout(set = 0, binding = 5, std430) readonly buffer Lighting {
+    vec4 env_zenith;          // rgb: sky straight up; w: exposure
+    vec4 env_horizon;         // rgb: sky at the horizon; w: ambient intensity
+    vec4 env_ground;          // rgb: background below the horizon
+    vec4 env_ambient_sky;     // rgb: ambient light from above
+    vec4 env_ambient_ground;  // rgb: ambient light from below
+    uvec4 light_info;         // x: light count, y: frame counter, z: sun index (~0: none)
+    Light lights[];
+};
+
+const float KIND_DIRECTIONAL = 0.0;
+const float KIND_SPOT = 2.0;
+
 // --- Push constants (must match TracePushConstants in trace_pass.rs) ---
 layout(push_constant) uniform PushConstants {
     mat4 inv_view;   // camera space -> world space (the camera's own transform)
     mat4 inv_proj;   // clip space -> camera space
-    vec4 sun_dir;    // xyz: unit vector pointing TOWARD the sun
-    vec4 sun_color;  // rgb: sun intensity (linear, already includes the 1/pi of Lambert)
-    float time;      // seconds since start (unused for now; handy for debugging)
-    float exposure;  // scene brightness multiplier before tonemapping
     uvec2 render_size; // pixels to trace, from the image's top-left (the shown viewport)
+    float time;      // seconds since start (unused for now; handy for debugging)
 } pc;
+
+const float PI = 3.14159265358979;
 
 // How far (meters) shadow rays start off the surface, along the geometric normal. Without
 // it the shadow ray can re-hit the very triangle it starts on, due to float rounding of
@@ -81,16 +104,20 @@ const float SHADOW_BIAS = 0.002;
 const float FAR = 10000.0;
 
 vec3 sky(vec3 dir) {
-    // Blue zenith fading to a pale horizon; below the horizon a dim ground tone.
+    // Zenith fading to the horizon color; below the horizon the ground tone.
     float up = clamp(dir.y, -1.0, 1.0);
-    vec3 zenith = vec3(0.10, 0.25, 0.65);
-    vec3 horizon = vec3(0.65, 0.72, 0.80);
-    vec3 ground = vec3(0.25, 0.23, 0.20);
-    vec3 color = up >= 0.0 ? mix(horizon, zenith, pow(up, 0.5)) : mix(horizon, ground, min(-up * 4.0, 1.0));
-    // Sun disk (about 1 degree across) plus a soft glow around it.
-    float cos_angle = dot(dir, pc.sun_dir.xyz);
-    color += pc.sun_color.rgb * 20.0 * smoothstep(0.99985, 0.99995, cos_angle);
-    color += pc.sun_color.rgb * 0.15 * pow(max(cos_angle, 0.0), 64.0);
+    vec3 color = up >= 0.0 ? mix(env_horizon.rgb, env_zenith.rgb, pow(up, 0.5))
+                           : mix(env_horizon.rgb, env_ground.rgb, min(-up * 4.0, 1.0));
+    // Sun disk (about 1 degree across) plus a soft glow around it, for the first
+    // directional light. radiance / pi = the brightness a white surface facing it gets.
+    uint sun = light_info.z;
+    if (sun < light_info.x) {
+        vec3 to_sun = -lights[sun].direction.xyz;
+        vec3 sun_color = lights[sun].radiance.rgb / PI;
+        float cos_angle = dot(dir, to_sun);
+        color += sun_color * 20.0 * smoothstep(0.99985, 0.99995, cos_angle);
+        color += sun_color * 0.15 * pow(max(cos_angle, 0.0), 64.0);
+    }
     return color;
 }
 
@@ -98,9 +125,40 @@ vec3 sky(vec3 dir) {
 // blend between "sky color" (normal points up) and "bounce from the ground" (points down).
 // This is the classic hemisphere light: two colors and a lerp, no rays.
 vec3 hemisphere_ambient(vec3 n) {
-    vec3 sky_light = vec3(0.30, 0.36, 0.48);
-    vec3 ground_light = vec3(0.14, 0.13, 0.11);
-    return mix(ground_light, sky_light, n.y * 0.5 + 0.5);
+    return mix(env_ambient_ground.rgb, env_ambient_sky.rgb, n.y * 0.5 + 0.5) * env_horizon.w;
+}
+
+// --- Random numbers for soft shadows ---
+// A hash turns (pixel, frame, light) into a pseudo-random number: no state, no textures.
+// PCG (O'Neill) as recommended by Jarzynski & Olano, "Hash Functions for GPU Rendering".
+uint pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+// Uniform float in [0, 1) from the top 24 bits (a float has 24 bits of mantissa).
+float next_random(inout uint seed) {
+    seed = pcg_hash(seed);
+    return float(seed >> 8) * (1.0 / 16777216.0);
+}
+
+// A uniformly distributed point in the unit disk. sqrt(u) for the radius: without it the
+// points would bunch up in the middle (a ring of radius r has circumference ~ r).
+vec2 sample_disk(inout uint seed) {
+    float r = sqrt(next_random(seed));
+    float phi = 2.0 * PI * next_random(seed);
+    return r * vec2(cos(phi), sin(phi));
+}
+
+// Two unit vectors t, b perpendicular to unit n and to each other (Duff et al. 2017,
+// "Building an Orthonormal Basis, Revisited": no branch on a near-parallel helper axis).
+void orthonormal_basis(vec3 n, out vec3 t, out vec3 b) {
+    float s = n.z >= 0.0 ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float c = n.x * n.y * a;
+    t = vec3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
+    b = vec3(c, s + n.y * n.y * a, -n.y);
 }
 
 // Narkowicz's fit of the ACES filmic curve: maps [0, inf) to [0, 1) with a gentle toe and
@@ -118,18 +176,103 @@ vec3 load_normal(Vertices vb, uint index) {
     return vec3(vb.v[6 * index + 3], vb.v[6 * index + 4], vb.v[6 * index + 5]);
 }
 
-// True if nothing blocks the way from `origin` toward the sun.
-bool sun_visible(vec3 origin) {
+// True if nothing blocks the segment from `origin` along unit `dir` for `t_max` meters.
+bool unoccluded(vec3 origin, vec3 dir, float t_max) {
     rayQueryEXT shadow;
     // TerminateOnFirstHit: we only need "is there anything?", not the closest hit, so the
     // hardware may stop at the first triangle it finds. Much cheaper than a closest hit.
     rayQueryInitializeEXT(
         shadow, u_tlas,
         gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-        0xFF, origin, 0.0, pc.sun_dir.xyz, FAR);
+        0xFF, origin, 0.0, dir, t_max);
     while (rayQueryProceedEXT(shadow)) {
     }
     return rayQueryGetIntersectionTypeEXT(shadow, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// Direct light from all lights arriving at `hit` (normal n, geometric normal g), as
+// sum(radiance * attenuation * cos) *before* the albedo / pi of Lambert.
+vec3 direct_light(vec3 hit, vec3 n, vec3 g, inout uint seed) {
+    vec3 total = vec3(0.0);
+    // Shadow rays start slightly off the surface (see SHADOW_BIAS).
+    vec3 origin = hit + g * SHADOW_BIAS;
+    uint count = light_info.x;
+    for (uint i = 0u; i < count; ++i) {
+        Light light = lights[i];
+        vec3 to_light;      // unit vector from the surface toward the light (its center)
+        float dist;         // meters to the light (FAR for directional lights)
+        float attenuation;  // how much of the light's radiance arrives
+        if (light.position.w == KIND_DIRECTIONAL) {
+            to_light = -light.direction.xyz;
+            dist = FAR;
+            attenuation = 1.0;  // parallel rays: no falloff
+        } else {
+            vec3 d = light.position.xyz - hit;
+            float dist2 = dot(d, d);
+            float range = light.direction.w;
+            // Range culling: beyond `range` the window below is exactly 0, so skip the
+            // light before paying for anything else (most lights are far from most
+            // pixels).
+            if (dist2 >= range * range) {
+                continue;
+            }
+            dist = sqrt(dist2);
+            to_light = d / dist;
+            // Inverse square law: the same light spreads over a sphere of area 4 pi d^2.
+            // Clamped at the emitter's radius (and 1 cm) so it stays finite up close.
+            float r = max(light.radiance.w, 0.01);
+            attenuation = 1.0 / max(dist2, r * r);
+            // Range window (Karis 2013, UE4): (1 - (d/range)^4)^2 is ~1 near the light and
+            // reaches 0 smoothly at `range`, so cutting the light off there leaves no
+            // visible edge.
+            float x2 = dist2 / (range * range);
+            float window = clamp(1.0 - x2 * x2, 0.0, 1.0);
+            attenuation *= window * window;
+            if (light.position.w == KIND_SPOT) {
+                // Cone: 1 inside the inner angle, 0 outside the outer one, a smooth
+                // (squared) ramp in between. Compared as cosines: no acos per pixel.
+                float cos_axis = dot(light.direction.xyz, -to_light);
+                float cone = clamp((cos_axis - light.params.x) * light.params.y, 0.0, 1.0);
+                attenuation *= cone * cone;
+            }
+        }
+        float n_dot_l = dot(n, to_light);
+        // Only surfaces facing the light can be lit by it (the geometric normal too, or
+        // a smooth normal could "see" a light behind its own triangle).
+        if (n_dot_l <= 0.0 || dot(g, to_light) <= 0.0 || attenuation <= 0.0) {
+            continue;
+        }
+        vec3 contribution = light.radiance.rgb * (attenuation * n_dot_l);
+        if (light.params.z != 0.0) {
+            // Soft shadows: aim the shadow ray at a random point of the light's disk as
+            // seen from here (perpendicular to to_light). Averaged over many pixels or
+            // frames that gives the right penumbra; one sample per pixel per frame shows
+            // it as noise, which a denoiser (milestone 7) will smooth out.
+            vec3 t, b;
+            orthonormal_basis(to_light, t, b);
+            vec2 disk = sample_disk(seed);
+            vec3 dir;
+            float t_max;
+            if (light.position.w == KIND_DIRECTIONAL) {
+                // A disk of radius tan(angular radius) 1 m away = a cone of directions.
+                dir = normalize(to_light + light.radiance.w * (disk.x * t + disk.y * b));
+                t_max = FAR;
+            } else {
+                vec3 target = light.position.xyz + light.radiance.w * (disk.x * t + disk.y * b);
+                vec3 v = target - origin;
+                t_max = length(v);
+                dir = v / t_max;
+                // Stop just short of the light: anything *behind* it must not shadow.
+                t_max = max(t_max - 0.001, 0.0);
+            }
+            // The sampled direction may dip below the surface at grazing angles.
+            if (dot(g, dir) <= 0.0 || !unoccluded(origin, dir, t_max)) {
+                continue;
+            }
+        }
+        total += contribution;
+    }
+    return total;
 }
 
 void main() {
@@ -203,19 +346,17 @@ void main() {
                               idata.color_override.a);
         vec3 albedo = base_color * idata.tint.rgb;
         vec3 hit = origin + t * dir;
-        vec3 light = hemisphere_ambient(n);
-        float n_dot_l = dot(n, pc.sun_dir.xyz);
-        // Only surfaces facing the sun can be lit by it; for those, ask the TLAS whether
-        // the sun is visible (offset along the face normal to avoid self-hits).
-        if (n_dot_l > 0.0 && dot(g, pc.sun_dir.xyz) > 0.0 && sun_visible(hit + g * SHADOW_BIAS)) {
-            light += pc.sun_color.rgb * n_dot_l;  // Lambert: proportional to cos(angle)
-        }
-        color = albedo * light;
+        // A different random sequence per pixel and per frame (and per light, as the
+        // seed advances): neighboring pixels pick different points on the light.
+        uint seed = pcg_hash(uint(pixel.x) + pcg_hash(uint(pixel.y) + pcg_hash(light_info.y)));
+        // Lambert: a diffuse surface reflects albedo / pi of the light arriving on it
+        // (the 1/pi makes a white surface return exactly the energy it receives).
+        color = albedo * (hemisphere_ambient(n) + direct_light(hit, n, g, seed) / PI);
     } else {
         color = sky(dir);
     }
 
-    color = tonemap_aces(color * pc.exposure);
+    color = tonemap_aces(color * env_zenith.w);  // w = exposure
     // Linear color in [0, 1]; the blit to the sRGB swapchain encodes it.
     imageStore(u_output, pixel, vec4(color, 1.0));
 }

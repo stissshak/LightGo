@@ -9,8 +9,12 @@
 //! Level pieces (`StaticMesh`, `BoxCollider`, `MaterialOverride`, see `level`) are
 //! registered too: moving and recoloring the level is the main thing tools do.
 //!
+//! Lights (`DirectionalLight`, `PointLight`, `SpotLight`, see `lights`) are registered
+//! too, so tools can add and tune them like any level piece.
+//!
 //! Resources: `MoveConfig` (movement tuning), so a tool can try "gravity 15" live with
-//! `set_resource` (and undo it).
+//! `set_resource` (and undo it); `Environment` (sky, ambient, exposure), which scene files
+//! also save (`register_scene_resource`: it describes the level, unlike movement tuning).
 //!
 //! Not registered on purpose: `CurrentInput` (per-tick network input, overwritten every
 //! tick; editing it from a tool makes no sense).
@@ -21,6 +25,7 @@ use lg_reflect::{ReflectWorldExt, TypeRegistry};
 
 use crate::interp::{Camera, PreviousTransform};
 use crate::level::{BoxCollider, MaterialOverride, StaticMesh};
+use crate::lights::{DirectionalLight, Environment, PointLight, SpotLight};
 use crate::movement::{MoveConfig, MoveState};
 use crate::player::Player;
 
@@ -35,7 +40,11 @@ pub fn register_types(registry: &mut TypeRegistry) {
         .register::<StaticMesh>()
         .register::<BoxCollider>()
         .register::<MaterialOverride>()
-        .register_resource::<MoveConfig>();
+        .register::<DirectionalLight>()
+        .register::<PointLight>()
+        .register::<SpotLight>()
+        .register_resource::<MoveConfig>()
+        .register_scene_resource::<Environment>();
 }
 
 /// Same, on the world's [`TypeRegistry`] resource (inserted if missing).

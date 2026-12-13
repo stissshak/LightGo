@@ -9,6 +9,11 @@
 //!   `BoxCollider`), which the offline client renders and collides with *every frame*, so
 //!   tools can edit the running level. A level can also be a scene file (`.json`) saved
 //!   from such a world; see [`load_level`].
+//!
+//! Lighting: a level without any `DirectionalLight` gets a default "Sun" entity (the look
+//! the renderer had before lights were entities), and every level world gets an
+//! `Environment` resource; see [`ensure_default_lighting`]. Lights are visual only: the
+//! server's frozen collision ignores them.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,7 +21,8 @@ use std::path::{Path, PathBuf};
 use lg_assets::SceneAsset;
 use lg_command::Name;
 use lg_ecs::{Entity, World};
-use lg_engine::{AabbWorld, BoxCollider, StaticMesh};
+use lg_engine::lights::default_sun;
+use lg_engine::{AabbWorld, BoxCollider, DirectionalLight, Environment, StaticMesh};
 use lg_math::Transform;
 
 /// The level loaded when `LIGHTGO_LEVEL` is not set, relative to the workspace root.
@@ -242,9 +248,17 @@ pub fn load_level(path: &Path) -> anyhow::Result<LoadedLevel> {
 /// library does not have (nothing is spawned then).
 pub fn spawn_level(world: &mut World, level: &LoadedLevel) -> anyhow::Result<usize> {
     let Some(scene) = &level.scene else {
-        return Ok(spawn_gltf_nodes(world, &level.meshes).len());
+        let n = spawn_gltf_nodes(world, &level.meshes).len();
+        let sun = ensure_default_lighting(world);
+        return Ok(n + usize::from(sun.is_some()));
     };
     let mut scene = scene.clone();
+    // Part of the scene being loaded (not spawned afterwards), so it gets an id like
+    // every other scene entity and a later save writes it out.
+    add_default_sun(&mut scene);
+    if world.resource::<Environment>().is_none() {
+        world.insert_resource(Environment::default());
+    }
     let before = scene.entities.len();
     scene
         .entities
@@ -331,6 +345,62 @@ pub fn spawn_gltf_nodes(world: &mut World, scene: &SceneAsset) -> Vec<Entity> {
         spawned.push(e);
     }
     spawned
+}
+
+/// Name of the directional light added to levels that have none.
+pub const DEFAULT_SUN_NAME: &str = "Sun";
+
+/// Make sure `world` is lit like a level should be: insert a default
+/// [`Environment`] resource if missing, and spawn a "Sun" ([`DEFAULT_SUN_NAME`], made
+/// unique if taken) with the default [`DirectionalLight`] if the world has no directional
+/// light at all. Returns the spawned sun.
+///
+/// Why a *default* light rather than "no light = black"? Every level made before lights
+/// were entities (glTF files, saved scenes) relied on the renderer's built-in sun. Adding
+/// it as an ordinary entity keeps them looking the same, and makes the sun editable and
+/// deletable like anything else (delete it and save: the scene then has no sun... until
+/// it is loaded again; to keep a level sunless, set the sun's `illuminance` to 0).
+pub fn ensure_default_lighting(world: &mut World) -> Option<Entity> {
+    if world.resource::<Environment>().is_none() {
+        world.insert_resource(Environment::default());
+    }
+    if world.query_ref::<&DirectionalLight>().next().is_some() {
+        return None;
+    }
+    let mut used: HashSet<String> = lg_command::identity::all_names(world).into_iter().collect();
+    let name = unique_name(DEFAULT_SUN_NAME, &mut used);
+    let (transform, light) = default_sun();
+    Some(world.spawn((Name(name), transform, light)))
+}
+
+/// Scene-file version of [`ensure_default_lighting`]'s sun: if no entity of `scene` has a
+/// `DirectionalLight`, append a default "Sun" entity (with an id one above the largest
+/// in the scene). Returns whether it added one.
+pub fn add_default_sun(scene: &mut lg_command::Scene) -> bool {
+    use lg_reflect::Reflect;
+    if scene
+        .entities
+        .iter()
+        .any(|e| e.components.contains_key("DirectionalLight"))
+    {
+        return false;
+    }
+    let mut used: HashSet<String> = scene
+        .entities
+        .iter()
+        .filter_map(|e| e.name.clone())
+        .collect();
+    let (transform, light) = default_sun();
+    let mut components = lg_reflect::Map::new();
+    components.insert("Transform", transform.to_value());
+    components.insert("DirectionalLight", light.to_value());
+    let id = scene.entities.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+    scene.entities.push(lg_command::SceneEntity {
+        id,
+        name: Some(unique_name(DEFAULT_SUN_NAME, &mut used)),
+        components,
+    });
+    true
 }
 
 /// `base`, or `base_2`, `base_3`... whichever is not in `used` yet (then marked used).
@@ -462,8 +532,8 @@ mod tests {
         let n = spawn_level(&mut loaded, &level).unwrap();
         assert_eq!(
             n,
-            test_level().nodes.len() - 1,
-            "all nodes but crate_e, no player"
+            test_level().nodes.len() - 1 + 1,
+            "all nodes but crate_e, no player, plus the default sun"
         );
         assert!(loaded.query_ref::<&lg_engine::Player>().next().is_none());
         let d = lg_command::identity::find_by_name(&loaded, "crate_d")[0];
@@ -479,6 +549,67 @@ mod tests {
                 .iter()
                 .any(|b| close(b.min, Vec3::new(3.0, 2.0, 5.0))
                     && close(b.max, Vec3::new(4.2, 3.2, 6.2)))
+        );
+    }
+
+    #[test]
+    fn levels_without_a_sun_get_one_and_keep_their_own() {
+        use lg_engine::lights::{DEFAULT_SUN_TOWARD, rotation_looking_along};
+        // glTF level: nodes + Sun + Environment.
+        let level = LoadedLevel::from_gltf(PathBuf::from(DEFAULT_LEVEL), test_level());
+        let mut w = world();
+        let n = spawn_level(&mut w, &level).unwrap();
+        assert_eq!(n, test_level().nodes.len() + 1);
+        let sun = lg_command::identity::find_by_name(&w, DEFAULT_SUN_NAME)[0];
+        assert_eq!(
+            w.get::<DirectionalLight>(sun),
+            Some(&DirectionalLight::default())
+        );
+        let forward = w.get::<Transform>(sun).unwrap().rotation * lg_math::Vec3::NEG_Z;
+        assert!((forward + DEFAULT_SUN_TOWARD.normalize()).length() < 1e-5);
+        assert_eq!(w.resource::<Environment>(), Some(&Environment::default()));
+        // Idempotent: a second call adds nothing.
+        assert!(ensure_default_lighting(&mut w).is_none());
+
+        // A scene with its own (dimmer, renamed) directional light keeps it, alone; a
+        // custom Environment in the file wins over the default.
+        let mut custom = world();
+        run(
+            &mut custom,
+            r#"{"op": "spawn", "name": "Moon", "components": {"Transform": {}, "DirectionalLight": {"illuminance": 0.5}}}"#,
+        );
+        custom.insert_resource(Environment {
+            exposure: 2.0,
+            ..Environment::default()
+        });
+        let mut scene = save_scene(&mut custom, &EntityFilter::default()).unwrap();
+        assert!(!add_default_sun(&mut scene));
+        let level = LoadedLevel {
+            scene: Some(scene.clone()),
+            ..LoadedLevel::from_gltf(PathBuf::from("scenes/moon.json"), test_level())
+        };
+        let mut loaded = world();
+        assert_eq!(spawn_level(&mut loaded, &level).unwrap(), 1);
+        assert_eq!(loaded.query_ref::<&DirectionalLight>().count(), 1);
+        assert_eq!(loaded.resource::<Environment>().unwrap().exposure, 2.0);
+
+        // A scene without one gets a "Sun" with a fresh id, even if the name is taken.
+        scene.entities.clear();
+        scene.entities.push(lg_command::SceneEntity {
+            id: 7,
+            name: Some("Sun".into()),
+            components: lg_reflect::Map::new(),
+        });
+        assert!(add_default_sun(&mut scene));
+        let added = scene.entities.last().unwrap();
+        assert_eq!((added.id, added.name.as_deref()), (8, Some("Sun_2")));
+        let t = <Transform as lg_reflect::Reflect>::from_value(
+            added.components.get("Transform").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            t.rotation
+                .abs_diff_eq(rotation_looking_along(-DEFAULT_SUN_TOWARD), 1e-6)
         );
     }
 
@@ -501,5 +632,260 @@ mod tests {
             "{err}"
         );
         assert!(loaded.is_empty());
+    }
+
+    // ---- the lights demo scene (scenes/lights_demo.json) ------------------------------
+
+    /// Path of the committed demo scene, relative to the workspace root.
+    const LIGHTS_DEMO: &str = "scenes/lights_demo.json";
+
+    /// The demo: the test level at dusk (low warm sun, dark sky, little ambient light),
+    /// lit by 16 point lights and 4 spot lights. Also the scene of the light performance
+    /// measurement in docs/learn/12-lights.md.
+    fn lights_demo_world() -> World {
+        use lg_engine::lights::rotation_looking_along;
+        use lg_engine::{PointLight, SpotLight};
+        use lg_math::Vec3;
+        let mut w = world();
+        spawn_gltf_nodes(&mut w, &test_level());
+        w.insert_resource(Environment {
+            zenith_color: Vec3::new(0.015, 0.025, 0.07),
+            horizon_color: Vec3::new(0.22, 0.11, 0.07),
+            ground_color: Vec3::new(0.04, 0.035, 0.03),
+            ambient_sky_color: Vec3::new(0.035, 0.045, 0.08),
+            ambient_ground_color: Vec3::new(0.02, 0.016, 0.012),
+            ambient_intensity: 1.0,
+            exposure: 1.0,
+        });
+        // Evening sun: about 8 degrees above the horizon, from the west-south-west,
+        // orange, dim, with a larger disk for visibly soft shadows.
+        w.spawn((
+            Name("Sun".into()),
+            Transform {
+                translation: Vec3::new(0.0, 8.0, 0.0),
+                rotation: rotation_looking_along(Vec3::new(0.9, -0.14, -0.35)),
+                scale: Vec3::ONE,
+            },
+            DirectionalLight {
+                color: Vec3::new(1.0, 0.55, 0.28),
+                illuminance: 2.5,
+                angular_radius_deg: 0.5,
+                cast_shadows: true,
+            },
+        ));
+        let warm = Vec3::new(1.0, 0.78, 0.5);
+        let points: [(&str, Vec3, Vec3, f32, f32); 16] = [
+            // Inside the half-roofed corridor (x 12.3..14.3).
+            (
+                "corridor_light_0",
+                Vec3::new(13.3, 2.4, 0.0),
+                warm,
+                12.0,
+                6.0,
+            ),
+            (
+                "corridor_light_1",
+                Vec3::new(13.3, 2.6, 4.5),
+                warm,
+                12.0,
+                6.0,
+            ),
+            (
+                "corridor_light_2",
+                Vec3::new(13.3, 2.6, 7.5),
+                warm,
+                12.0,
+                6.0,
+            ),
+            (
+                "corridor_light_3",
+                Vec3::new(13.3, 2.4, 12.0),
+                warm,
+                12.0,
+                6.0,
+            ),
+            // One colored light next to each pillar.
+            (
+                "pillar_light_red",
+                Vec3::new(-11.0, 2.8, -4.0),
+                Vec3::new(1.0, 0.15, 0.1),
+                30.0,
+                9.0,
+            ),
+            (
+                "pillar_light_green",
+                Vec3::new(-11.0, 2.8, 4.0),
+                Vec3::new(0.2, 1.0, 0.25),
+                30.0,
+                9.0,
+            ),
+            (
+                "pillar_light_blue",
+                Vec3::new(-5.0, 2.8, -4.0),
+                Vec3::new(0.2, 0.4, 1.0),
+                30.0,
+                9.0,
+            ),
+            (
+                "pillar_light_magenta",
+                Vec3::new(-5.0, 2.8, 4.0),
+                Vec3::new(1.0, 0.2, 0.9),
+                30.0,
+                9.0,
+            ),
+            // Crates, platform, ledge.
+            (
+                "crate_light",
+                Vec3::new(-1.0, 2.2, 6.8),
+                Vec3::new(1.0, 0.55, 0.2),
+                15.0,
+                7.0,
+            ),
+            (
+                "crate_d_light",
+                Vec3::new(3.6, 2.0, 3.8),
+                Vec3::new(0.3, 0.9, 1.0),
+                12.0,
+                6.0,
+            ),
+            (
+                "platform_light",
+                Vec3::new(8.75, 3.0, -13.5),
+                warm,
+                20.0,
+                8.0,
+            ),
+            (
+                "ledge_light",
+                Vec3::new(-9.0, 1.6, -13.5),
+                Vec3::new(0.6, 0.3, 1.0),
+                12.0,
+                6.0,
+            ),
+            // Wall lamps on the outer walls.
+            (
+                "wall_lamp_north",
+                Vec3::new(0.0, 3.0, -18.3),
+                warm,
+                10.0,
+                10.0,
+            ),
+            (
+                "wall_lamp_west",
+                Vec3::new(-18.3, 3.0, 0.0),
+                warm,
+                10.0,
+                10.0,
+            ),
+            (
+                "wall_lamp_east",
+                Vec3::new(18.3, 3.0, -10.0),
+                warm,
+                10.0,
+                10.0,
+            ),
+            (
+                "wall_lamp_south",
+                Vec3::new(0.0, 3.0, 18.3),
+                warm,
+                10.0,
+                10.0,
+            ),
+        ];
+        for (name, position, color, intensity, range) in points {
+            w.spawn((
+                Name(name.into()),
+                Transform::from_translation(position),
+                PointLight {
+                    color,
+                    intensity,
+                    range,
+                    radius: 0.1,
+                    cast_shadows: true,
+                },
+            ));
+        }
+        let spots: [(&str, Vec3, Vec3, Vec3); 4] = [
+            // Straight down onto the spawn point.
+            (
+                "spawn_spot",
+                Vec3::new(0.0, 6.0, 0.0),
+                Vec3::NEG_Y,
+                Vec3::new(1.0, 0.95, 0.85),
+            ),
+            // Onto the platform and its stairs.
+            (
+                "platform_spot",
+                Vec3::new(6.0, 5.5, -7.0),
+                Vec3::new(0.3, -0.7, -0.65),
+                Vec3::ONE,
+            ),
+            // Onto the crate stack.
+            (
+                "crates_spot",
+                Vec3::new(-1.0, 5.0, 3.5),
+                Vec3::new(0.0, -0.75, 0.66),
+                Vec3::new(1.0, 0.85, 0.6),
+            ),
+            // Onto crate_e in the far corner.
+            (
+                "corner_spot",
+                Vec3::new(-10.0, 5.0, 9.0),
+                Vec3::new(-0.6, -0.7, 0.6),
+                Vec3::new(0.5, 0.7, 1.0),
+            ),
+        ];
+        for (name, position, direction, color) in spots {
+            w.spawn((
+                Name(name.into()),
+                Transform {
+                    translation: position,
+                    rotation: rotation_looking_along(direction),
+                    scale: Vec3::ONE,
+                },
+                SpotLight {
+                    color,
+                    intensity: 90.0,
+                    range: 16.0,
+                    radius: 0.08,
+                    inner_angle_deg: 18.0,
+                    outer_angle_deg: 28.0,
+                    cast_shadows: true,
+                },
+            ));
+        }
+        w
+    }
+
+    /// Rewrite `scenes/lights_demo.json` from [`lights_demo_world`]:
+    /// `cargo test -p lg_game -- --ignored write_lights_demo_scene`.
+    #[test]
+    #[ignore = "writes scenes/lights_demo.json"]
+    fn write_lights_demo_scene() {
+        let mut w = lights_demo_world();
+        let scene = save_scene(&mut w, &EntityFilter::default()).unwrap();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(LIGHTS_DEMO);
+        std::fs::write(&path, scene.to_json() + "\n").unwrap();
+    }
+
+    /// The committed demo scene loads as a level and keeps its lights (no default sun
+    /// added: it has its own), with its own evening Environment.
+    #[test]
+    fn lights_demo_scene_loads_with_its_lights() {
+        use lg_engine::{PointLight, SpotLight};
+        let path = resolve_from_root(PathBuf::from(LIGHTS_DEMO));
+        let level = load_level(&path).expect("scenes/lights_demo.json");
+        let mut w = world();
+        spawn_level(&mut w, &level).unwrap();
+        assert_eq!(w.query_ref::<&DirectionalLight>().count(), 1);
+        assert_eq!(w.query_ref::<&PointLight>().count(), 16);
+        assert_eq!(w.query_ref::<&SpotLight>().count(), 4);
+        let env = w.resource::<Environment>().unwrap();
+        assert!(env.zenith_color.y < 0.1, "a dusk sky: {env:?}");
+        // Saving it again gives the same scene (lights and resources round-trip).
+        let again = save_scene(&mut w, &EntityFilter::default()).unwrap();
+        assert_eq!(again, level.scene.unwrap());
     }
 }

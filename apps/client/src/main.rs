@@ -67,9 +67,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use lg_ecs::World;
-use lg_engine::{FrameInput, MaterialOverride, StaticMesh};
+use lg_engine::{
+    Environment, FrameInput, GatheredLight, LightKind, MaterialOverride, StaticMesh, gather_lights,
+};
 use lg_game::MeshLibrary;
-use lg_math::{Transform, Vec2};
+use lg_math::{Transform, Vec2, Vec3};
 use lg_platform::{App, AppControl, InputState, KeyCode, MouseButton, Window, WindowConfig};
 use lg_remote::RemoteError;
 use lg_render::{
@@ -104,6 +106,8 @@ struct Client {
     level_instances: Vec<LevelInstance>,
     /// Unknown mesh names already warned about (warn once, not every frame).
     warned_meshes: HashSet<String>,
+    /// Light entities -> renderer lights, every frame.
+    light_gather: LightGather,
     /// `None` until the platform layer gives us a window.
     renderer: Option<Renderer>,
     /// Offline [`Game`] or online [`NetGame`].
@@ -150,6 +154,7 @@ impl Client {
             library: MeshLibrary::default(),
             level_instances: Vec::new(),
             warned_meshes: HashSet::new(),
+            light_gather: LightGather::default(),
             renderer: None,
             session: None,
             player_meshes: None,
@@ -327,6 +332,9 @@ impl App for Client {
             &mut self.warned_meshes,
         );
         renderer.set_level_instances(&self.level_instances)?;
+        // The lights as they are now (tools may add, move or recolor them).
+        self.light_gather
+            .update(session.world(), view.camera.translation, renderer);
 
         let title = session.title();
         if title != self.title {
@@ -435,10 +443,11 @@ fn frame_input(input: &InputState) -> FrameInput {
 fn format_waits(waits: &WaitStats) -> String {
     let per_frame_ms = |d: Duration| d.as_secs_f64() * 1e3 / f64::from(waits.frames.max(1));
     format!(
-        "wait/frame: gpu {:.1} acquire {:.1} present {:.1} ms",
+        "wait/frame: gpu {:.1} acquire {:.1} present {:.1} ms | trace {:.2} ms GPU",
         per_frame_ms(waits.fence),
         per_frame_ms(waits.acquire),
-        per_frame_ms(waits.present)
+        per_frame_ms(waits.present),
+        waits.trace_gpu.as_secs_f64() * 1e3 / f64::from(waits.traced.max(1))
     )
 }
 
@@ -558,6 +567,64 @@ fn gather_level_instances(
                 }
             }
         }
+    }
+}
+
+/// The World's light entities and `Environment`, converted for the renderer every frame
+/// (`lg_engine::gather_lights` does the work; this is only the field-by-field copy into
+/// the renderer's types, which cannot depend on `lg_engine`).
+#[derive(Default)]
+struct LightGather {
+    gathered: Vec<GatheredLight>,
+    lights: Vec<lg_render::Light>,
+    warned_cap: bool,
+}
+
+impl LightGather {
+    /// Hand `world`'s current lighting to `renderer`. `camera` decides which local lights
+    /// to keep when there are more than the renderer's cap.
+    fn update(&mut self, world: &World, camera: Vec3, renderer: &mut Renderer) {
+        let report = gather_lights(world, camera, lg_render::MAX_LIGHTS, &mut self.gathered);
+        if report.dropped > 0 && !self.warned_cap {
+            self.warned_cap = true;
+            log::warn!(
+                "{} light(s) in the world, the renderer draws at most {}: the {} farthest \
+                 from the camera are skipped (warned once)",
+                report.total,
+                lg_render::MAX_LIGHTS,
+                report.dropped
+            );
+        }
+        self.lights.clear();
+        self.lights
+            .extend(self.gathered.iter().map(|l| lg_render::Light {
+                kind: match l.kind {
+                    LightKind::Directional => lg_render::LightType::Directional,
+                    LightKind::Point => lg_render::LightType::Point,
+                    LightKind::Spot => lg_render::LightType::Spot,
+                },
+                position: l.position,
+                direction: l.direction,
+                radiance: l.radiance,
+                range: l.range,
+                radius: l.radius,
+                cos_inner: l.cos_inner,
+                cos_outer: l.cos_outer,
+                cast_shadows: l.cast_shadows,
+            }));
+        let env = world.resource::<Environment>().copied().unwrap_or_default();
+        renderer.set_lighting(
+            &self.lights,
+            &lg_render::Environment {
+                zenith_color: env.zenith_color,
+                horizon_color: env.horizon_color,
+                ground_color: env.ground_color,
+                ambient_sky_color: env.ambient_sky_color,
+                ambient_ground_color: env.ambient_ground_color,
+                ambient_intensity: env.ambient_intensity,
+                exposure: env.exposure,
+            },
+        );
     }
 }
 

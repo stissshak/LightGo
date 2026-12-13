@@ -28,4 +28,5 @@ Two audiences: an LLM operating a world through the MCP tools should read the MC
 - [Vulkan basics](docs/learn/01-vulkan-basics.md): instance, device, swapchain, synchronization
 - [Ray tracing basics](docs/learn/03-ray-tracing-basics.md): acceleration structures and the ray tracing pipeline
 - [Scenes and shadows](docs/learn/05-scenes-and-shadows.md): glTF levels and ray traced sun shadows
+- [Lights](docs/learn/12-lights.md): light entities, units, inverse-square falloff, range windows, ray traced soft shadows
 - [Overlay and HUD](docs/learn/08-overlay-and-hud.md): the rasterized overlay

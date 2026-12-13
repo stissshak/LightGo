@@ -5,7 +5,8 @@
 //! type registry for each component's schema and its current [`Value`], and picks a widget
 //! per schema kind: a checkbox for `bool`, a drag box for numbers (clamped to the field's
 //! `#[reflect(range)]`), three drag boxes for a `Vec3`, yaw/pitch/roll in degrees for a
-//! `Quat`, a color picker for a `Vec4` field whose name contains "color", a combo box for
+//! `Quat`, a color picker for a `Vec3`/`Vec4` field whose name contains "color"
+//! ([`is_color_field`]: light colors, `base_color`), a combo box for
 //! an enum, a collapsible section for a nested struct. A new component type with
 //! `#[derive(Reflect)]` gets an inspector for free once it is registered.
 //!
@@ -370,6 +371,50 @@ pub fn inspector_ui(
     actions
 }
 
+/// Is this field edited with a color picker? A `Vec3` (RGB, e.g. a light's `color`) or
+/// `Vec4` (RGBA, `base_color`) whose name contains "color". A naming heuristic: the
+/// schema has no "this is a color" type, and every color field in the engine is named
+/// so (documented in AGENTS.md for new components).
+#[must_use]
+pub fn is_color_field(label: &str, schema_name: &str) -> bool {
+    label.to_ascii_lowercase().contains("color") && matches!(schema_name, "Vec3" | "Vec4")
+}
+
+/// The reflected resource `resource` (e.g. `Environment`) as widgets, like a component
+/// in the inspector. Returns the edited `(path, value)` for a `set_resource` command, if
+/// the user changed something.
+pub fn resource_ui(
+    ui: &mut egui::Ui,
+    world: &World,
+    resource: &str,
+    state: &mut InspectorState,
+) -> Option<(String, Value)> {
+    let reg = world.registry()?.resource(resource)?.clone();
+    let Some(value) = reg.get(world) else {
+        ui.label(format!("This world has no {resource} resource."));
+        return None;
+    };
+    let schema = reg.schema();
+    if let Some(docs) = &schema.docs {
+        ui.label(egui::RichText::new(first_sentence(docs)).weak().small());
+    }
+    let mut cx = Cx {
+        state,
+        key: format!("resource/{resource}"),
+        component: resource,
+        meshes: &[],
+        readonly: false,
+    };
+    let mut edited = value;
+    let changed = struct_body(ui, &mut cx, schema, &mut edited, "")?;
+    if changed.is_empty() {
+        return Some((changed, edited));
+    }
+    let segs = path::parse_path(&changed).ok()?;
+    let v = path::value_at(&edited, &segs).ok()?.clone();
+    Some((changed, v))
+}
+
 /// The first sentence of a doc comment, without Markdown emphasis/code markers (egui
 /// labels show plain text).
 fn first_sentence(docs: &str) -> String {
@@ -439,8 +484,7 @@ fn value_ui(
             SchemaKind::Struct { fields, .. }
                 if matches!(schema.name.as_str(), "Vec2" | "Vec3" | "Vec4") =>
             {
-                let is_color = label.to_ascii_lowercase().contains("color")
-                    && matches!(schema.name.as_str(), "Vec3" | "Vec4");
+                let is_color = is_color_field(label, &schema.name);
                 row(ui, label, hover, |ui| {
                     if is_color {
                         color_ui(ui, value, path)
@@ -926,6 +970,50 @@ mod tests {
         // The quaternion survives the trip through a Value bit for bit, so the cache hits
         // after the command round trip too.
         assert_eq!(quat_of(&quat_value(q)), Some(q));
+    }
+
+    #[test]
+    fn color_fields_by_name_and_type() {
+        // Light colors are Vec3 (RGB), material colors Vec4 (RGBA).
+        assert!(is_color_field("color", "Vec3"));
+        assert!(is_color_field("zenith_color", "Vec3"));
+        assert!(is_color_field("base_color", "Vec4"));
+        assert!(!is_color_field("color", "f32"));
+        assert!(!is_color_field("translation", "Vec3"));
+        assert!(!is_color_field("colour_count", "Vec3"));
+        // Every color field of the registered types is caught (a new one named
+        // otherwise would silently get three number boxes).
+        let mut w = World::new();
+        register_world_types(&mut w);
+        let reg = w.registry().unwrap();
+        let mut colors = Vec::new();
+        let schemas = reg
+            .iter()
+            .map(|r| r.schema().clone())
+            .chain(reg.resources().map(|r| r.schema().clone()));
+        for schema in schemas {
+            if let SchemaKind::Struct { fields, .. } = &schema.kind {
+                for f in fields {
+                    if is_color_field(&f.name, &f.schema.name) {
+                        colors.push(format!("{}.{}", schema.name, f.name));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            colors,
+            [
+                "DirectionalLight.color",
+                "MaterialOverride.base_color",
+                "PointLight.color",
+                "SpotLight.color",
+                "Environment.zenith_color",
+                "Environment.horizon_color",
+                "Environment.ground_color",
+                "Environment.ambient_sky_color",
+                "Environment.ambient_ground_color",
+            ]
+        );
     }
 
     #[test]

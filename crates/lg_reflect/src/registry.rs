@@ -205,6 +205,17 @@ pub struct ResourceRegistration {
     get: fn(&World) -> Option<Value>,
     patch: fn(&mut World, &Value) -> Result<(), ReflectError>,
     set_path: fn(&mut World, &str, Value) -> Result<Value, ReflectError>,
+    insert: fn(&mut World, &Value) -> Result<(), ReflectError>,
+    /// Saved in scene files (see [`TypeRegistry::register_scene_resource`]).
+    in_scenes: bool,
+}
+
+fn res_insert_impl<T: Reflect + Component + Clone>(
+    world: &mut World,
+    v: &Value,
+) -> Result<(), ReflectError> {
+    world.insert_resource(T::from_value(v)?);
+    Ok(())
 }
 
 fn res_get_impl<T: Reflect + Component>(world: &World) -> Option<Value> {
@@ -242,6 +253,8 @@ impl ResourceRegistration {
             get: res_get_impl::<T>,
             patch: res_patch_impl::<T>,
             set_path: res_set_path_impl::<T>,
+            insert: res_insert_impl::<T>,
+            in_scenes: false,
         }
     }
 
@@ -292,6 +305,21 @@ impl ResourceRegistration {
         value: Value,
     ) -> Result<Value, ReflectError> {
         (self.set_path)(world, path, value)
+    }
+
+    /// Insert (or replace) the resource, built from `value` (types with
+    /// `#[reflect(default)]` accept partial values).
+    ///
+    /// # Errors
+    /// If the value does not fit the type.
+    pub fn insert(&self, world: &mut World, value: &Value) -> Result<(), ReflectError> {
+        (self.insert)(world, value)
+    }
+
+    /// Is this resource part of a scene (saved and loaded with scene files)?
+    #[must_use]
+    pub fn saved_in_scenes(&self) -> bool {
+        self.in_scenes
     }
 
     /// Read one field by path.
@@ -413,6 +441,24 @@ impl TypeRegistry {
     /// # Panics
     /// If a *different* resource type is already registered under that name.
     pub fn register_resource<R: Reflect + Component + Clone>(&mut self) -> &mut Self {
+        self.register_resource_impl::<R>(false)
+    }
+
+    /// Like [`TypeRegistry::register_resource`], and the resource is part of the *scene*:
+    /// scene export writes it and scene import restores it (e.g. the sky and ambient
+    /// light of a level). Tuning that belongs to the game rather than to one level (like
+    /// movement settings) should use `register_resource`.
+    ///
+    /// # Panics
+    /// If a *different* resource type is already registered under that name.
+    pub fn register_scene_resource<R: Reflect + Component + Clone>(&mut self) -> &mut Self {
+        self.register_resource_impl::<R>(true)
+    }
+
+    fn register_resource_impl<R: Reflect + Component + Clone>(
+        &mut self,
+        in_scenes: bool,
+    ) -> &mut Self {
         let name = R::schema().name;
         if let Some(existing) = self.resources.get(&name) {
             assert!(
@@ -423,8 +469,9 @@ impl TypeRegistry {
             );
             return self;
         }
-        self.resources
-            .insert(name.clone(), Arc::new(ResourceRegistration::of::<R>(name)));
+        let mut reg = ResourceRegistration::of::<R>(name.clone());
+        reg.in_scenes = in_scenes;
+        self.resources.insert(name, Arc::new(reg));
         self
     }
 
