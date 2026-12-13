@@ -15,7 +15,7 @@
 //! `remote.rs` and `docs/learn/10-mcp-and-remote-control.md`.
 //!
 //! Both modes sit behind the small [`Session`] interface (`session.rs`): this file turns
-//! window input into a `FrameInput`, asks the session for a [`View`] and draws it.
+//! window input into a `FrameInput`, asks the session for a [`View`](session::View) and draws it.
 //!
 //! Controls: click to capture the mouse, WASD to move, Space to jump, Ctrl or C to crouch,
 //! mouse to look, left mouse fires, R reloads, 1 / 2 select rifle / rocket launcher

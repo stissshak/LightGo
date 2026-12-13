@@ -5,7 +5,7 @@
 //! a storage image, which is blitted to the swapchain. A 2D [`Overlay`] (HUD: rectangles,
 //! lines, bitmap-font text) is then rasterized on top of the swapchain image. The public
 //! surface is [`Renderer`] (`load_scene`, `add_mesh`, `render_frame(&FrameParams)`) and
-//! the overlay API; the Vulkan plumbing lives in the private [`vulkan`] module, one file
+//! the overlay API; the Vulkan plumbing lives in the private `vulkan` module, one file
 //! per concept.
 //!
 //! New to Vulkan? Read `docs/learn/01-vulkan-basics.md`, then
