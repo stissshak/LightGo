@@ -2,7 +2,9 @@
 
 An engine with good network code and RT: a 3D engine for online shooters, written in Rust on Vulkan with hardware ray tracing.
 
-Status: early development (milestone 2: a ray traced triangle).
+Status: early development (milestone 3: a glTF test level, ray traced with sun shadows).
+
+Regenerate the test level with `cargo run -p levelgen`.
 
 ```sh
 cargo run -p client
