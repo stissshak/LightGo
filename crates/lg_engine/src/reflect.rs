@@ -12,6 +12,9 @@
 //! Lights (`DirectionalLight`, `PointLight`, `SpotLight`, see `lights`) are registered
 //! too, so tools can add and tune them like any level piece.
 //!
+//! Arena gameplay volumes (`TriggerVolume`, `JumpPad`, `Teleporter`, see `gameplay`) are
+//! registered so the editor and tools can place and tune them; scene files save them.
+//!
 //! Resources: `MoveConfig` (movement tuning), so a tool can try "gravity 15" live with
 //! `set_resource` (and undo it); `RenderSettings` (denoiser, debug views, anti-aliasing, render scale: rendering
 //! only, not saved in scenes); `Environment` (sky, ambient, exposure), which scene files
@@ -24,6 +27,7 @@ use lg_ecs::World;
 use lg_math::Transform;
 use lg_reflect::{ReflectWorldExt, TypeRegistry};
 
+use crate::gameplay::{JumpPad, Teleporter, TriggerVolume};
 use crate::interp::{Camera, PreviousTransform};
 use crate::level::{BoxCollider, MaterialOverride, StaticMesh};
 use crate::lights::{DirectionalLight, Environment, PointLight, SpotLight};
@@ -45,6 +49,9 @@ pub fn register_types(registry: &mut TypeRegistry) {
         .register::<DirectionalLight>()
         .register::<PointLight>()
         .register::<SpotLight>()
+        .register::<TriggerVolume>()
+        .register::<JumpPad>()
+        .register::<Teleporter>()
         .register_resource::<MoveConfig>()
         .register_resource::<RenderSettings>()
         .register_scene_resource::<Environment>();

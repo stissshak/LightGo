@@ -499,6 +499,7 @@ fn queries() {
             "Camera",
             "DirectionalLight",
             "Enemy",
+            "JumpPad",
             "MaterialOverride",
             "MoveState",
             "Player",
@@ -506,7 +507,9 @@ fn queries() {
             "PreviousTransform",
             "SpotLight",
             "StaticMesh",
-            "Transform"
+            "Teleporter",
+            "Transform",
+            "TriggerVolume"
         ]
     );
 
@@ -545,7 +548,7 @@ fn error_messages_guide_the_caller() {
             &mut w,
             r#"{"op": "get_field", "entity": "Crate", "component": "Transfrom"}"#
         ),
-        "unknown component type `Transfrom` (did you mean `Transform`?); registered types: BoxCollider, Camera, DirectionalLight, Enemy, MaterialOverride, MoveState, Player, PointLight, PreviousTransform, SpotLight, StaticMesh, Transform"
+        "unknown component type `Transfrom` (did you mean `Transform`?); registered types: BoxCollider, Camera, DirectionalLight, Enemy, JumpPad, MaterialOverride, MoveState, Player, PointLight, PreviousTransform, SpotLight, StaticMesh, Teleporter, Transform, TriggerVolume"
     );
     assert_eq!(
         msg(

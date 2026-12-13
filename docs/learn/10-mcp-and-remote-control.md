@@ -284,8 +284,10 @@ LIGHTGO_LEVEL=scenes/my_level.json cargo run --release -p client
 A scene file holds entities, not triangles; the meshes come from a *mesh library*, which
 for now is always the default level `assets/levels/test_level.glb` (the file every scene
 was edited from). The loader skips saved `Player` entities (the game spawns its own) and
-checks every mesh name before spawning anything. Scene-file levels are offline only: the
-dedicated server loads glTF levels, and online collision must match the server's box for box.
+checks every mesh name before spawning anything. Since milestone 7c scene-file levels work
+online too: server and client both build collision and gameplay volumes from the same file
+with `lg_game::level_simulation` (start both with the same `LIGHTGO_LEVEL`), because online
+collision must match the server's box for box.
 
 A real session (`target/release/lightgo-mcp` driven over stdio, abbreviated):
 

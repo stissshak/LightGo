@@ -97,6 +97,12 @@ upscaled (TAAU or bicubic) and sharpened (CAS); `docs/learn/15-anti-aliasing-and
 Editor: View > Anti-aliasing. Client: `LIGHTGO_AA=smaa LIGHTGO_RENDER_SCALE=0.67` for one
 run.
 
+Arena pieces: jump pads, teleporters and trigger volumes are components (editor Create
+menu, MCP, scene files) and work online without prediction corrections
+(`docs/learn/16-arena-gameplay-volumes.md`). Try
+`LIGHTGO_LEVEL=scenes/arena_demo.json cargo run --release -p client` (offline), or start the
+server with the same `LIGHTGO_LEVEL` and `--connect` to it.
+
 ## LLM interface (MCP)
 
 `lightgo-mcp` is an [MCP](https://modelcontextprotocol.io) server: it lets an LLM client
@@ -117,7 +123,8 @@ Edit a level live: run the editor (it hosts the endpoint), or start the game cli
 `--remote` (or `LIGHTGO_REMOTE=1`; off by default), then ask the LLM to move, recolor, add or delete level pieces (they are entities
 with `StaticMesh`, `BoxCollider`, `MaterialOverride`), pause/step, take screenshots, and
 `save_scene` to `scenes/foo.json`. Play that file with
-`LIGHTGO_LEVEL=scenes/foo.json cargo run --release -p client` (offline only). With
+`LIGHTGO_LEVEL=scenes/foo.json cargo run --release -p client` (online too, if the server
+runs with the same `LIGHTGO_LEVEL`). With
 `--connect` the remote control is read-only (the server owns the world).
 
 ```sh

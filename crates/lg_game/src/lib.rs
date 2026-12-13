@@ -46,6 +46,7 @@ pub mod bot;
 pub mod client;
 pub mod client_combat;
 pub mod combat;
+pub mod gameplay;
 pub mod hud;
 pub mod lagcomp;
 pub mod level;
@@ -56,6 +57,9 @@ pub use bot::{AimBot, BotConfig};
 pub use client::{NetSession, NetStatus, OwnView};
 pub use client_combat::{ClientCombat, ClientCombatStats, ExplosionView, ProjectileView, Tracer};
 pub use combat::{Combat, CombatStats, Fighter};
+pub use gameplay::{
+    find_named_transform, gameplay_volumes_system, level_simulation, volumes_from_world,
+};
 pub use hud::{CombatHud, DamageTaken, HitMarker, KillFeedEntry};
 pub use level::{
     DEFAULT_SUN_NAME, LibraryInfo, LoadedLevel, MeshLibrary, add_default_sun, collision_from_scene,

@@ -85,10 +85,11 @@ fn main() -> Result<()> {
     lg_core::log_init::init();
     let opts = parse_args()?;
 
+    // Same level file and same function as the server: same collision and volumes.
     let level_path = lg_game::level_path();
-    let scene = lg_assets::load_gltf(&level_path)
+    let level = lg_game::load_level(&level_path)
         .with_context(|| format!("failed to load level {}", level_path.display()))?;
-    let world = lg_game::collision_from_scene(&scene);
+    let (world, volumes) = lg_game::level_simulation(&level)?;
     let sim = SimConfig::from_env();
     if sim.is_some() {
         log::warn!("Network simulator ON (LIGHTGO_NETSIM)");
@@ -101,6 +102,7 @@ fn main() -> Result<()> {
         opts.fps
     );
     let mut session = NetSession::connect(opts.server, sim, world)?;
+    session.set_volumes(volumes);
 
     let frame_len = Duration::from_secs_f32(1.0 / opts.fps.max(1.0));
     let start = Instant::now();

@@ -38,6 +38,7 @@ use crate::inspector::{self, InspectorAction, InspectorState};
 use crate::lights;
 use crate::picking;
 use crate::settings::{self, EditorSettings};
+use crate::volumes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BottomTab {
@@ -498,6 +499,18 @@ impl EditorUi {
                         }
                     }
                     ui.separator();
+                    // Gameplay volumes (jump pads, teleporters, plain triggers).
+                    for kind in volumes::Kind::CREATABLE {
+                        if ui
+                            .button(kind.label())
+                            .on_hover_text(kind.hover())
+                            .clicked()
+                        {
+                            self.create_volume(doc, kind);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
                     if ui
                         .button("Environment...")
                         .on_hover_text("Sky colors, ambient light, exposure (World settings)")
@@ -765,6 +778,24 @@ impl EditorUi {
         }
     }
 
+    /// Create > jump pad / teleporter / trigger: resting on the ground where the view
+    /// meets it (like a mesh from the Assets tab), selected. One undo step, even for the
+    /// teleporter's pad + exit pair (a `batch`).
+    fn create_volume(&mut self, doc: &mut Doc, kind: volumes::Kind) {
+        let bounds = volumes::local_bounds(kind);
+        let position = spawn_position(&self.camera, Some(&bounds));
+        let mesh = volumes::cube_mesh(doc.library.names());
+        let cmd = volumes::create_command(
+            kind,
+            position,
+            mesh.as_deref(),
+            &hierarchy::taken_names(doc.world()),
+        );
+        if let Some(id) = self.run(doc, &cmd) {
+            self.select(Some(id));
+        }
+    }
+
     /// Create > Environment...: the `Environment` resource in the same schema-driven
     /// widgets as the inspector. Edits are `set_resource` commands (undoable, shared with
     /// MCP, saved with the scene).
@@ -971,6 +1002,12 @@ impl EditorUi {
                 to_screen,
             );
         }
+        // Gameplay volumes: trigger box wireframes, the selected teleporter's link to
+        // its exit, and icons (volumes and exit markers have no visible mesh of their
+        // own to click).
+        volumes::draw_overlays(&painter, &view, world, selected.map(|(_, e)| e), to_screen);
+        let volume_icons = volumes::icons(world, &view, |ndc| vec2_from(to_screen(ndc)));
+        volumes::draw_icons(&painter, &volume_icons, self.selected, SELECTION_COLOR);
         let light_icons = lights::icons(world, &view, |ndc| vec2_from(to_screen(ndc)));
         lights::draw_icons(&painter, &light_icons, self.selected, SELECTION_COLOR);
         let selected_transform =
@@ -1006,6 +1043,9 @@ impl EditorUi {
             if let Some(p) = response.interact_pointer_pos() {
                 // Light icons are drawn on top of everything, so they are hit first.
                 let hit = lights::pick_icon(&light_icons, vec2_from(p), lights::ICON_PICK_RADIUS)
+                    .or_else(|| {
+                        volumes::pick_icon(&volume_icons, vec2_from(p), volumes::ICON_PICK_RADIUS)
+                    })
                     .or_else(|| {
                         let (o, d) = ray_at(p);
                         picking::pick(doc.world(), o, d, &doc.mesh_bounds).map(|(id, _)| id)

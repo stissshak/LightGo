@@ -193,6 +193,9 @@ pub struct RemotePlayer {
     /// (that many times): clients draw their tracers / muzzle flashes from it. One byte
     /// instead of a "fired" event per shot.
     pub fire_seq: u8,
+    /// Teleports so far, wrapping (`MoveState::teleport_seq`). When it changes between
+    /// two snapshots, interpolation snaps instead of sliding across the map.
+    pub teleport_seq: u8,
 }
 
 impl RemotePlayer {
@@ -210,6 +213,7 @@ impl RemotePlayer {
             alive: true,
             weapon: 0,
             fire_seq: 0,
+            teleport_seq: s.teleport_seq,
         }
     }
 
@@ -469,7 +473,9 @@ const OWN_YAW: u8 = 1 << 2;
 const OWN_PITCH: u8 = 1 << 3;
 const OWN_NORMAL: u8 = 1 << 4;
 const OWN_EYE: u8 = 1 << 5;
-const OWN_ALL: u8 = 0b11_1111;
+/// Gameplay-volume state: `trigger_cooldown` (u16) + `teleport_seq` (u8).
+const OWN_TRIGGERS: u8 = 1 << 6;
+const OWN_ALL: u8 = 0b111_1111;
 // Own-state bool bits.
 const OWN_ON_GROUND: u8 = 1 << 0;
 const OWN_CROUCHED: u8 = 1 << 1;
@@ -491,7 +497,8 @@ const RP_YAW: u8 = 1 << 3;
 const RP_PITCH: u8 = 1 << 4;
 const RP_CROUCHED: u8 = 1 << 5;
 const RP_ON_GROUND: u8 = 1 << 6;
-/// Delta form only: the two combat bytes (alive + weapon, fire_seq) follow.
+/// Delta form only: the three "extra" bytes (alive + weapon, fire_seq, teleport_seq)
+/// follow. (Full form: always present.)
 const RP_COMBAT: u8 = 1 << 7;
 /// Combat byte: bit 7 = alive, bits 0-6 = weapon.
 const RP_ALIVE: u8 = 1 << 7;
@@ -525,6 +532,8 @@ pub fn move_state_bits_eq(a: &MoveState, b: &MoveState) -> bool {
         && a.on_ground == b.on_ground
         && a.crouched == b.crouched
         && a.jump_held == b.jump_held
+        && a.trigger_cooldown == b.trigger_cooldown
+        && a.teleport_seq == b.teleport_seq
 }
 
 fn rp_combat(p: &RemotePlayer) -> u8 {
@@ -565,6 +574,7 @@ impl Snapshot {
     /// [i8]    input slack (if bit2)
     /// [own]   (if bit0) u8 field mask, u8 bools, then each masked field as raw f32 bits:
     ///         position(12) velocity(12) yaw(4) pitch(4) ground_normal(12) eye_height(4)
+    ///         then (mask bit6) u16 trigger_cooldown + u8 teleport_seq (protocol 3)
     ///         Fields missing from the mask equal the baseline's own state (or the
     ///         default state if the baseline has none).
     /// varint  removed count, then that many ids (varint, ascending): players in the
@@ -575,8 +585,8 @@ impl Snapshot {
     ///         - id in baseline (delta):        u8 mask (changed fields + bools), then
     ///           zigzag(new - old) for each changed field
     ///         players in the baseline that did not change at all are omitted.
-    ///         Full entries end with 2 combat bytes (bit7 alive + weapon, fire_seq);
-    ///         delta entries carry them only if mask bit7 is set.
+    ///         Full entries end with 3 extra bytes (bit7 alive + weapon, fire_seq,
+    ///         teleport_seq); delta entries carry them only if mask bit7 is set.
     /// [combat] (if flags bit3) u8 health, u8 dead flag, [zigzag respawn tick - tick],
     ///         weapon: u8 slot, u8 ammo per weapon, u8 cooldown, u8 reload_left, u8 spray,
     ///         u8 since_shot; varint kills, varint deaths
@@ -653,6 +663,7 @@ impl Snapshot {
                     entries.i16(p.pitch);
                     entries.u8(rp_combat(p));
                     entries.u8(p.fire_seq);
+                    entries.u8(p.teleport_seq);
                     n_entries += 1;
                 }
                 Some(old) if old == p => {} // unchanged: omitted
@@ -669,7 +680,10 @@ impl Snapshot {
                     if p.pitch != old.pitch {
                         mask |= RP_PITCH;
                     }
-                    if rp_combat(p) != rp_combat(old) || p.fire_seq != old.fire_seq {
+                    if rp_combat(p) != rp_combat(old)
+                        || p.fire_seq != old.fire_seq
+                        || p.teleport_seq != old.teleport_seq
+                    {
                         mask |= RP_COMBAT;
                     }
                     entries.varint(p.id);
@@ -689,6 +703,7 @@ impl Snapshot {
                     if mask & RP_COMBAT != 0 {
                         entries.u8(rp_combat(p));
                         entries.u8(p.fire_seq);
+                        entries.u8(p.teleport_seq);
                     }
                     n_entries += 1;
                 }
@@ -859,6 +874,7 @@ impl Snapshot {
                         alive: combat & RP_ALIVE != 0,
                         weapon: combat & !RP_ALIVE,
                         fire_seq: r.u8()?,
+                        teleport_seq: r.u8()?,
                     }
                 }
                 Some(old) => {
@@ -884,6 +900,7 @@ impl Snapshot {
                         p.alive = combat & RP_ALIVE != 0;
                         p.weapon = combat & !RP_ALIVE;
                         p.fire_seq = r.u8()?;
+                        p.teleport_seq = r.u8()?;
                     }
                     p.crouched = mask & RP_CROUCHED != 0;
                     p.on_ground = mask & RP_ON_GROUND != 0;
@@ -1066,6 +1083,9 @@ fn encode_own(w: &mut Writer, own: &MoveState, base: Option<&MoveState>) {
         if !same_bits(own.eye_height, b.eye_height) {
             mask |= OWN_EYE;
         }
+        if own.trigger_cooldown != b.trigger_cooldown || own.teleport_seq != b.teleport_seq {
+            mask |= OWN_TRIGGERS;
+        }
     }
     let mut bools = 0;
     if own.on_ground {
@@ -1097,6 +1117,10 @@ fn encode_own(w: &mut Writer, own: &MoveState, base: Option<&MoveState>) {
     if mask & OWN_EYE != 0 {
         w.f32(own.eye_height);
     }
+    if mask & OWN_TRIGGERS != 0 {
+        w.u16(own.trigger_cooldown);
+        w.u8(own.teleport_seq);
+    }
 }
 
 fn decode_own(r: &mut Reader<'_>, base: &MoveState) -> Result<MoveState, DecodeError> {
@@ -1126,6 +1150,10 @@ fn decode_own(r: &mut Reader<'_>, base: &MoveState) -> Result<MoveState, DecodeE
     }
     if mask & OWN_EYE != 0 {
         s.eye_height = r.f32()?;
+    }
+    if mask & OWN_TRIGGERS != 0 {
+        s.trigger_cooldown = r.u16()?;
+        s.teleport_seq = r.u8()?;
     }
     s.on_ground = bools & OWN_ON_GROUND != 0;
     s.crouched = bools & OWN_CROUCHED != 0;
@@ -1206,6 +1234,48 @@ mod tests {
         };
         let back = Snapshot::decode(&snap.encode(None), None).unwrap();
         assert!(move_state_bits_eq(&back.own.unwrap(), &own));
+    }
+
+    #[test]
+    fn trigger_state_and_teleport_seq_round_trip() {
+        // Own state: the cooldown and the teleport counter are predicted state, so they
+        // must arrive exactly (full and delta).
+        let mut own = state(1);
+        own.trigger_cooldown = 300;
+        own.teleport_seq = 255;
+        let mut other = state(2);
+        other.teleport_seq = 7;
+        let base = Snapshot {
+            tick: Tick(10),
+            last_processed_input: Tick(10),
+            own: Some(own),
+            players: vec![RemotePlayer::from_state(4, &other)],
+            ..Default::default()
+        };
+        let full = Snapshot::decode(&base.encode(None), None).unwrap();
+        assert_eq!(full, base);
+        assert_eq!(full.players[0].teleport_seq, 7);
+
+        // Only the counters change: delta carries them (and nothing else of the own state).
+        let mut own2 = own;
+        own2.teleport_seq = 0; // wrapped
+        own2.trigger_cooldown = 0;
+        other.teleport_seq = 8;
+        let snap = Snapshot {
+            tick: Tick(11),
+            last_processed_input: Tick(11),
+            own: Some(own2),
+            players: vec![RemotePlayer::from_state(4, &other)],
+            ..Default::default()
+        };
+        let bytes = snap.encode(Some(&base));
+        let back = Snapshot::decode(&bytes, Some(&base)).unwrap();
+        assert_eq!(back, snap);
+        assert!(move_state_bits_eq(&back.own.unwrap(), &own2));
+        assert!(
+            !move_state_bits_eq(&own, &own2),
+            "the counters are compared"
+        );
     }
 
     #[test]

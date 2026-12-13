@@ -20,6 +20,8 @@
 //!   `Environment` resource (sky, ambient, exposure) and [`gather_lights`] for renderers.
 //! - [`reflect`]: registers the engine's components for reflection (editor / LLM API).
 //! - [`demo`]: the scripted scene shared by the `sim_demo` example and the golden test.
+//! - [`gameplay`]: arena volumes (trigger boxes, jump pads, teleporters) applied after
+//!   each movement step on client and server alike.
 //!
 //! This crate must never depend on `lg_render` or `lg_platform`: the dedicated server is
 //! headless and links it too. See `docs/learn/04-game-loop-and-movement.md`.
@@ -46,6 +48,7 @@
 pub mod app;
 pub mod combat;
 pub mod demo;
+pub mod gameplay;
 pub mod input;
 pub mod input_mapping;
 pub mod interp;
@@ -58,6 +61,10 @@ pub mod render_settings;
 pub mod sim_math;
 
 pub use app::{App, AppExit, CurrentTick, FixedDt, FrameAlpha, FrameDt, FrameTicks, Plugin, Stage};
+pub use gameplay::{
+    GameplayVolumes, JumpPad, Teleporter, TriggerVolume, VolumeEffect, VolumeHit, apply_volumes,
+    step_with_volumes,
+};
 pub use input::{Buttons, InputDecodeError, PlayerInput};
 pub use input_mapping::{FrameInput, InputMapper};
 pub use interp::{Camera, CameraSnapshot, PreviousTransform, RenderObject, RenderSnapshot};

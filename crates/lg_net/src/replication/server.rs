@@ -40,7 +40,9 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use lg_core::Tick;
-use lg_engine::{CollisionWorld, MoveConfig, MoveState, PlayerInput, step};
+use lg_engine::{
+    CollisionWorld, GameplayVolumes, MoveConfig, MoveState, PlayerInput, step_with_volumes,
+};
 use lg_math::Vec3;
 
 use super::DecodeError;
@@ -137,6 +139,10 @@ pub struct ServerReplication {
     // BTreeMap, not HashMap: iteration order is by id, so snapshots are reproducible.
     clients: BTreeMap<ClientId, ClientSlot>,
     projectiles: Vec<ProjectileState>,
+    /// Jump pads / teleporters of the level, applied right after each player's movement
+    /// step. The client's prediction holds the same volumes (built from the same level
+    /// file), so launches and teleports are predicted, not corrected.
+    volumes: GameplayVolumes,
 }
 
 const MISSED_LOG: usize = 64;
@@ -160,7 +166,19 @@ impl ServerReplication {
             tick: Tick(0),
             clients: BTreeMap::new(),
             projectiles: Vec::new(),
+            volumes: GameplayVolumes::default(),
         }
+    }
+
+    /// Set the level's gameplay volumes (jump pads, teleporters). Call once after loading
+    /// the level; clients must use the same volumes for their prediction.
+    pub fn set_volumes(&mut self, volumes: GameplayVolumes) {
+        self.volumes = volumes;
+    }
+
+    #[must_use]
+    pub fn volumes(&self) -> &GameplayVolumes {
+        &self.volumes
     }
 
     /// The last simulated tick.
@@ -328,7 +346,7 @@ impl ServerReplication {
     }
 
     /// Simulate one tick: for every client apply its input for the new tick (or repeat the
-    /// last one) with the deterministic `movement::step`. Returns the new tick.
+    /// last one) with the deterministic `movement::step`, then the level's gameplay volumes. Returns the new tick.
     pub fn tick(&mut self, world: &dyn CollisionWorld) -> Tick {
         self.tick = self.tick.next();
         let t = self.tick;
@@ -364,7 +382,14 @@ impl ServerReplication {
             } else {
                 input
             };
-            c.state = step(&c.state, &input, &self.move_cfg, world, self.dt);
+            c.state = step_with_volumes(
+                &c.state,
+                &input,
+                &self.move_cfg,
+                world,
+                &self.volumes,
+                self.dt,
+            );
             c.applied = input;
             c.last_applied = t;
             // Forget events that are too old to matter.

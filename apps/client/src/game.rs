@@ -12,11 +12,14 @@
 //! registration is the order of execution):
 //! 0. [`lg_engine::level_collision_system`] rebuilds the collision world if any level box
 //!    changed since the last tick (cheap compare; see `lg_engine::level`).
+//!    Then `lg_game::gameplay_volumes_system` rebuilds the jump pads / teleporters the
+//!    same way.
 //! 1. [`local_input_system`] turns the buffered mouse/keyboard frames into exactly one
 //!    [`PlayerInput`](lg_engine::PlayerInput) for this tick and stores it in the local
 //!    player's [`CurrentInput`]. Later (milestone 5) this same input is also sent to the
 //!    server: what we simulate locally is exactly what the server will simulate.
-//! 2. [`MovementPlugin`]'s system runs the deterministic character controller.
+//! 2. [`MovementPlugin`]'s system runs the deterministic character controller, then the
+//!    gameplay volumes (`lg_engine::step_with_volumes`).
 
 use std::time::Duration;
 
@@ -75,6 +78,9 @@ impl Game {
         // Registration order = run order: collision first (so this tick already sees a
         // box moved since the last one), then input, then movement.
         app.add_system(Stage::FixedUpdate, level_collision_system);
+        // Jump pads / teleporters follow the level entities too (a tool may move a pad
+        // while you play). Before movement, which applies them right after each step.
+        app.add_system(Stage::FixedUpdate, lg_game::gameplay_volumes_system);
         app.add_system(Stage::FixedUpdate, local_input_system);
         app.add_plugin(MovementPlugin);
 
