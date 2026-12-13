@@ -299,9 +299,10 @@ sky and ambient colors, and add point lights.
 
 The `RenderSettings` resource is a viewer setting (not saved in scenes): `denoiser`
 (filter the ray traced lighting; on by default), `atrous_iterations` (0..5 spatial
-passes), `temporal_alpha` (0.02..1: weight of the newest frame) and `debug_view`
+passes), `temporal_alpha` (0.02..1: weight of the newest frame), `temporal_gradients`
+(A-SVGF: moving shadows do not lag; on by default) and `debug_view`
 (`Final`, `Noisy`, `Lighting`, `MotionVectors`, `HistoryLength`, `Variance`, `Normals`,
-`Depth`). Use it to check lighting for noise: `set_resource` `debug_view` to `"Noisy"`,
+`Depth`, `Gradient`). Use it to check lighting for noise: `set_resource` `debug_view` to `"Noisy"`,
 take a `screenshot`, set it back to `"Final"`. It also holds the player's graphics
 options: `aa` (`Off`, `Fxaa`, `Smaa`, `Taa`; default `Taa`), `render_scale` (0.5..1:
 fraction of the view traced, upscaled by the TAA or a bicubic filter) and `sharpen`

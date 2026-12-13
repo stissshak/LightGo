@@ -192,6 +192,50 @@ DLSS's is the same idea). The extra aliasing a sharper mip brings is exactly wha
 temporal accumulation removes. Without TAA the bias is 0: one frame could not resolve it,
 textures would shimmer.
 
+### Why TAA looks soft, and what we changed (measured)
+
+The first version of native TAA made brick textures much softer than Off/SMAA
+(`target/screenshots/aa/compare_stairs_off_fxaa_smaa_taa.png`). We measured each
+suspect, changing one thing at a time on the stairs/brick view of the default level, with
+a sharpness number: the mean absolute Laplacian (|4·center - 4 neighbors|) of the
+luminance over a brick patch (bigger = more fine detail; it also counts aliasing, so Off is
+an upper bound, not the goal). Off 28.6, SMAA 27.8, FXAA 23.0, TAA 10.8.
+
+| experiment | bricks | what it tells |
+|---|---|---|
+| TAA, no jitter (`jitter = 0`, everything else on) | 30.8 | without jitter TAA is as sharp as Off (sharper: the -1 mip bias) |
+| TAA, one frame only (no history) | 16.5 | this frame's 3x3 color kernel alone already halves the detail |
+| narrow color kernel (delta) | 9.9 | ...but over many frames it does not matter |
+| sharper confidence weighting (k = 6, 12) | 10.6, 10.3 | no measurable effect (8 jitter phases are spread over the whole pixel) |
+| clip with min/max only (no variance box) | 11.5 | the 1σ clip costs a little detail |
+| offline: the no-jitter image blurred by a 1-pixel tent | 7.8 | the expected result of averaging samples over the pixel |
+
+**Root cause.** Not a bug in the resampling: with a still camera the history is fetched
+at exact texel centers (unjittered motion, Catmull-Rom weights 0/1/0/0: no blur, checked),
+and nothing accumulates. The softness is what TAA *is*: it averages samples spread over
+the whole pixel, i.e. a ~1-pixel box filter of the scene. A single-sample image (Off,
+SMAA) is point-sampled: crisper, and aliased. Every shipped TAA therefore pairs the
+accumulation with a negative mip bias (we already had -1) and a sharpening pass.
+
+What we changed:
+
+- **Color kernel at native = a delta** (`TAA_COLOR_SHARPNESS_NATIVE = 40`, σ ≈ 0.11 px;
+  `color_sharpness()` blends to the old σ ≈ 0.24 px kernel between scale 1.0 and 0.8):
+  at native every output pixel has its own render sample, so weighting in the neighbors
+  only smears. Small effect on the converged image, but each frame's contribution (and so
+  motion, where history is mostly rejected) is sharper.
+- **Clip γ 1.0 -> 1.25**: thin dark mortar lines lie outside mean ± 1σ of their own
+  neighborhood; at 1.0 the clip pulled their history toward the local mean every frame.
+- **Balanced preset sharpen 0.2 -> 0.5** (CAS, after the TAA, never fed back into the
+  history): bricks 10.8 -> 19.3 (Off 28.6, FXAA 23.0). At 1.0 it reaches 28 but halos the
+  stair edges.
+
+Result: `target/screenshots/aa/compare_stairs_after.png` (Off, FXAA, SMAA, TAA Balanced),
+`compare_stairs_before_after_taa.png` (Off, SMAA, TAA before, TAA after). Brick detail is
+close to SMAA, edges stay smooth. Stability: two still-camera captures 0.2 s apart
+(`still_taa_balanced_two_frames.png`) differ by RMSE 0.4% and only 42 of 518k pixels by
+more than 3%: no shimmer.
+
 ### Ghosting vs blur
 
 Every temporal technique trades **ghosting** (keeping history that is wrong) against
