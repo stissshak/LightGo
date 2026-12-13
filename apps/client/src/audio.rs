@@ -53,6 +53,16 @@ impl GameAudio {
         }
     }
 
+    /// The volumes in effect.
+    pub fn volumes(&self) -> Volumes {
+        self.audio.volumes()
+    }
+
+    /// Change the volumes live (pause menu); already-playing sounds follow.
+    pub fn set_volumes(&mut self, volumes: Volumes) {
+        self.audio.set_volumes(volumes);
+    }
+
     /// One frame, after `session.frame` produced `view`.
     pub fn frame(&mut self, session: &mut dyn Session, view: &View, frame_time: Duration) {
         // The ears are where the eyes are.
