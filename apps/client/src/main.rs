@@ -1,56 +1,53 @@
 //! LightGo game client.
 //!
-//! Milestone 3: load the test level (`assets/levels/test_level.glb`) and ray trace it with
-//! sun shadows, seen from a camera slowly orbiting the level. A 64 Hz fixed-step clock
-//! ticks in the background (the future home of the simulation; player movement comes next).
+//! Milestone 3: walk around the ray-traced test level in first person.
+//!
+//! Controls: click to capture the mouse, WASD to move, Space to jump, Ctrl or C to crouch,
+//! mouse to look. Escape releases the mouse; Escape again (or closing the window) quits.
 //!
 //! Environment variables:
 //! - `LIGHTGO_SMOKE_TEST_SECS=4 cargo run -p client` resizes the window halfway through
 //!   (exercising swapchain recreation) and then exits through the normal shutdown path, so
 //!   validation output for the whole lifetime can be checked without a human.
 //! - `LIGHTGO_SCREENSHOT=out.png` saves one frame as a PNG about one second after start.
-//! - `LIGHTGO_ORBIT_START_DEG=120` starts the orbiting camera at another angle (degrees),
-//!   e.g. to take screenshots from different sides.
 //! - `LIGHTGO_LEVEL=path/to/level.glb` loads another glTF/GLB file.
+//! - `LIGHTGO_SENSITIVITY=0.05` mouse sensitivity in degrees per pixel (default ≈ 0.044,
+//!   like CS:GO's `sensitivity 2` × `m_yaw 0.022`).
+
+mod game;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use lg_core::FixedClock;
-use lg_math::{Mat3, Quat, Transform, Vec3};
-use lg_platform::{App, AppControl, InputState, KeyCode, Window, WindowConfig};
+use lg_engine::FrameInput;
+use lg_math::Vec2;
+use lg_platform::{App, AppControl, InputState, KeyCode, MouseButton, Window, WindowConfig};
 use lg_render::{FrameParams, Renderer};
 
-const TICK_RATE_HZ: u32 = 64;
+use crate::game::Game;
+
 /// How long after start `LIGHTGO_SCREENSHOT` takes its picture.
 const SCREENSHOT_DELAY: Duration = Duration::from_secs(1);
 /// The level loaded at startup, relative to the workspace root.
 const DEFAULT_LEVEL: &str = "assets/levels/test_level.glb";
 
-/// The temporary showcase camera: circles the level, looking at its middle.
-const ORBIT_CENTER: Vec3 = Vec3::new(0.0, 0.0, -2.0);
-const ORBIT_RADIUS: f32 = 27.0;
-const ORBIT_HEIGHT: f32 = 15.0;
-const ORBIT_RADIANS_PER_SECOND: f32 = 0.08;
-const CAMERA_FOV_Y_DEGREES: f32 = 60.0;
-
 struct Client {
     /// `None` until the platform layer gives us a window.
     renderer: Option<Renderer>,
-    clock: FixedClock,
+    game: Option<Game>,
     start: Instant,
     last_frame: Instant,
     // FPS counter, reported once per second.
     stats_since: Instant,
     frames_since: u32,
+    /// Whether the mouse was captured last frame (to notice when we lose it).
+    was_captured: bool,
     /// Set from `LIGHTGO_SMOKE_TEST_SECS`: run this long, then exit.
     smoke_test: Option<SmokeTest>,
     /// Set from `LIGHTGO_SCREENSHOT`: where to save one screenshot; taken (`None`) once
     /// requested.
     screenshot: Option<PathBuf>,
-    /// Orbit angle at time 0, radians (from `LIGHTGO_ORBIT_START_DEG`).
-    orbit_start: f32,
 }
 
 struct SmokeTest {
@@ -63,11 +60,12 @@ impl Client {
         let now = Instant::now();
         Self {
             renderer: None,
-            clock: FixedClock::new(TICK_RATE_HZ),
+            game: None,
             start: now,
             last_frame: now,
             stats_since: now,
             frames_since: 0,
+            was_captured: false,
             smoke_test: std::env::var("LIGHTGO_SMOKE_TEST_SECS")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
@@ -76,11 +74,6 @@ impl Client {
                     resized: false,
                 }),
             screenshot: std::env::var_os("LIGHTGO_SCREENSHOT").map(PathBuf::from),
-            orbit_start: std::env::var("LIGHTGO_ORBIT_START_DEG")
-                .ok()
-                .and_then(|v| v.parse::<f32>().ok())
-                .unwrap_or(35.0)
-                .to_radians(),
         }
     }
 }
@@ -99,7 +92,16 @@ impl App for Client {
             scene.nodes.len()
         );
         renderer.load_scene(&scene)?;
+        let mut game = Game::new(&scene);
+        if let Some(sensitivity) = std::env::var("LIGHTGO_SENSITIVITY")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+        {
+            game.set_sensitivity(sensitivity.to_radians());
+        }
+        self.game = Some(game);
         self.renderer = Some(renderer);
+        log::info!("Click the window to capture the mouse; Escape releases it");
         let now = Instant::now();
         self.last_frame = now;
         self.stats_since = now;
@@ -113,9 +115,21 @@ impl App for Client {
     }
 
     fn frame(&mut self, window: &Window, input: &InputState) -> Result<AppControl> {
+        // Escape: first release the mouse, then (if already released) quit.
+        let mut just_captured = false;
         if input.was_key_pressed(KeyCode::Escape) {
-            return Ok(AppControl::Exit);
+            if window.is_cursor_captured() {
+                window.set_cursor_captured(false);
+            } else {
+                return Ok(AppControl::Exit);
+            }
+        } else if input.was_button_pressed(MouseButton::Left) && !window.is_cursor_captured() {
+            // This click only captures the mouse; it must not also fire a weapon.
+            just_captured = window.set_cursor_captured(true);
         }
+        // The capturing click's frame is not gameplay yet (no shot, no mouse jump).
+        let captured = window.is_cursor_captured() && !just_captured;
+
         if let Some(smoke) = &mut self.smoke_test {
             let running = self.start.elapsed();
             if running >= smoke.duration {
@@ -133,38 +147,78 @@ impl App for Client {
         let frame_time = now - self.last_frame;
         self.last_frame = now;
 
-        // Fixed-step simulation: run as many 1/64 s ticks as real time allows.
-        for _ in 0..self.clock.accumulate(frame_time) {
-            self.clock.advance();
-            // Simulation goes here (later milestones).
+        let (Some(game), Some(renderer)) = (&mut self.game, &mut self.renderer) else {
+            return Ok(AppControl::Continue);
+        };
+
+        // Losing the mouse (Escape, focus loss) drops anything buffered, so the view
+        // doesn't jump and keys don't stay "held" while the player isn't playing.
+        if self.was_captured && !captured {
+            game.clear_input();
         }
+        self.was_captured = captured;
+
+        // Only a captured mouse controls the player: while the cursor is free the user is
+        // clicking around the desktop, not aiming.
+        let frame_input = if captured {
+            frame_input(input)
+        } else {
+            FrameInput::default()
+        };
+        let snapshot = game.frame(&frame_input, frame_time);
+        let camera = snapshot.camera;
 
         self.frames_since += 1;
         let elapsed = now - self.stats_since;
         if elapsed >= Duration::from_secs(1) {
+            let eye = camera.transform.translation;
             log::info!(
-                "tick {} | {:.1} FPS",
-                self.clock.current_tick().0,
-                f64::from(self.frames_since) / elapsed.as_secs_f64()
+                "tick {} | {:.1} FPS | eye ({:.2}, {:.2}, {:.2})",
+                game.current_tick(),
+                f64::from(self.frames_since) / elapsed.as_secs_f64(),
+                eye.x,
+                eye.y,
+                eye.z
             );
             self.frames_since = 0;
             self.stats_since = now;
         }
 
-        if let Some(renderer) = &mut self.renderer {
-            let running = now - self.start;
-            if let Some(path) = self.screenshot.take_if(|_| running >= SCREENSHOT_DELAY) {
-                renderer.request_screenshot(path);
-            }
-            // Rendering (not gameplay) may use wall-clock time: it only animates visuals.
-            let time = running.as_secs_f32();
-            renderer.render_frame(&FrameParams {
-                camera_transform: orbit_camera(self.orbit_start + time * ORBIT_RADIANS_PER_SECOND),
-                fov_y: CAMERA_FOV_Y_DEGREES.to_radians(),
-                time,
-            })?;
+        let running = now - self.start;
+        if let Some(path) = self.screenshot.take_if(|_| running >= SCREENSHOT_DELAY) {
+            renderer.request_screenshot(path);
         }
+        renderer.render_frame(&FrameParams {
+            camera_transform: camera.transform,
+            fov_y: camera.fov_y,
+            // Rendering (not gameplay) may use wall-clock time: it only animates visuals.
+            time: running.as_secs_f32(),
+        })?;
         Ok(AppControl::Continue)
+    }
+}
+
+/// Keyboard + mouse state of this frame as plain engine data.
+///
+/// A key counts if it is down now *or* was pressed at any moment this frame, so a tap
+/// shorter than one frame still reaches the simulation.
+fn frame_input(input: &InputState) -> FrameInput {
+    let key = |k: KeyCode| input.is_key_down(k) || input.was_key_pressed(k);
+    let button = |b: MouseButton| input.is_button_down(b) || input.was_button_pressed(b);
+    let (dx, dy) = input.mouse_delta();
+    FrameInput {
+        // Raw mouse counts (f64) -> f32: a single frame's delta is small, so no precision
+        // is lost here; the mapper accumulates in f64 internally.
+        mouse_delta_px: Vec2::new(dx as f32, dy as f32),
+        forward: key(KeyCode::KeyW),
+        back: key(KeyCode::KeyS),
+        left: key(KeyCode::KeyA),
+        right: key(KeyCode::KeyD),
+        jump: key(KeyCode::Space),
+        crouch: key(KeyCode::ControlLeft) || key(KeyCode::KeyC),
+        fire: button(MouseButton::Left),
+        alt_fire: button(MouseButton::Right),
+        reload: key(KeyCode::KeyR),
     }
 }
 
@@ -185,27 +239,6 @@ fn level_path() -> PathBuf {
     path
 }
 
-/// The camera on its orbit at `angle` radians, looking at [`ORBIT_CENTER`].
-///
-/// Built from a look-at basis: the camera looks down its local -Z (engine convention), so
-/// the rotation's columns are (right, up, -forward).
-fn orbit_camera(angle: f32) -> Transform {
-    let eye = ORBIT_CENTER
-        + Vec3::new(
-            angle.sin() * ORBIT_RADIUS,
-            ORBIT_HEIGHT,
-            angle.cos() * ORBIT_RADIUS,
-        );
-    let forward = (ORBIT_CENTER - eye).normalize();
-    let right = forward.cross(Vec3::Y).normalize();
-    let up = right.cross(forward);
-    Transform {
-        translation: eye,
-        rotation: Quat::from_mat3(&Mat3::from_cols(right, up, -forward)),
-        scale: Vec3::ONE,
-    }
-}
-
 fn main() -> Result<()> {
     lg_core::log_init::init();
     let config = WindowConfig {
@@ -213,26 +246,4 @@ fn main() -> Result<()> {
         ..WindowConfig::default()
     };
     lg_platform::run(config, Client::new())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The orbit camera must look at the orbit center along its local -Z, with +Y roughly
-    /// up (the convention `lg_render::FrameParams` expects).
-    #[test]
-    fn orbit_camera_looks_at_center() {
-        for degrees in [0.0f32, 35.0, 215.0, 300.0] {
-            let cam = orbit_camera(degrees.to_radians());
-            let looking = cam.rotation * Vec3::NEG_Z;
-            let wanted = (ORBIT_CENTER - cam.translation).normalize();
-            assert!(
-                looking.dot(wanted) > 0.9999,
-                "{degrees} deg: {looking} vs {wanted}"
-            );
-            assert!((cam.rotation * Vec3::Y).y > 0.0, "camera is upside down");
-            assert!(cam.rotation.is_normalized());
-        }
-    }
 }

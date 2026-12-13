@@ -292,6 +292,8 @@ dependencies = [
  "anyhow",
  "lg_assets",
  "lg_core",
+ "lg_ecs",
+ "lg_engine",
  "lg_math",
  "lg_platform",
  "lg_render",

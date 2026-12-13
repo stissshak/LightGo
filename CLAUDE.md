@@ -13,8 +13,12 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
 - `crates/lg_math`: glam re-export + `Transform`.
 - `crates/lg_ecs`: our own archetype ECS.
 - `crates/lg_platform`: winit window + input as plain data.
+- `crates/lg_assets`: glTF loading into CPU data (no Vulkan; the server uses it too).
+- `crates/lg_engine`: `App` + stages/plugins, input mapping, deterministic movement (libm
+  only: see `clippy.toml` in that crate), player ECS glue. Never depends on render/platform.
 - `crates/lg_render`: Vulkan backend + render modes.
-- `apps/client`: game client binary.
+- `apps/client`: game client binary (`game.rs` = local simulation, `main.rs` = window glue).
+- `apps/levelgen`: writes `assets/levels/test_level.glb` (box-only test level).
 - `shaders/`: GLSL, compiled to SPIR-V with `glslc` (from shaderc).
 
 ## Rules
