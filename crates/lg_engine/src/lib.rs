@@ -16,6 +16,8 @@
 //! - [`player`]: ECS glue that runs `movement::step` for every player each tick.
 //! - [`level`]: level pieces as entities (`StaticMesh`, `BoxCollider`, `MaterialOverride`)
 //!   and collision rebuilt from them when they change.
+//! - [`lights`]: lights as entities (`DirectionalLight`, `PointLight`, `SpotLight`), the
+//!   `Environment` resource (sky, ambient, exposure) and [`gather_lights`] for renderers.
 //! - [`reflect`]: registers the engine's components for reflection (editor / LLM API).
 //! - [`demo`]: the scripted scene shared by the `sim_demo` example and the golden test.
 //!
@@ -48,6 +50,7 @@ pub mod input;
 pub mod input_mapping;
 pub mod interp;
 pub mod level;
+pub mod lights;
 pub mod movement;
 pub mod player;
 pub mod reflect;
@@ -60,6 +63,10 @@ pub use interp::{Camera, CameraSnapshot, PreviousTransform, RenderObject, Render
 pub use level::{
     BoxCollider, LevelCollision, MaterialOverride, StaticMesh, collision_boxes,
     level_collision_system, sync_level_collision,
+};
+pub use lights::{
+    DirectionalLight, Environment, GatherReport, GatheredLight, LightKind, MAX_LIGHTS, PointLight,
+    SpotLight, gather_lights,
 };
 pub use movement::{
     Aabb, AabbWorld, CollisionWorld, HalfSpace, MoveConfig, MoveState, SweepHit, step,

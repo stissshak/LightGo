@@ -111,6 +111,17 @@ fn apply_inner(
         Command::Batch { commands } => batch(world, reg, commands),
         Command::ImportScene { scene, keep_ids } => {
             scene.validate()?;
+            // A scene resource the world does not have yet is inserted with its default
+            // first, so the `set_resource` below can apply (and undo) the saved value.
+            // Not undone itself: a default resource present is the same as an absent one
+            // to everything that reads it with a fallback (the renderer does).
+            for name in scene.resources.keys() {
+                let r = resource_reg(reg, name)?;
+                if r.get(world).is_none() {
+                    r.insert(world, &Value::Map(Map::new()))
+                        .map_err(|error| invalid(name, error))?;
+                }
+            }
             batch(world, reg, &scene.to_spawn_commands(*keep_ids))
         }
         Command::SetResource {
@@ -181,9 +192,17 @@ fn apply_inner(
                     components: info.values.unwrap_or_default(),
                 })
                 .collect();
-            Ok(Applied::query(Response::Scene {
-                scene: Scene::new(entities),
-            }))
+            let mut scene = Scene::new(entities);
+            // A filtered export is a selection of entities (copy/paste, prefabs): it
+            // must not carry, and on import overwrite, the level's sky.
+            if *filter == EntityFilter::default() {
+                for r in reg.resources().filter(|r| r.saved_in_scenes()) {
+                    if let Some(value) = r.get(world) {
+                        scene.resources.insert(r.name(), value);
+                    }
+                }
+            }
+            Ok(Applied::query(Response::Scene { scene }))
         }
         Command::ListResources => Ok(Applied::query(Response::Resources {
             resources: reg

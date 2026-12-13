@@ -17,6 +17,12 @@
 //! "a list of spawn commands" ([`Scene::to_spawn_commands`]); loading reuses all of the
 //! command machinery (validation, error messages, all-or-nothing, undo).
 //!
+//! A scene also carries the world's *scene resources* (resources registered with
+//! `TypeRegistry::register_scene_resource`, e.g. `Environment`: sky, ambient light,
+//! exposure) in an optional `"resources": {"Environment": {...}}` object. Optional, so
+//! files without it (all files written before it existed) still load; loading one
+//! leaves the world's resources as they are.
+//!
 //! `version` exists so the format can evolve: a loader refuses versions it does not
 //! know instead of misreading them. Bump it on incompatible changes (and add a migration).
 
@@ -42,6 +48,10 @@ pub struct Scene {
     pub format: String,
     pub version: u32,
     pub entities: Vec<SceneEntity>,
+    /// Scene resources by name (see the module docs). Applied after the entities on
+    /// import.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub resources: Map,
 }
 
 /// One entity of a scene.
@@ -66,6 +76,7 @@ impl Scene {
             format: SCENE_FORMAT.to_owned(),
             version: SCENE_VERSION,
             entities,
+            resources: Map::new(),
         }
     }
 
@@ -112,6 +123,7 @@ impl Scene {
                 .and_then(|v| u32::try_from(v).ok())
                 .unwrap_or(0),
             entities: Vec::new(),
+            resources: Map::new(),
         };
         header.validate()?;
         let scene: Scene =
@@ -119,8 +131,8 @@ impl Scene {
         Ok(scene)
     }
 
-    /// One `spawn` per entity. With `keep_ids: false` the ids are left out and fresh ones
-    /// get assigned.
+    /// One `spawn` per entity, then one `set_resource` (whole value) per scene resource.
+    /// With `keep_ids: false` the ids are left out and fresh ones get assigned.
     #[must_use]
     pub fn to_spawn_commands(&self, keep_ids: bool) -> Vec<Command> {
         self.entities
@@ -130,11 +142,21 @@ impl Scene {
                 id: keep_ids.then_some(e.id),
                 components: e.components.clone(),
             })
+            .chain(
+                self.resources
+                    .iter()
+                    .map(|(name, value)| Command::SetResource {
+                        resource: name.to_owned(),
+                        path: String::new(),
+                        value: value.clone(),
+                    }),
+            )
             .collect()
     }
 }
 
-/// Capture the entities matching `filter` (all with `EntityFilter::default()`).
+/// Capture the entities matching `filter` (all with `EntityFilter::default()`), and, for
+/// an unfiltered export, the world's scene resources.
 ///
 /// Only reflected components are saved; others (like `CurrentInput`) are skipped.
 ///

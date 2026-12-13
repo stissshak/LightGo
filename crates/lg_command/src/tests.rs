@@ -497,11 +497,14 @@ fn queries() {
         [
             "BoxCollider",
             "Camera",
+            "DirectionalLight",
             "Enemy",
             "MaterialOverride",
             "MoveState",
             "Player",
+            "PointLight",
             "PreviousTransform",
+            "SpotLight",
             "StaticMesh",
             "Transform"
         ]
@@ -542,7 +545,7 @@ fn error_messages_guide_the_caller() {
             &mut w,
             r#"{"op": "get_field", "entity": "Crate", "component": "Transfrom"}"#
         ),
-        "unknown component type `Transfrom` (did you mean `Transform`?); registered types: BoxCollider, Camera, Enemy, MaterialOverride, MoveState, Player, PreviousTransform, StaticMesh, Transform"
+        "unknown component type `Transfrom` (did you mean `Transform`?); registered types: BoxCollider, Camera, DirectionalLight, Enemy, MaterialOverride, MoveState, Player, PointLight, PreviousTransform, SpotLight, StaticMesh, Transform"
     );
     assert_eq!(
         msg(
@@ -794,8 +797,9 @@ fn resources_get_set_and_undo() {
     else {
         panic!()
     };
-    assert_eq!(resources.len(), 1);
-    assert!(!resources[0].present);
+    let names: Vec<&str> = resources.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["Environment", "MoveConfig"]);
+    assert!(resources.iter().all(|r| !r.present));
 
     w.insert_resource(MoveConfig::default());
     let r = run(
@@ -1145,4 +1149,68 @@ fn rejected_merge_changes_nothing() {
     h.end_merge();
     h.undo(&mut w).unwrap();
     assert_eq!(crate_x(&w), 1.0);
+}
+
+/// Scene resources (`Environment`) travel with unfiltered scene exports, are restored on
+/// import (inserted first if the world lacks them) and the import undoes them too.
+/// Game tuning (`MoveConfig`) is not part of a scene.
+#[test]
+fn scene_resources_round_trip_with_undo() {
+    use lg_engine::{Environment, PointLight};
+    let mut w = world();
+    let mut h = History::new();
+    w.insert_resource(MoveConfig::default());
+    w.insert_resource(Environment::default());
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "spawn", "name": "Lamp", "components": {"Transform": {}, "PointLight": {"intensity": 42}}}"#,
+    );
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "set_resource", "resource": "Environment", "path": "exposure", "value": 2.5}"#,
+    );
+    let scene = save_scene(&mut w, &EntityFilter::default()).unwrap();
+    assert_eq!(
+        scene.resources.keys().collect::<Vec<_>>(),
+        ["Environment"],
+        "only scene resources"
+    );
+    let json = scene.to_json();
+    assert!(json.contains(r#""resources""#), "{json}");
+    // A filtered export is a selection of entities, without the level's resources.
+    let only_lamp = EntityFilter {
+        name: Some("Lamp".into()),
+        ..EntityFilter::default()
+    };
+    assert!(save_scene(&mut w, &only_lamp).unwrap().resources.is_empty());
+
+    // Into a fresh world that has no Environment yet: inserted and set.
+    let mut fresh = world();
+    let mut fresh_h = History::new();
+    fresh_h
+        .execute(
+            &mut fresh,
+            &Command::ImportScene {
+                scene: Scene::from_json(&json).unwrap(),
+                keep_ids: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(fresh.resource::<Environment>().unwrap().exposure, 2.5);
+    let lamp = crate::identity::find_by_name(&fresh, "Lamp")[0];
+    assert_eq!(fresh.get::<PointLight>(lamp).unwrap().intensity, 42.0);
+    // Undo removes the lamp and restores the (default) exposure.
+    fresh_h.undo(&mut fresh).unwrap();
+    assert!(crate::identity::find_by_name(&fresh, "Lamp").is_empty());
+    assert_eq!(
+        *fresh.resource::<Environment>().unwrap(),
+        Environment::default()
+    );
+    // Files without "resources" (older scenes) still load and change no resource.
+    let old =
+        Scene::from_json(r#"{"format": "lightgo.scene", "version": 1, "entities": []}"#).unwrap();
+    assert!(old.resources.is_empty());
+    assert!(!old.to_json().contains("resources"));
 }
