@@ -17,10 +17,14 @@
 //    reflection direction for the specular part (rough approximation, no rays), both
 //    scaled by the occlusion texture. Plus emission.
 // 5. On a miss: sky gradient with a sun disk (the first directional light).
-// 6. Exposure + ACES-style tonemap, write linear [0, 1] color. The blit to the sRGB
-//    swapchain image does the sRGB encoding, so we must NOT gamma-correct here.
+// 6. Write the G-buffer (depth, normal, object id, motion vector, albedo, roughness) and
+//    the lighting *split in three* (set 2, gbuffer.glsl): direct diffuse divided by the
+//    albedo ("demodulated"), direct specular, and the noise-free rest (ambient, emission,
+//    sky). The denoiser (denoise_*.comp) filters the noisy parts, then multiplies the
+//    albedo back in, adds the rest, and tonemaps.
 //
-// See docs/learn/05-scenes-and-shadows.md, 12-lights.md and 13-pbr-materials.md.
+// See docs/learn/05-scenes-and-shadows.md, 12-lights.md, 13-pbr-materials.md and
+// 14-denoising.md.
 #version 460
 #extension GL_EXT_ray_query : require
 // Buffer references: declare a buffer *type*, then turn a 64-bit device address into a
@@ -36,7 +40,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 // --- Descriptors, set 0 (must match trace_pass.rs) ---
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
-layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_output;
+// (Binding 1 used to be the output image; the G-buffer in set 2 replaced it.)
 
 // Per-mesh info, indexed by the instance's custom index (= index in this table: level
 // meshes first, then meshes registered with Renderer::add_mesh). Must match
@@ -50,12 +54,15 @@ struct MeshInfo {
 layout(set = 0, binding = 2, std430) readonly buffer MeshInfos { MeshInfo mesh_infos[]; };
 
 // Per-instance data, one entry per TLAS instance of *this frame*, indexed by the instance
-// id. Must match `GpuInstanceData` in dynamic.rs (64 bytes).
+// id. Must match `GpuInstanceData` in dynamic.rs (112 bytes).
 struct InstanceData {
     vec4 tint;               // rgb multiplies the base color; (1,1,1,1) = unchanged
     vec4 color_override;     // rgb replaces the base color factor, blended by a
     vec4 surface_override;   // x roughness, y metallic: replace when >= 0
     vec4 emissive_override;  // w = 1: rgb replaces the emission
+    // Rows of the 3x4 matrix taking a world point on this instance *now* to where that
+    // point was last frame (identity for static geometry): per-object motion vectors.
+    vec4 motion[3];
 };
 layout(set = 0, binding = 4, std430) readonly buffer Instances { InstanceData instance_data[]; };
 
@@ -81,6 +88,10 @@ layout(set = 0, binding = 5, std430) readonly buffer Lighting {
 // --- Set 1: the bindless texture array (textures.rs) ---
 layout(set = 1, binding = 0) uniform sampler u_sampler;
 layout(set = 1, binding = 1) uniform texture2D u_textures[];
+
+// --- Set 2: the G-buffer and split lighting outputs (denoise/pass.rs) ---
+#define DENOISE_SET 2
+#include "gbuffer.glsl"
 
 // One material (scene.rs `GpuMaterial`, 96 bytes), reached by address.
 struct Material {
@@ -112,11 +123,13 @@ const float KIND_SPOT = 2.0;
 
 // --- Push constants (must match TracePushConstants in trace_pass.rs) ---
 layout(push_constant) uniform PushConstants {
-    mat4 inv_view;       // camera space -> world space (the camera's own transform)
-    mat4 inv_proj;       // clip space -> camera space
-    uvec2 render_size;   // pixels to trace, from the image's top-left (the shown viewport)
-    float time;          // seconds since start (unused; handy for debugging)
-    float pixel_spread;  // radians one pixel spans: the ray cone's spread angle
+    mat4 inv_view;        // camera space -> world space (the camera's own transform)
+    mat4 inv_proj;        // clip space -> camera space
+    mat4 prev_view_proj;  // world -> clip space of *last frame's* camera (motion vectors)
+    uvec2 render_size;    // pixels to trace, from the image's top-left (the shown viewport)
+    float time;           // seconds since start (unused; handy for debugging)
+    float pixel_spread;   // radians one pixel spans: the ray cone's spread angle
+    uint parity;          // which copy of the double-buffered G-buffer images to write
 } pc;
 
 const float PI = 3.14159265358979;
@@ -213,16 +226,7 @@ void orthonormal_basis(vec3 n, out vec3 t, out vec3 b) {
     b = vec3(c, s + n.y * n.y * a, -n.y);
 }
 
-// Narkowicz's fit of the ACES filmic curve: maps [0, inf) to [0, 1) with a gentle toe and
-// shoulder, so bright sunlit surfaces roll off instead of clipping to flat white.
-vec3 tonemap_aces(vec3 x) {
-    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-}
-
-float luminance(vec3 c) {
-    return dot(c, vec3(0.2126, 0.7152, 0.0722));
-}
+// (Tonemapping moved to denoise_composite.comp: it must come *after* denoising.)
 
 // --- Geometry fetch ---
 
@@ -392,22 +396,25 @@ float smith_v_height_correlated(float n_dot_v, float n_dot_l, float alpha) {
     return 0.5 / max(gv + gl, 1e-7);
 }
 
-// f(v, l) without the n.l factor: Lambert diffuse for what Fresnel did not reflect, plus
-// Cook-Torrance specular D * V * F. `alpha` = roughness². The diffuse weight
-// (1 - F(n.l)) (1 - F(n.v)): light enters through the surface and leaves it again, losing
-// the Fresnel-reflected part both times; conservative (energy <= 1, tested in pbr.rs).
-vec3 brdf(vec3 n, vec3 v, vec3 l, vec3 base_color, float metallic, float alpha) {
+// f(v, l) without the n.l factor, in two parts (CPU copy: pbr.rs `brdf_split`):
+// - `diffuse_weight`: Lambert diffuse for what Fresnel did not reflect, *without* the
+//   albedo (base color * (1 - metallic)). The full diffuse term is diffuse_weight * albedo;
+//   keeping the albedo out ("demodulation") lets the denoiser blur the lighting without
+//   blurring the textures. The weight (1 - F(n.l)) (1 - F(n.v)): light enters through the
+//   surface and leaves it again, losing the Fresnel-reflected part both times;
+//   conservative (energy <= 1, tested in pbr.rs).
+// - `specular`: Cook-Torrance D * V * F. `alpha` = roughness².
+void brdf_split(vec3 n, vec3 v, vec3 l, vec3 f0, float alpha, out vec3 diffuse_weight,
+                out vec3 specular) {
     float n_dot_l = max(dot(n, l), 0.0);
     float n_dot_v = max(dot(n, v), 1e-4);
     vec3 h = normalize(v + l);
     float n_dot_h = max(dot(n, h), 0.0);
     float v_dot_h = max(dot(v, h), 0.0);
-    vec3 f0 = mix(vec3(DIELECTRIC_F0), base_color, metallic);
     vec3 f = fresnel_schlick(f0, v_dot_h);
-    vec3 specular = f * (ggx_d(n_dot_h, alpha) * smith_v_height_correlated(n_dot_v, n_dot_l, alpha));
-    vec3 diffuse = (1.0 - fresnel_schlick(f0, n_dot_l)) * (1.0 - fresnel_schlick(f0, n_dot_v))
-                 * (1.0 - metallic) * base_color / PI;
-    return diffuse + specular;
+    specular = f * (ggx_d(n_dot_h, alpha) * smith_v_height_correlated(n_dot_v, n_dot_l, alpha));
+    diffuse_weight = (1.0 - fresnel_schlick(f0, n_dot_l)) * (1.0 - fresnel_schlick(f0, n_dot_v))
+                   / PI;
 }
 
 // Karis' analytic fit (2014, "Physically Based Shading on Mobile") of the pre-integrated
@@ -431,9 +438,15 @@ struct Surface {
 };
 
 // Direct light from all lights arriving at `hit` (shading normal s.n, geometric normal
-// g), reflected toward `v`: sum of radiance * attenuation * visibility * BRDF * n.l.
-vec3 direct_light(vec3 hit, vec3 g, vec3 v, Surface s, float cone_width, ivec2 pixel) {
-    vec3 total = vec3(0.0);
+// g), reflected toward `v`: sum of radiance * attenuation * visibility * BRDF * n.l, as
+// two sums: diffuse (demodulated: multiply by the albedo to get the light it reflects)
+// and specular.
+void direct_light(vec3 hit, vec3 g, vec3 v, Surface s, float cone_width, ivec2 pixel,
+                  out vec3 diffuse, out vec3 specular) {
+    diffuse = vec3(0.0);
+    specular = vec3(0.0);
+    vec3 f0 = mix(vec3(DIELECTRIC_F0), s.base_color, s.metallic);
+    vec3 albedo = s.base_color * (1.0 - s.metallic);
     // Shadow rays start slightly off the surface (see SHADOW_BIAS).
     vec3 origin = hit + g * SHADOW_BIAS;
     uint count = light_info.x;
@@ -487,8 +500,12 @@ vec3 direct_light(vec3 hit, vec3 g, vec3 v, Surface s, float cone_width, ivec2 p
         // a smooth surface shows a highlight the size of the bulb instead of a pin
         // prick. D stays normalized, so the reflected energy is unchanged.
         float alpha_light = clamp(alpha + 0.5 * size, 0.0, 1.0);
-        vec3 contribution = light.radiance.rgb * attenuation * n_dot_l
-                          * brdf(s.n, v, to_light, s.base_color, s.metallic, alpha_light);
+        vec3 diffuse_weight, spec;
+        brdf_split(s.n, v, to_light, f0, alpha_light, diffuse_weight, spec);
+        vec3 incoming = light.radiance.rgb * attenuation * n_dot_l;
+        // Everything this light adds here (only to decide how many shadow rays it is worth).
+        vec3 contribution = incoming * (diffuse_weight * albedo + spec);
+        float visibility = 1.0;
         if (light.params.z != 0.0) {
             // Soft shadows: aim shadow rays at points of the light's disk as seen from
             // here (perpendicular to to_light); the lit fraction is the visibility. One
@@ -525,11 +542,11 @@ vec3 direct_light(vec3 hit, vec3 g, vec3 v, Surface s, float cone_width, ivec2 p
                     lit += 1u;
                 }
             }
-            contribution *= float(lit) / float(n);
+            visibility = float(lit) / float(n);
         }
-        total += contribution;
+        diffuse += incoming * diffuse_weight * visibility;
+        specular += incoming * spec * visibility;
     }
-    return total;
 }
 
 void main() {
@@ -563,7 +580,6 @@ void main() {
         }
     }
 
-    vec3 color;
     if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
         // --- Which triangle, of which mesh? ---
         int mesh = rayQueryGetIntersectionInstanceCustomIndexEXT(query, true);
@@ -682,7 +698,8 @@ void main() {
 
         // --- Lighting ---
         vec3 hit = origin + t * dir;
-        vec3 direct = direct_light(hit, g, v, s, cone_width, pixel);
+        vec3 direct_diffuse, direct_specular;
+        direct_light(hit, g, v, s, cone_width, pixel, direct_diffuse, direct_specular);
 
         // Ambient (no rays, a rough approximation; docs/learn/13): diffuse from the
         // hemisphere light; specular = the sky gradient in the mirror direction, blurred
@@ -698,12 +715,47 @@ void main() {
                              * (1.0 - spec_weight);
         vec3 ambient = (diffuse_ambient + env * spec_weight) * occlusion;
 
-        color = direct + ambient + emissive;
+        // --- Outputs: split lighting + G-buffer (gbuffer.glsl) ---
+        imageStore(lit_diffuse, pixel, vec4(direct_diffuse, 1.0));
+        imageStore(lit_specular, pixel, vec4(direct_specular, 1.0));
+        imageStore(lit_base, pixel, vec4(ambient + emissive, 1.0));
+        imageStore(gb_albedo, pixel, vec4(s.base_color * (1.0 - s.metallic), s.roughness));
+        // Linear view depth (distance along the camera's forward axis, not along the ray):
+        // what a rasterizer's depth buffer linearizes to, and what clip-space w is.
+        vec3 forward = -pc.inv_view[2].xyz;
+        float view_depth = t * dot(dir, forward);
+        imageStore(gb_depth_normal[pc.parity], pixel,
+                   uvec4(encode_depth_normal(view_depth, s.n), 0u, 0u));
+        imageStore(gb_object[pc.parity], pixel, uvec4(uint(mesh) + 1u, 0u, 0u, 0u));
+        // Motion vector: move the point back with its instance's motion matrix (where it
+        // was last frame), project it with last frame's camera, subtract this pixel.
+        vec4 h = vec4(hit, 1.0);
+        vec3 prev_hit = vec3(dot(idata.motion[0], h), dot(idata.motion[1], h),
+                             dot(idata.motion[2], h));
+        vec4 clip = pc.prev_view_proj * vec4(prev_hit, 1.0);
+        // Behind last frame's camera: no history (a huge motion lands outside the image).
+        vec4 motion = vec4(1e4, 1e4, 0.0, 0.0);
+        if (clip.w > 1e-6) {
+            vec2 prev_pixel = (clip.xy / clip.w * 0.5 + 0.5) * vec2(size);
+            motion = vec4(prev_pixel - (vec2(pixel) + 0.5), clip.w, 0.0);
+        }
+        imageStore(gb_motion, pixel, motion);
     } else {
-        color = sky(dir);
+        // Sky: only the base color; the G-buffer says "nothing here" (depth 0, id 0).
+        imageStore(lit_diffuse, pixel, vec4(0.0));
+        imageStore(lit_specular, pixel, vec4(0.0));
+        imageStore(lit_base, pixel, vec4(sky(dir), 1.0));
+        imageStore(gb_albedo, pixel, vec4(0.0));
+        imageStore(gb_depth_normal[pc.parity], pixel, uvec4(0u));
+        imageStore(gb_object[pc.parity], pixel, uvec4(0u));
+        // Directions at infinity move with the camera's rotation only (w = 0: no
+        // translation). Not used by the denoiser; for the debug view and a later TAA.
+        vec4 clip = pc.prev_view_proj * vec4(dir, 0.0);
+        vec4 motion = vec4(1e4, 1e4, 0.0, 0.0);
+        if (clip.w > 1e-6) {
+            vec2 prev_pixel = (clip.xy / clip.w * 0.5 + 0.5) * vec2(size);
+            motion = vec4(prev_pixel - (vec2(pixel) + 0.5), 0.0, 0.0);
+        }
+        imageStore(gb_motion, pixel, motion);
     }
-
-    color = tonemap_aces(color * env_zenith.w);  // w = exposure
-    // Linear color in [0, 1]; the blit to the sRGB swapchain encodes it.
-    imageStore(u_output, pixel, vec4(color, 1.0));
 }

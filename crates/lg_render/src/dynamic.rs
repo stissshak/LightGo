@@ -86,10 +86,30 @@ pub struct DynamicInstance {
     /// Multiplies the material's base color (linear RGB; alpha unused for now). `None` =
     /// the material's own color. Lets many players share one mesh but wear team colors.
     pub color_tint: Option<Vec4>,
+    /// Stable identity of this object across frames (any number unique among this
+    /// frame's dynamic instances, e.g. derived from a player id); 0 = none. The renderer
+    /// remembers each keyed instance's transform for one frame to compute per-object
+    /// motion vectors, so the denoiser can follow moving objects (see
+    /// `docs/learn/14-denoising.md`). Unkeyed instances are treated as static: they do not
+    /// smear, but their pixels restart their history every frame they move.
+    pub key: u64,
+}
+
+impl DynamicInstance {
+    /// `mesh` at `transform`, untinted, unkeyed.
+    #[must_use]
+    pub fn new(mesh: MeshHandle, transform: Transform) -> Self {
+        Self {
+            mesh,
+            transform,
+            color_tint: None,
+            key: 0,
+        }
+    }
 }
 
 /// Per-instance data as the shader reads it (`struct InstanceData` in `rt_scene.comp`,
-/// binding 4, std430: four vec4 = 64 bytes). One entry per TLAS instance, static ones
+/// binding 4, std430: seven vec4 = 112 bytes). One entry per TLAS instance, static ones
 /// included, indexed by `rayQueryGetIntersectionInstanceIdEXT`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -107,6 +127,10 @@ pub struct GpuInstanceData {
     pub surface_override: [f32; 4],
     /// `w = 1`: `xyz` replaces the material's emission (linear RGB). `w = 0`: keep it.
     pub emissive_override: [f32; 4],
+    /// Rows of the 3x4 matrix moving a world-space point on this instance back to where
+    /// it was last frame (`prev_transform * transform⁻¹`; identity when static). The
+    /// shader turns that into the pixel's motion vector (`denoise::math::motion_vector`).
+    pub motion: [[f32; 4]; 3],
 }
 
 impl GpuInstanceData {
@@ -116,7 +140,15 @@ impl GpuInstanceData {
         color_override: [0.0; 4],
         surface_override: [-1.0, -1.0, 0.0, 0.0],
         emissive_override: [0.0; 4],
+        motion: Self::NO_MOTION,
     };
+
+    /// Identity rows: the instance did not move.
+    pub const NO_MOTION: [[f32; 4]; 3] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
 
     /// The overrides of a level piece (see [`crate::LevelInstance`]).
     #[must_use]
@@ -138,6 +170,7 @@ impl GpuInstanceData {
             ],
             emissive_override: emissive
                 .map_or([0.0; 4], |e| e.max(Vec3::ZERO).extend(1.0).to_array()),
+            motion: Self::NO_MOTION,
         }
     }
 }
@@ -280,8 +313,12 @@ mod tests {
 
     #[test]
     fn instance_data_matches_std430() {
-        // Four vec4: 64 bytes, so `instance_data[id]` strides 64 bytes in the shader.
-        assert_eq!(size_of::<GpuInstanceData>(), 64);
+        // Seven vec4: 112 bytes, so `instance_data[id]` strides 112 bytes in the shader
+        // (a multiple of 16: std430 rounds a struct of vec4s up to 16).
+        assert_eq!(size_of::<GpuInstanceData>(), 112);
+        assert_eq!(std::mem::offset_of!(GpuInstanceData, motion), 64);
+        let identity = crate::denoise::history::affine_rows(lg_math::Mat4::IDENTITY);
+        assert_eq!(GpuInstanceData::NO_MOTION, identity);
     }
 
     #[test]

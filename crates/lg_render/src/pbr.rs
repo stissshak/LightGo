@@ -59,10 +59,36 @@ pub fn smith_v_height_correlated(n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 
 /// `l` toward the light.
 #[must_use]
 pub fn brdf(n: Vec3, v: Vec3, l: Vec3, base_color: Vec3, metallic: f32, roughness: f32) -> Vec3 {
+    let (diffuse_weight, specular) = brdf_split(n, v, l, base_color, metallic, roughness);
+    diffuse_weight * diffuse_albedo(base_color, metallic) + specular
+}
+
+/// The diffuse albedo the G-buffer stores: `base_color * (1 - metallic)` (metals have no
+/// diffuse part).
+#[must_use]
+pub fn diffuse_albedo(base_color: Vec3, metallic: f32) -> Vec3 {
+    base_color * (1.0 - metallic)
+}
+
+/// [`brdf`] in two parts, as the shader computes it (`brdf_split` in `rt_scene.comp`):
+/// `(diffuse_weight, specular)` with `brdf = diffuse_weight * diffuse_albedo + specular`.
+///
+/// The diffuse part leaves the albedo out ("demodulated"): the denoiser filters
+/// `light * diffuse_weight`, which is smooth across a texture, and multiplies the albedo
+/// back in afterwards, so textures stay sharp (see `docs/learn/14-denoising.md`).
+#[must_use]
+pub fn brdf_split(
+    n: Vec3,
+    v: Vec3,
+    l: Vec3,
+    base_color: Vec3,
+    metallic: f32,
+    roughness: f32,
+) -> (Vec3, Vec3) {
     let n_dot_l = n.dot(l);
     let n_dot_v = n.dot(v).max(1e-4);
     if n_dot_l <= 0.0 {
-        return Vec3::ZERO;
+        return (Vec3::ZERO, Vec3::ZERO);
     }
     let h = (v + l).normalize();
     let n_dot_h = n.dot(h).max(0.0);
@@ -81,9 +107,8 @@ pub fn brdf(n: Vec3, v: Vec3, l: Vec3, base_color: Vec3, metallic: f32, roughnes
     // counts at grazing angles: that test caught +2.6% at 60°. Same formula in the shader.
     let f_in = fresnel_schlick(f0, n_dot_l);
     let f_out = fresnel_schlick(f0, n_dot_v);
-    let diffuse = (Vec3::ONE - f_in) * (Vec3::ONE - f_out) * (1.0 - metallic) * base_color
-        / std::f32::consts::PI;
-    diffuse + specular
+    let diffuse_weight = (Vec3::ONE - f_in) * (Vec3::ONE - f_out) / std::f32::consts::PI;
+    (diffuse_weight, specular)
 }
 
 /// Karis' analytic fit (2014, "Physically Based Shading on Mobile") of the split-sum
@@ -230,6 +255,28 @@ mod tests {
             black.max_element() < 0.06 && black.min_element() > 0.02,
             "{black}"
         );
+    }
+
+    #[test]
+    fn split_brdf_recombines_with_the_albedo() {
+        // Demodulation must be lossless: weight * albedo + specular == the full BRDF,
+        // and the diffuse weight does not depend on the base color for dielectrics.
+        let n = Vec3::Y;
+        let v = view(30.0);
+        let l = Vec3::new(-0.3, 0.8, 0.2).normalize();
+        for (base, metallic, rough) in [
+            (Vec3::new(0.8, 0.2, 0.1), 0.0, 0.5),
+            (Vec3::new(0.9, 0.7, 0.3), 1.0, 0.2),
+            (Vec3::splat(0.5), 0.4, 0.9),
+        ] {
+            let (w, s) = brdf_split(n, v, l, base, metallic, rough);
+            let full = brdf(n, v, l, base, metallic, rough);
+            assert!((w * diffuse_albedo(base, metallic) + s).abs_diff_eq(full, 1e-6));
+        }
+        let (a, _) = brdf_split(n, v, l, Vec3::new(0.1, 0.2, 0.3), 0.0, 0.5);
+        let (b, _) = brdf_split(n, v, l, Vec3::new(0.9, 0.9, 0.1), 0.0, 0.5);
+        assert!(a.abs_diff_eq(b, 1e-6));
+        assert_eq!(diffuse_albedo(Vec3::ONE, 1.0), Vec3::ZERO);
     }
 
     #[test]

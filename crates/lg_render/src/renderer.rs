@@ -16,7 +16,11 @@
 //!    a. write this frame's TLAS instance list (the scene's instances, then the dynamic
 //!    ones) and per-instance data, rebuild the TLAS, then barrier: AS build writes ->
 //!    compute shader AS reads;
-//!    b. storage image -> GENERAL, dispatch the ray query compute shader into it;
+//!    b. dispatch the ray query compute shader: it writes the G-buffer and the lighting
+//!    split in three (`denoise/`); then the denoiser passes (temporal, variance, à-trous
+//!    x N, each after a compute -> compute barrier) and the composite pass, which
+//!    tonemaps into the storage image (moved to GENERAL first); see
+//!    `docs/learn/14-denoising.md`;
 //!    c. storage image -> TRANSFER_SRC, swapchain image -> TRANSFER_DST, blit (converts
 //!    RGBA16F linear to the swapchain's sRGB format);
 //!    d. if there is an overlay (HUD): swapchain image -> COLOR_ATTACHMENT, draw the
@@ -33,14 +37,19 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use ash::vk;
 use lg_assets::{MeshAsset, SceneAsset};
-use lg_math::{Mat4, Transform, Vec4, camera};
+use lg_math::{Mat4, Transform, Vec4};
 use raw_window_handle::HasDisplayHandle;
 
+use crate::denoise::history::{FrameState, History, KeySpace, MotionTracker, affine_rows};
+use crate::denoise::pass::{
+    DenoiseImages, DenoisePush, Denoiser, FLAG_RESET, PING, PONG, Pass, record_compute_barrier,
+};
+use crate::denoise::{DenoiseSettings, MAX_HISTORY, MOMENTS_ALPHA, math as dmath};
 use crate::dynamic::{
     DynamicInstance, DynamicMeshes, FrameInstances, GpuInstanceData, MaterialDesc, MeshHandle,
     grown_capacity,
 };
-use crate::gpu_timer::GpuTimer;
+use crate::gpu_timer::{GpuPassTime, GpuTimer, PassAccumulator};
 use crate::lights::{Environment, FrameLights, GpuLight, Light, LightingState};
 use crate::overlay::Overlay;
 use crate::overlay_pass::OverlayPass;
@@ -97,6 +106,10 @@ pub struct WaitStats {
     /// `traced` frames. Unlike the waits, this is how long the GPU *worked*: the number
     /// to compare when measuring shading cost (vsync or a compositor cannot hide it).
     pub trace_gpu: Duration,
+    /// GPU time of everything after the trace up to the image ready for the blit
+    /// (denoiser passes + composite), summed over `traced` frames.
+    /// [`Renderer::take_gpu_pass_times`] has the per-pass breakdown.
+    pub denoise_gpu: Duration,
     /// Frames whose `trace_gpu` was measured (0 if the GPU has no timestamps).
     pub traced: u32,
 }
@@ -131,6 +144,11 @@ pub struct FrameParams<'a> {
     /// the rectangle's, and only its pixels are traced. The rest of the window is cleared
     /// to dark grey (GUI panels are drawn over it). `None` = the whole window.
     pub viewport: Option<Viewport>,
+    /// The camera *cut* this frame (respawn, teleport, editor focus, play/stop): the
+    /// denoiser throws its history away instead of blending in the old place's lighting.
+    /// The renderer also detects big camera jumps by itself
+    /// (`denoise::history::CAMERA_CUT_DISTANCE`), resizes and the first frame.
+    pub reset_history: bool,
 }
 
 /// A rectangle of the window in physical pixels, top-left origin. See
@@ -171,17 +189,13 @@ impl<'a> FrameParams<'a> {
             instances: &[],
             overlay: None,
             viewport: None,
+            reset_history: false,
         }
     }
 }
 
 /// Initial TLAS capacity; `render_frame` grows a frame's TLAS when it needs more.
 const INITIAL_MAX_INSTANCES: u32 = 16;
-/// Near/far clip distances of the projection, in meters. With ray tracing they only shape
-/// the ray directions (no depth buffer precision to worry about); the shader's own ray
-/// length decides how far we see.
-const Z_NEAR: f32 = 0.05;
-const Z_FAR: f32 = 1000.0;
 
 /// The Vulkan renderer.
 pub struct Renderer {
@@ -190,8 +204,13 @@ pub struct Renderer {
     // GPU memory -> allocator -> device -> surface -> instance. TLASes reference the
     // scene's BLASes by address, so they go first.
     trace_pass: TracePass,
-    /// Timestamp queries around the trace dispatch (`None`: not supported).
+    /// The denoiser's pipelines and descriptor set (after `trace_pass`, whose pipeline
+    /// layout uses its set layout).
+    denoiser: Denoiser,
+    /// Timestamp queries around each pass (`None`: not supported).
     gpu_timer: Option<GpuTimer>,
+    /// Per-pass GPU times since the last [`Renderer::take_gpu_pass_times`].
+    pass_times: PassAccumulator,
     /// The 2D overlay's raster pipeline, font atlas and per-frame vertex buffers.
     overlay_pass: OverlayPass,
     /// The egui painter: textures, pipeline, per-frame geometry (feature `egui`).
@@ -203,6 +222,18 @@ pub struct Renderer {
     /// queue and the barriers in `render_frame` order "blit of frame N" before "compute of
     /// frame N+1", so the frames never touch it at the same time.
     storage_image: Option<Image>,
+    /// The G-buffer and the denoiser's history images, same size as the swapchain (only
+    /// the viewport's top-left part is used). `None` until the first swapchain.
+    denoise_images: Option<DenoiseImages>,
+    /// What the denoiser does ([`Renderer::set_denoise_settings`]).
+    denoise_settings: DenoiseSettings,
+    /// Last frame's camera, parity of the double-buffered images, reset decisions.
+    history: History,
+    /// Previous transforms of keyed instances (per-object motion vectors).
+    motion: MotionTracker,
+    /// Stable keys of the level instances ([`LevelInstance::key`]), same order as
+    /// `scene.instances` (empty = all unkeyed, e.g. right after `load_scene`).
+    level_keys: Vec<(u64, Mat4)>,
     /// One TLAS + instance-data buffer per frame in flight, indexed by `frame_index` (see
     /// `dynamic::FrameInstances`). Each grows on its own when a frame needs more room.
     frame_instances: Vec<FrameInstances>,
@@ -282,7 +313,13 @@ impl Renderer {
             .map(|i| FrameLights::new(&device, &allocator, i))
             .collect::<Result<Vec<_>>>()?;
         let textures = TextureArray::new(&instance, &device, &allocator)?;
-        let trace_pass = TracePass::new(&device, FRAMES_IN_FLIGHT, textures.set_layout)?;
+        let denoiser = Denoiser::new(&device)?;
+        let trace_pass = TracePass::new(
+            &device,
+            FRAMES_IN_FLIGHT,
+            textures.set_layout,
+            denoiser.set_layout,
+        )?;
         let gpu_timer = GpuTimer::new(&device, &instance.instance, FRAMES_IN_FLIGHT)?;
         // Built for the usual swapchain format; `recreate_swapchain` rebuilds its pipeline
         // if the surface gives us another one.
@@ -302,11 +339,18 @@ impl Renderer {
 
         let mut renderer = Self {
             trace_pass,
+            denoiser,
             gpu_timer,
+            pass_times: PassAccumulator::default(),
             overlay_pass,
             #[cfg(feature = "egui")]
             egui_pass,
             storage_image: None,
+            denoise_images: None,
+            denoise_settings: DenoiseSettings::default(),
+            history: History::default(),
+            motion: MotionTracker::default(),
+            level_keys: Vec::new(),
             frame_instances,
             frame_lights,
             lighting: LightingState::new(),
@@ -422,7 +466,9 @@ impl Renderer {
         }
         self.scene.instances.clear();
         self.scene.instance_data.clear();
+        self.level_keys.clear();
         for inst in instances {
+            self.level_keys.push((inst.key, inst.transform.to_matrix()));
             let mesh = &self.scene.meshes[inst.mesh as usize];
             // Scene meshes come first in the mesh-info table: table index = mesh index.
             self.scene.instances.push(accel::instance(
@@ -482,6 +528,25 @@ impl Renderer {
         std::mem::take(&mut self.wait_stats)
     }
 
+    /// Average GPU time of each pass (`trace`, `temporal`, `variance`, `atrous` (all
+    /// iterations together), `composite`) since the previous call, in frame order. Empty
+    /// if the GPU cannot write timestamps.
+    pub fn take_gpu_pass_times(&mut self) -> Vec<GpuPassTime> {
+        self.pass_times.take()
+    }
+
+    /// Set what the denoiser does from the next frame on (cheap: call it every frame).
+    /// Out-of-range numbers are clamped ([`DenoiseSettings::sanitized`]).
+    pub fn set_denoise_settings(&mut self, settings: &DenoiseSettings) {
+        self.denoise_settings = settings.sanitized();
+    }
+
+    /// The denoiser settings in use.
+    #[must_use]
+    pub fn denoise_settings(&self) -> DenoiseSettings {
+        self.denoise_settings
+    }
+
     /// Upload `scene` to the GPU (one BLAS per mesh, material and mesh-info tables, one
     /// TLAS instance per node), replacing the previous scene. Blocks until done: call it
     /// at load time, not every frame.
@@ -509,6 +574,10 @@ impl Renderer {
         self.tables = tables;
         self.scene = gpu;
         self.write_descriptor_sets();
+        // A new level: nothing of the old one's history or motion applies.
+        self.level_keys.clear();
+        self.motion.clear();
+        self.history.invalidate();
         Ok(())
     }
 
@@ -618,14 +687,21 @@ impl Renderer {
         // they can hold. Only this slot: the other one may still be in flight, and grows
         // when its own turn comes. No GPU-wide stall needed.
         self.ensure_instance_capacity()?;
-        // ...and to read the GPU time this slot measured last time.
-        if let Some(t) = self
+        // ...and to read the GPU times this slot measured last time.
+        if let Some(times) = self
             .gpu_timer
             .as_mut()
             .and_then(|t| t.take(self.frame_index))
         {
-            self.wait_stats.trace_gpu += t;
             self.wait_stats.traced += 1;
+            for (label, t) in times {
+                self.pass_times.add(label, t);
+                if label == "trace" {
+                    self.wait_stats.trace_gpu += t;
+                } else {
+                    self.wait_stats.denoise_gpu += t;
+                }
+            }
         }
         // Same moment for the lights: this slot's lighting buffer is free to overwrite.
         let header = self
@@ -652,6 +728,7 @@ impl Renderer {
         }
 
         let (Some(swapchain), Some(storage)) = (&self.swapchain, &self.storage_image) else {
+            self.motion.abandon();
             return Ok(()); // checked above
         };
         let device = &self.device.device;
@@ -683,9 +760,13 @@ impl Renderer {
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 // No image was acquired and nothing was signalled: just retry next frame.
                 self.needs_recreate = true;
+                self.motion.abandon();
                 return Ok(());
             }
-            Err(err) => return Err(err).context("vkAcquireNextImageKHR failed"),
+            Err(err) => {
+                self.motion.abandon();
+                return Err(err).context("vkAcquireNextImageKHR failed");
+            }
         };
         let swap_image = swapchain.images[image_index as usize];
         let swap_view = swapchain.views[image_index as usize];
@@ -756,7 +837,8 @@ impl Renderer {
             &self.instance_data,
         )?;
 
-        // 3b. Trace (only the viewport's pixels, into the storage image's top-left corner).
+        // 3b. Trace (only the viewport's pixels, into the images' top-left corner), then
+        // denoise and composite into the storage image.
         let full = Viewport {
             x: 0,
             y: 0,
@@ -771,16 +853,67 @@ impl Renderer {
             width: view_rect.width,
             height: view_rect.height,
         };
+        let aspect = traced.width as f32 / traced.height.max(1) as f32;
+        let view_proj = dmath::view_projection(&params.camera_transform, params.fov_y, aspect);
+        let settings = self.denoise_settings;
+        let frame_state = FrameState {
+            size: (traced.width, traced.height),
+            camera_position: params.camera_transform.translation,
+            denoise_enabled: settings.enabled,
+        };
+        let (reset, prev_view_proj) =
+            self.history
+                .begin(&frame_state, view_proj, params.reset_history);
+        if let Some(reason) = reset {
+            log::debug!("Denoiser history reset: {reason:?}");
+        }
+        let parity = self.history.parity();
+        // Frame N+1's passes read what frame N's wrote (histories), and overwrite images
+        // frame N read: wait for all of the previous frame's compute work first. Barriers
+        // order everything earlier *in submission order* on this queue, so this covers
+        // the previous command buffer too.
+        record_compute_barrier(device, cmd);
         record_to_general(device, cmd, storage.image);
-        let push = frame_push_constants(traced, params);
+        let push = frame_push_constants(traced, params, prev_view_proj, parity);
         if let Some(timer) = &mut self.gpu_timer {
             timer.record_start(cmd, self.frame_index);
         }
-        self.trace_pass
-            .record(cmd, self.frame_index, self.textures.set, &push, traced);
+        self.trace_pass.record(
+            cmd,
+            self.frame_index,
+            self.textures.set,
+            self.denoiser.set,
+            &push,
+            traced,
+        );
         if let Some(timer) = &mut self.gpu_timer {
-            timer.record_end(cmd, self.frame_index);
+            timer.mark(cmd, self.frame_index, "trace");
         }
+        record_compute_barrier(device, cmd);
+        let exposure = self.lighting.exposure();
+        record_denoise(
+            &self.denoiser,
+            device,
+            cmd,
+            self.gpu_timer.as_mut().map(|t| (t, self.frame_index)),
+            &settings,
+            DenoisePush {
+                render_size: [traced.width, traced.height],
+                cur: parity,
+                flags: if reset.is_some() { FLAG_RESET } else { 0 },
+                temporal_alpha: settings.temporal_alpha,
+                moments_alpha: MOMENTS_ALPHA.max(settings.temporal_alpha),
+                exposure,
+                phi_luminance: dmath::PHI_LUMINANCE,
+                phi_normal: dmath::PHI_NORMAL,
+                phi_depth: dmath::PHI_DEPTH,
+                max_history: MAX_HISTORY,
+                debug_view: settings.debug_view.index(),
+                enabled: u32::from(settings.enabled),
+                ..DenoisePush::default()
+            },
+            traced,
+        );
 
         // 3c. Copy to the swapchain image (into the viewport rectangle).
         let mut swap_state = record_blit_to_swapchain(
@@ -858,6 +991,9 @@ impl Renderer {
         // unsignalled.
         unsafe { device.queue_submit2(self.device.graphics_queue, &[submit], frame.in_flight) }
             .context("vkQueueSubmit2 failed")?;
+        // Submitted: this frame is now "the previous frame" of the next one.
+        self.history.commit(frame_state, view_proj);
+        self.motion.commit();
 
         // 5. Present: the presentation engine waits for `render_finished`, then shows it.
         let wait_semaphores = [render_finished];
@@ -928,6 +1064,9 @@ impl Renderer {
             self.swapchain.as_ref(),
         )?;
         if let Some(swapchain) = &new {
+            // Free the old images first (the device is idle): peak memory stays at one set.
+            self.denoise_images = None;
+            self.storage_image = None;
             // The ray traced image always matches the swapchain size, so the blit is 1:1.
             let image = Image::new_2d(
                 &self.device,
@@ -938,10 +1077,14 @@ impl Renderer {
                 // STORAGE: written by the compute shader. TRANSFER_SRC: blitted/copied out.
                 vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
             )?;
+            // The G-buffer and denoiser images, same size; the denoiser's set points at
+            // them and at the output image (safe to rewrite: the device is idle).
+            let denoise = DenoiseImages::new(&self.device, &self.allocator, swapchain.extent)?;
+            self.denoiser.write_set(&denoise, image.view);
+            self.denoise_images = Some(denoise);
             self.storage_image = Some(image);
-            // Every frame's descriptor set points at the output image: repoint them all
-            // (safe: the device is idle).
-            self.write_descriptor_sets();
+            // New, cleared images: no history.
+            self.history.invalidate();
             // The overlay pipeline is built for one attachment format (normally unchanged).
             self.overlay_pass.set_color_format(swapchain.format)?;
             #[cfg(feature = "egui")]
@@ -954,13 +1097,18 @@ impl Renderer {
     }
 
     /// Fill `instance_list` / `instance_data` for this frame: the level's instances (no
-    /// tint), then one per dynamic instance.
+    /// tint), then one per dynamic instance. Also each keyed instance's motion since last
+    /// frame (recorded in `motion`, committed once the frame is submitted).
     fn gather_instances(&mut self, dynamic: &[DynamicInstance]) -> Result<()> {
+        self.motion.abandon(); // anything recorded by a frame that was not submitted
         self.instance_list.clear();
         self.instance_list.extend_from_slice(&self.scene.instances);
         self.instance_data.clear();
         self.instance_data
             .extend_from_slice(&self.scene.instance_data);
+        for (data, &(key, matrix)) in self.instance_data.iter_mut().zip(&self.level_keys) {
+            data.motion = affine_rows(self.motion.motion(KeySpace::Level, key, matrix));
+        }
         // Dynamic meshes sit right after the scene's meshes in the mesh-info table.
         let table_base = u32::try_from(self.scene.mesh_infos.len())?;
         for inst in dynamic {
@@ -970,13 +1118,16 @@ impl Renderer {
                     inst.mesh
                 )
             })?;
+            let matrix = inst.transform.to_matrix();
             self.instance_list.push(accel::instance(
                 &mesh.blas,
-                inst.transform.to_matrix(),
+                matrix,
                 table_base + inst.mesh.0,
             ));
+            let motion = self.motion.motion(KeySpace::Dynamic, inst.key, matrix);
             self.instance_data.push(GpuInstanceData {
                 tint: inst.color_tint.map_or([1.0; 4], |c| c.to_array()),
+                motion: affine_rows(motion),
                 ..GpuInstanceData::UNTINTED
             });
         }
@@ -1001,10 +1152,8 @@ impl Renderer {
         Ok(())
     }
 
-    /// Point every descriptor set at the current output image, tables and per-frame
-    /// TLAS/instance data. Only call while the device is idle. Without an output image yet
-    /// (no swapchain), it does nothing: `recreate_swapchain` calls it again once the image
-    /// exists.
+    /// Point every descriptor set at the current tables and per-frame TLAS/instance
+    /// data. Only call while the device is idle.
     fn write_descriptor_sets(&self) {
         for f in 0..FRAMES_IN_FLIGHT {
             self.write_frame_descriptor_set(f);
@@ -1014,14 +1163,10 @@ impl Renderer {
     /// Point frame slot `f`'s descriptor set at the current resources. Only call while that
     /// slot's set is not in use by the GPU.
     fn write_frame_descriptor_set(&self, f: usize) {
-        let Some(image) = &self.storage_image else {
-            return;
-        };
         let instances = &self.frame_instances[f];
         self.trace_pass.write_set(
             f,
             &TraceResources {
-                image_view: image.view,
                 mesh_infos: self.tables.mesh_infos.buffer,
             },
             FrameBindings {
@@ -1079,25 +1224,106 @@ fn create_frame_instances(
 ///
 /// The shader turns pixels into rays, so it needs the *inverse* matrices: the inverse
 /// view matrix is simply the camera's own transform (camera space -> world space).
-fn frame_push_constants(extent: vk::Extent2D, params: &FrameParams) -> TracePushConstants {
-    let cam = &params.camera_transform;
+/// `prev_view_proj` (last frame's camera, for motion vectors) and `parity` come from the
+/// denoiser's history.
+fn frame_push_constants(
+    extent: vk::Extent2D,
+    params: &FrameParams,
+    prev_view_proj: Mat4,
+    parity: u32,
+) -> TracePushConstants {
     // Rotation + translation only: a scaled camera would distort the rays.
-    let inv_view = Mat4::from_rotation_translation(cam.rotation.normalize(), cam.translation);
+    let inv_view = dmath::camera_to_world(&params.camera_transform);
     let aspect = extent.width as f32 / extent.height.max(1) as f32;
     // Projection conventions differ per API. Vulkan's NDC has depth 0..1 and +y pointing
     // *down*; using an OpenGL-style matrix (y up) would render the image upside down.
-    let proj = camera::rh::proj::vulkan::perspective(params.fov_y, aspect, Z_NEAR, Z_FAR);
+    let proj = dmath::projection(params.fov_y, aspect);
     TracePushConstants {
         inv_view,
         inv_proj: proj.inverse(),
+        prev_view_proj,
         render_size: [extent.width, extent.height],
         time: params.time,
         pixel_spread: crate::pbr::pixel_spread_angle(params.fov_y, extent.height),
+        parity,
     }
 }
 
+/// Record the denoiser passes and the composite (which always runs: it also tonemaps).
+/// `base` carries everything but the per-pass `src`/`dst`/`step_size`. Images ping-pong
+/// through `filter_img` (see `gbuffer.glsl`):
+///
+/// ```text
+/// temporal          -> PING
+/// variance   PING   -> PONG              (-> history[cur] with 0 iterations)
+/// a-trous 0  PONG   -> history[cur]      next frame's diffuse history (as in SVGF)
+/// a-trous 1  hist   -> PING,  2: PING -> PONG,  3: PONG -> PING,  4: PING -> PONG
+/// composite  last output (+ specular history[cur]) -> storage image
+/// ```
+fn record_denoise(
+    denoiser: &Denoiser,
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    mut timer: Option<(&mut GpuTimer, usize)>,
+    settings: &DenoiseSettings,
+    base: DenoisePush,
+    extent: vk::Extent2D,
+) {
+    let mut mark = |label| {
+        if let Some((t, slot)) = &mut timer {
+            t.mark(cmd, *slot, label);
+        }
+    };
+    let cur = base.cur;
+    let mut final_index = cur;
+    if settings.enabled {
+        let pass = |pass, src, dst, step_size| {
+            let push = DenoisePush {
+                src,
+                dst,
+                step_size,
+                ..base
+            };
+            denoiser.dispatch(cmd, pass, &push, extent);
+            record_compute_barrier(device, cmd);
+        };
+        pass(Pass::Temporal, 0, PING, 0);
+        mark("temporal");
+        let iterations = settings.atrous_iterations;
+        pass(
+            Pass::Variance,
+            PING,
+            if iterations == 0 { cur } else { PONG },
+            0,
+        );
+        mark("variance");
+        let mut src = PONG;
+        for i in 0..iterations {
+            let dst = match i {
+                0 => cur,
+                _ if src == PING => PONG,
+                _ => PING,
+            };
+            pass(Pass::Atrous, src, dst, dmath::atrous_step(i));
+            src = dst;
+        }
+        if iterations > 0 {
+            final_index = src;
+            mark("atrous");
+        }
+    }
+    // The composite writes the storage image; the blit's barrier waits for it.
+    let push = DenoisePush {
+        src: final_index,
+        dst: cur,
+        ..base
+    };
+    denoiser.dispatch(cmd, Pass::Composite, &push, extent);
+    mark("composite");
+}
+
 /// Transition the storage image to GENERAL (the layout storage images need) before the
-/// compute shader writes it.
+/// composite pass writes it.
 fn record_to_general(device: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image) {
     // Old layout UNDEFINED: we overwrite every pixel, so last frame's contents may be
     // discarded. The previous frame's blit/copy *read* this image, and we are about to
@@ -1139,6 +1365,10 @@ pub struct LevelInstance {
     pub metallic: Option<f32>,
     /// Replace the material's emission (linear RGB, may exceed 1). `None` = keep.
     pub emissive: Option<lg_math::Vec3>,
+    /// Stable identity across frames (e.g. the ECS entity's bits), 0 = none. Keyed
+    /// pieces that move (edited live) get correct motion vectors, so the denoiser
+    /// follows them; see [`crate::DynamicInstance::key`].
+    pub key: u64,
 }
 
 impl LevelInstance {
@@ -1152,6 +1382,7 @@ impl LevelInstance {
             roughness: None,
             metallic: None,
             emissive: None,
+            key: 0,
         }
     }
 }

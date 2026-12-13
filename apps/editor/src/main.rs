@@ -65,10 +65,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use lg_command::{ChangeEvent, ScenePaths};
+use lg_ecs::Entity;
 use lg_ecs::World;
 use lg_engine::{
-    Environment, FrameInput, GatheredLight, LightKind, MaterialOverride, MoveConfig, StaticMesh,
-    gather_lights,
+    Environment, FrameInput, GatheredLight, LightKind, MaterialOverride, MoveConfig,
+    RenderSettings, StaticMesh, gather_lights,
 };
 use lg_math::{Transform, Vec2, Vec3};
 use lg_platform::{
@@ -116,6 +117,9 @@ struct Editor {
     play_camera: Option<lg_engine::CameraSnapshot>,
     /// The play session holds the mouse.
     play_captured: bool,
+    /// Play started or stopped since the last rendered frame: a camera cut for the
+    /// denoiser (`FrameParams::reset_history`).
+    camera_cut: bool,
     /// The fly camera holds (locks) the mouse.
     fly_captured: bool,
     title: String,
@@ -164,6 +168,7 @@ impl Editor {
             light_gather: LightGather::default(),
             play_camera: None,
             play_captured: false,
+            camera_cut: false,
             fly_captured: false,
             title: String::new(),
             start: now,
@@ -213,6 +218,8 @@ impl Editor {
     /// Enter or leave play mode.
     fn toggle_play(&mut self, window: &Window) {
         let Some(doc) = &mut self.doc else { return };
+        // The view switches between the fly camera and the player's: a cut.
+        self.camera_cut = true;
         if doc.is_playing() {
             doc.stop_play();
             self.play_camera = None;
@@ -410,6 +417,8 @@ impl App for Editor {
         // Movement tuning is editable in the editor too (as a resource; play mode copies
         // it into the game).
         world.insert_resource(MoveConfig::default());
+        // Denoiser + debug views (View menu, `set_resource "RenderSettings"`).
+        world.insert_resource(RenderSettings::default());
         let spawned = lg_game::spawn_level(&mut world, &level)?;
         lg_command::identity::ensure_ids(&mut world);
         log::info!("Loaded {}: {spawned} entit(y/ies)", level_path.display());
@@ -633,10 +642,13 @@ impl App for Editor {
             window.set_title(&title);
             self.title = title;
         }
+        renderer.set_denoise_settings(&denoise_settings(doc.world()));
         let ppp = self.egui_ctx.pixels_per_point();
+        let cut = std::mem::take(&mut self.camera_cut) | self.ui.take_camera_cut();
         renderer.render_frame(&FrameParams {
             time: running.as_secs_f32(),
             viewport: viewport_pixels(self.ui.viewport.rect, ppp),
+            reset_history: cut,
             ..FrameParams::new(view.transform, view.fov_y)
         })?;
         Ok(AppControl::Continue)
@@ -772,8 +784,8 @@ fn gather_level_instances(
     warned: &mut HashSet<String>,
 ) {
     out.clear();
-    for (transform, mesh, color) in
-        world.query_ref::<(&Transform, &StaticMesh, Option<&MaterialOverride>)>()
+    for (entity, transform, mesh, color) in
+        world.query_ref::<(Entity, &Transform, &StaticMesh, Option<&MaterialOverride>)>()
     {
         match library.index_of(&mesh.mesh) {
             Some(index) => out.push(LevelInstance {
@@ -781,6 +793,9 @@ fn gather_level_instances(
                 roughness: color.and_then(|c| c.roughness),
                 metallic: color.and_then(|c| c.metallic),
                 emissive: color.and_then(|c| c.emissive),
+                // Stable across frames: a piece dragged with the gizmo gets motion
+                // vectors, so its lighting is not smeared (0 = no key, hence + 1).
+                key: entity.to_bits().wrapping_add(1),
                 ..LevelInstance::new(index, *transform)
             }),
             // A mesh of a library missing on this machine: known, silently not drawn.
@@ -850,6 +865,21 @@ impl LightGather {
                 shadow_samples: env.shadow_samples,
             },
         );
+    }
+}
+
+/// The world's [`RenderSettings`] as the renderer's denoiser settings (same mapping as
+/// the client's).
+fn denoise_settings(world: &World) -> lg_render::DenoiseSettings {
+    let s = world
+        .resource::<RenderSettings>()
+        .copied()
+        .unwrap_or_default();
+    lg_render::DenoiseSettings {
+        enabled: s.denoiser,
+        atrous_iterations: s.atrous_iterations,
+        temporal_alpha: s.temporal_alpha,
+        debug_view: lg_render::DebugView::from_name(s.debug_view.name()).unwrap_or_default(),
     }
 }
 

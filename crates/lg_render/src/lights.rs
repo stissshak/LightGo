@@ -229,6 +229,12 @@ impl LightingState {
         self.environment = *environment;
     }
 
+    /// The exposure (a multiplier before tonemapping, which the denoiser's composite
+    /// pass applies).
+    pub fn exposure(&self) -> f32 {
+        self.environment.exposure.max(0.0)
+    }
+
     /// The header and light array for one frame. `frame` seeds the soft-shadow noise.
     pub fn encode(&self, frame: u32, out: &mut Vec<GpuLight>) -> GpuLightingHeader {
         out.clear();

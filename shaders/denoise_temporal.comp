@@ -1,0 +1,170 @@
+// Denoiser pass 1: temporal accumulation (SVGF, Schied et al. 2017, section 4.1).
+//
+// One sample per pixel per frame is noisy, but the *same surface* was visible last frame
+// too, with an independent sample (the soft-shadow noise changes every frame). So average
+// over time: find where this pixel's surface was on screen last frame (motion vector),
+// fetch the history there, and blend: history = mix(history, new, alpha).
+//
+// The danger is using history that belongs to a *different* surface (something was in
+// front last frame, the camera revealed a new area...): that leaves trails ("ghosting").
+// Every history texel is therefore checked against last frame's G-buffer: same object,
+// same depth (within the local slope), similar normal. Rejected texels are left out of
+// the bilinear blend; if none survives, the pixel starts over (history length 1).
+//
+// Outputs:
+// - filter_img[dst]: the accumulated demodulated diffuse (variance added by the next pass)
+// - hist_moments[cur]: running E[l] and E[l^2] of the diffuse luminance (for variance)
+// - hist_specular[cur]: accumulated specular (temporal only, see below) + history length
+#version 460
+
+#define DENOISE_SET 0
+#include "gbuffer.glsl"
+#include "denoise_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Must match denoise/math.rs.
+const float HISTORY_DEPTH_RELATIVE = 0.02;
+const float HISTORY_DEPTH_GRADIENT = 2.0;
+const float HISTORY_NORMAL_COS = 0.8;
+const float SPECULAR_GLOSSY_ALPHA = 0.5;
+
+// Is last frame's texel the same surface as this pixel? (CPU copy: `tap_consistent`.)
+bool tap_consistent(float expected_depth, float prev_depth, float slope, vec3 n, vec3 prev_n,
+                    uint id, uint prev_id) {
+    if (prev_depth <= 0.0 || id != prev_id) {
+        return false;
+    }
+    float tolerance = HISTORY_DEPTH_RELATIVE * expected_depth + HISTORY_DEPTH_GRADIENT * slope;
+    return abs(expected_depth - prev_depth) <= tolerance && dot(n, prev_n) >= HISTORY_NORMAL_COS;
+}
+
+// Accumulators of the reprojected history.
+vec3 h_diffuse = vec3(0.0);
+vec3 h_specular = vec3(0.0);
+vec2 h_moments = vec2(0.0);
+float h_length = 0.0;
+float h_weight = 0.0;
+
+void add_tap(ivec2 q, float w, float expected_depth, float slope, vec3 n, uint id) {
+    uint prev = 1u - pc.cur;
+    if (w <= 0.0 || !inside(q)) {
+        return;
+    }
+    uvec2 dn = imageLoad(gb_depth_normal[prev], q).xy;
+    uint prev_id = imageLoad(gb_object[prev], q).x;
+    if (!tap_consistent(expected_depth, decode_depth(dn), slope, n, decode_normal(dn), id,
+                        prev_id)) {
+        return;
+    }
+    vec4 spec = imageLoad(hist_specular[prev], q);
+    h_diffuse += w * imageLoad(filter_img[prev], q).rgb;
+    h_specular += w * spec.rgb;
+    h_moments += w * imageLoad(hist_moments[prev], q).xy;
+    h_length += w * spec.a;
+    h_weight += w;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (!inside(p)) {
+        return;
+    }
+    uint cur = pc.cur;
+    uvec2 dn = imageLoad(gb_depth_normal[cur], p).xy;
+    float z = decode_depth(dn);
+    if (z <= 0.0) {
+        // Sky: nothing to denoise (its color is in lit_base). Clear, so no neighbor or
+        // next frame ever reads stale values from here.
+        imageStore(filter_img[pc.dst], p, vec4(0.0));
+        imageStore(hist_moments[cur], p, vec4(0.0));
+        imageStore(hist_specular[cur], p, vec4(0.0));
+        return;
+    }
+    vec3 n = decode_normal(dn);
+    uint id = imageLoad(gb_object[cur], p).x;
+    vec4 motion = imageLoad(gb_motion, p);
+    vec3 diffuse = imageLoad(lit_diffuse, p).rgb;
+    vec3 specular = imageLoad(lit_specular, p).rgb;
+    float slope = depth_slope(p, z);
+
+    if ((pc.flags & FLAG_RESET) == 0u) {
+        // Where this pixel's center was last frame, in pixel units (centers at +0.5).
+        vec2 pos = vec2(p) + 0.5 + motion.xy;
+        // Bilinear footprint: the four texel centers around pos, weighted by closeness
+        // (CPU copy: `bilinear_taps`). Not a hardware-filtered fetch: each tap must be
+        // validated on its own first.
+        vec2 b = pos - 0.5;
+        ivec2 base = ivec2(floor(b));
+        vec2 f = b - vec2(base);
+        add_tap(base, (1.0 - f.x) * (1.0 - f.y), motion.z, slope, n, id);
+        add_tap(base + ivec2(1, 0), f.x * (1.0 - f.y), motion.z, slope, n, id);
+        add_tap(base + ivec2(0, 1), (1.0 - f.x) * f.y, motion.z, slope, n, id);
+        add_tap(base + ivec2(1, 1), f.x * f.y, motion.z, slope, n, id);
+        if (h_weight < 0.01) {
+            // All four rejected (e.g. thin geometry seen at an angle): SVGF's fallback,
+            // any consistent texel of the 3x3 block around the nearest one.
+            h_diffuse = vec3(0.0);
+            h_specular = vec3(0.0);
+            h_moments = vec2(0.0);
+            h_length = 0.0;
+            h_weight = 0.0;
+            ivec2 c = ivec2(floor(pos));
+            for (int y = -1; y <= 1; ++y) {
+                for (int x = -1; x <= 1; ++x) {
+                    add_tap(c + ivec2(x, y), 1.0, motion.z, slope, n, id);
+                }
+            }
+        }
+    }
+
+    bool valid = h_weight > 0.0;
+    float len = 1.0;
+    if (valid) {
+        h_diffuse /= h_weight;
+        h_specular /= h_weight;
+        h_moments /= h_weight;
+        len = min(floor(h_length / h_weight + 0.5) + 1.0, pc.max_history);
+    }
+
+    // Diffuse: exponential moving average; the plain average while the history is short
+    // (CPU copy: `history_alpha`). Fresh pixels take this frame only.
+    float alpha = valid ? max(pc.temporal_alpha, 1.0 / len) : 1.0;
+    float alpha_m = valid ? max(pc.moments_alpha, 1.0 / len) : 1.0;
+    vec3 out_diffuse = mix(h_diffuse, diffuse, alpha);
+    float l = luminance(diffuse);
+    vec2 out_moments = mix(h_moments, vec2(l, l * l), alpha_m);
+
+    // Specular: temporal accumulation only (no a-trous; see docs/learn/14). A highlight
+    // moves with the *view*, not with the surface, so on smooth surfaces surface motion
+    // vectors fetch the wrong history: keep less of it there (higher alpha) and clamp it
+    // to what this pixel's neighborhood shows now (mean +- k sigma), which rejects a stale
+    // highlight. Rough surfaces behave like diffuse: long history, loose clamp.
+    float roughness = imageLoad(gb_albedo, p).a;
+    float t = smoothstep(0.15, 0.5, roughness);
+    vec3 mean = vec3(0.0);
+    vec3 mean_sq = vec3(0.0);
+    float count = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 q = p + ivec2(x, y);
+            if (inside(q)) {
+                vec3 s = imageLoad(lit_specular, q).rgb;
+                mean += s;
+                mean_sq += s * s;
+                count += 1.0;
+            }
+        }
+    }
+    mean /= count;
+    vec3 sigma = sqrt(max(mean_sq / count - mean * mean, vec3(0.0)));
+    float k = 1.0 + 2.0 * t;  // CPU copy: `specular_clamp_sigma`
+    vec3 clamped = clamp(h_specular, mean - k * sigma, mean + k * sigma);
+    float alpha_s = SPECULAR_GLOSSY_ALPHA + (pc.temporal_alpha - SPECULAR_GLOSSY_ALPHA) * t;
+    alpha_s = valid ? max(max(alpha_s, pc.temporal_alpha), 1.0 / len) : 1.0;
+    vec3 out_specular = mix(clamped, specular, alpha_s);
+
+    imageStore(filter_img[pc.dst], p, vec4(out_diffuse, 0.0));
+    imageStore(hist_moments[cur], p, vec4(out_moments, 0.0, 0.0));
+    imageStore(hist_specular[cur], p, vec4(out_specular, len));
+}

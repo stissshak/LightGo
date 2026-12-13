@@ -125,7 +125,13 @@ impl Device {
         let mut ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
         let mut rt_pipeline =
             vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true);
+        // Vulkan 1.0 features: index an *array* of storage images with a value that is the
+        // same for the whole dispatch (the denoiser picks "this frame's" or "last frame's"
+        // copy of an image with a push constant, see `denoise/pass.rs`).
+        let core =
+            vk::PhysicalDeviceFeatures::default().shader_storage_image_array_dynamic_indexing(true);
         let mut features = vk::PhysicalDeviceFeatures2::default()
+            .features(core)
             .push_next(&mut v12)
             .push_next(&mut v13)
             .push_next(&mut accel)
@@ -284,7 +290,7 @@ fn evaluate(
     let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
     let mut ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
     let mut rt_pipeline = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
-    {
+    let core = {
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut v12)
             .push_next(&mut v13)
@@ -293,8 +299,13 @@ fn evaluate(
             .push_next(&mut rt_pipeline);
         // SAFETY: every struct in the chain is valid and lives until after this call.
         unsafe { ash_instance.get_physical_device_features2(pd, &mut features) };
-    }
+        features.features
+    };
     let checks = [
+        (
+            core.shader_storage_image_array_dynamic_indexing,
+            "shaderStorageImageArrayDynamicIndexing",
+        ),
         (v13.dynamic_rendering, "dynamicRendering"),
         (v13.synchronization2, "synchronization2"),
         (v12.buffer_device_address, "bufferDeviceAddress"),

@@ -1,0 +1,93 @@
+// Denoiser pass 3: one iteration of the edge-avoiding a-trous wavelet filter (Dammertz et
+// al. 2010, as used by SVGF section 4.3). Run 4-5 times with step 1, 2, 4, 8, 16.
+//
+// A 5x5 blur whose taps are `step_size` pixels apart ("a trous" = "with holes"): five
+// iterations cover a 125-pixel-wide area for 5 x 25 taps. Each tap's weight is the B3
+// spline kernel times three *edge-stopping* functions, so the blur stays on one surface
+// and does not wash out real lighting detail:
+// - normal: pow(max(0, n_p . n_q), phi_normal): creases and other objects' faces stop it;
+// - depth: exp(-|z_p - z_q| / (phi_depth * slope * distance)): steps in depth stop it,
+//   smooth slopes do not;
+// - luminance: exp(-|l_p - l_q| / (phi_luminance * sigma_p)): differences larger than the
+//   remaining noise (sigma = sqrt(variance), blurred 3x3) are real edges.
+// The variance is filtered along (with squared weights), so each wider iteration sees a
+// smaller sigma and becomes more careful.
+#version 460
+
+#define DENOISE_SET 0
+#include "gbuffer.glsl"
+#include "denoise_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// B3 spline [1 4 6 4 1] / 16, scaled so the center is 1 (CPU copy: `ATROUS_KERNEL`).
+const float KERNEL[3] = float[3](1.0, 2.0 / 3.0, 1.0 / 6.0);
+
+// The center's variance blurred with a 3x3 Gaussian: one pixel's variance estimate is
+// itself noisy, and a noisy sigma would make the luminance weight flicker.
+float blurred_variance(ivec2 p) {
+    const float g[2] = float[2](0.25, 0.125);
+    float sum = 0.0;
+    float sum_w = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 q = p + ivec2(x, y);
+            if (inside(q)) {
+                float w = g[abs(x)] * g[abs(y)];
+                sum += w * imageLoad(filter_img[pc.src], q).a;
+                sum_w += w;
+            }
+        }
+    }
+    return sum / sum_w;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (!inside(p)) {
+        return;
+    }
+    uvec2 dn = imageLoad(gb_depth_normal[pc.cur], p).xy;
+    float z = decode_depth(dn);
+    vec4 center = imageLoad(filter_img[pc.src], p);
+    if (z <= 0.0) {
+        imageStore(filter_img[pc.dst], p, center);
+        return;
+    }
+    vec3 n = decode_normal(dn);
+    float slope = 0.01 * z;
+    float variance = center.a;
+    float l = luminance(center.rgb);
+    int step_size = int(pc.step_size);
+
+    vec3 sum_color = center.rgb;
+    float sum_variance = center.a;
+    float sum_w = 1.0;
+    for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x) {
+            if (x == 0 && y == 0) {
+                continue;
+            }
+            ivec2 q = p + ivec2(x, y) * step_size;
+            if (!inside(q)) {
+                continue;
+            }
+            uvec2 qdn = imageLoad(gb_depth_normal[pc.cur], q).xy;
+            float zq = decode_depth(qdn);
+            if (zq <= 0.0) {
+                continue;
+            }
+            vec4 c = imageLoad(filter_img[pc.src], q);
+            float offset = length(vec2(x, y)) * float(step_size);
+            float w_normal = 1.0;
+            float e = depth_exponent(z, zq, slope, offset, pc.phi_depth)
+                    + luminance_exponent(l, luminance(c.rgb), variance, pc.phi_luminance);
+            float w = KERNEL[abs(x)] * KERNEL[abs(y)] * w_normal * exp(-e);
+            sum_color += w * c.rgb;
+            sum_variance += w * w * c.a;
+            sum_w += w;
+        }
+    }
+    imageStore(filter_img[pc.dst], p,
+               vec4(sum_color / sum_w, sum_variance / (sum_w * sum_w)));
+}

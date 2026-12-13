@@ -37,10 +37,12 @@ impl EffectMeshes {
         if effect.transform.scale.min_element() <= 0.0 || !effect.transform.scale.is_finite() {
             return;
         }
+        // Unkeyed (key 0): effects have no stable id across frames (rockets are not
+        // numbered on the wire). The renderer then treats them as static; their pixels
+        // simply restart the denoiser's history while they move (no smearing).
         out.push(DynamicInstance {
-            mesh: self.cube,
-            transform: effect.transform,
             color_tint: Some(tint),
+            ..DynamicInstance::new(self.cube, effect.transform)
         });
     }
 }

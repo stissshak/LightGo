@@ -39,16 +39,20 @@ impl PlayerMeshes {
     }
 
     /// Append the two instances (body, visor) of one player at `transform` (feet + yaw).
-    pub fn push(&self, out: &mut Vec<DynamicInstance>, transform: Transform, tint: Vec4) {
+    /// `id` identifies the player across frames (any number unique among the players
+    /// drawn): the renderer keys the instances by it to compute motion vectors, so the
+    /// denoiser follows the moving body instead of smearing it.
+    pub fn push(&self, out: &mut Vec<DynamicInstance>, transform: Transform, tint: Vec4, id: u64) {
+        // Two keys per player (body, visor); never 0 (0 = "no identity").
+        let key = (id + 1) << 1;
         out.push(DynamicInstance {
-            mesh: self.body,
-            transform,
             color_tint: Some(tint),
+            key,
+            ..DynamicInstance::new(self.body, transform)
         });
         out.push(DynamicInstance {
-            mesh: self.visor,
-            transform,
-            color_tint: None,
+            key: key | 1,
+            ..DynamicInstance::new(self.visor, transform)
         });
     }
 }

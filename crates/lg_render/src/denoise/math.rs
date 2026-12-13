@@ -1,0 +1,650 @@
+//! CPU copies of the denoiser's per-pixel math (the GLSL lives in `shaders/denoise_*.comp`
+//! and `shaders/gbuffer.glsl`). The renderer does not call most of these on the CPU: like
+//! `pbr.rs`, they exist so the formulas can be *tested* (GLSL has no unit tests). Keep the
+//! two in sync: same names, same constants.
+//!
+//! See `docs/learn/14-denoising.md` for the why behind every function here.
+
+use lg_math::{Mat4, Quat, Transform, Vec2, Vec3, Vec4, camera};
+
+// ---- G-buffer encodings ---------------------------------------------------------------
+
+/// Octahedral encoding of a unit vector into two numbers in `[-1, 1]` (Cigolle et al.
+/// 2014, "A Survey of Efficient Representations for Independent Unit Vectors").
+///
+/// Why: a normal has only two degrees of freedom (it is a point on a sphere), so storing
+/// three floats wastes a third of the memory, and the denoiser reads the normal of 25
+/// neighbors per pixel per filter pass: bytes are time. The octahedral map projects the
+/// sphere onto an octahedron (|x| + |y| + |z| = 1), then unfolds the lower half over the
+/// upper one into a square. Unlike spherical angles it has no singularity at the poles
+/// and spreads precision evenly, so 2 x 16 bits give an error below 0.05 degrees.
+#[must_use]
+pub fn oct_encode(n: Vec3) -> Vec2 {
+    let l1 = n.x.abs() + n.y.abs() + n.z.abs();
+    let p = Vec2::new(n.x, n.y) / l1.max(1e-20);
+    if n.z >= 0.0 {
+        p
+    } else {
+        // Fold the lower hemisphere over the diagonals.
+        (Vec2::ONE - Vec2::new(p.y.abs(), p.x.abs())) * sign_not_zero(p)
+    }
+}
+
+/// Inverse of [`oct_encode`] (returns a unit vector).
+#[must_use]
+pub fn oct_decode(e: Vec2) -> Vec3 {
+    let z = 1.0 - e.x.abs() - e.y.abs();
+    let mut xy = e;
+    if z < 0.0 {
+        xy = (Vec2::ONE - Vec2::new(e.y.abs(), e.x.abs())) * sign_not_zero(e);
+    }
+    Vec3::new(xy.x, xy.y, z).normalize()
+}
+
+/// `±1` per component, never 0 (so a vector on an axis still folds correctly).
+fn sign_not_zero(v: Vec2) -> Vec2 {
+    Vec2::new(
+        if v.x >= 0.0 { 1.0 } else { -1.0 },
+        if v.y >= 0.0 { 1.0 } else { -1.0 },
+    )
+}
+
+/// GLSL `packSnorm2x16`: two numbers in `[-1, 1]` as 16-bit signed integers, x in the
+/// low half. How the G-buffer stores the octahedral normal in one `u32`.
+#[must_use]
+pub fn pack_snorm_2x16(v: Vec2) -> u32 {
+    let q = |f: f32| (f.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16;
+    u32::from(q(v.x)) | (u32::from(q(v.y)) << 16)
+}
+
+/// GLSL `unpackSnorm2x16`.
+#[must_use]
+pub fn unpack_snorm_2x16(p: u32) -> Vec2 {
+    let f = |h: u16| (f32::from(h as i16) / 32767.0).clamp(-1.0, 1.0);
+    Vec2::new(f(p as u16), f((p >> 16) as u16))
+}
+
+/// A unit normal as the G-buffer stores it (`pack_normal` in `gbuffer.glsl`).
+#[must_use]
+pub fn pack_normal(n: Vec3) -> u32 {
+    pack_snorm_2x16(oct_encode(n))
+}
+
+/// Inverse of [`pack_normal`].
+#[must_use]
+pub fn unpack_normal(p: u32) -> Vec3 {
+    oct_decode(unpack_snorm_2x16(p))
+}
+
+// ---- Cameras and reprojection ---------------------------------------------------------
+
+/// The projection matrix the renderer uses (Vulkan conventions: depth 0..1, +y down in
+/// NDC). Near/far only shape the matrix: ray tracing has no depth buffer to quantize.
+#[must_use]
+pub fn projection(fov_y: f32, aspect: f32) -> Mat4 {
+    camera::rh::proj::vulkan::perspective(fov_y, aspect, Z_NEAR, Z_FAR)
+}
+
+/// Near and far planes of [`projection`] (meters).
+pub const Z_NEAR: f32 = 0.05;
+pub const Z_FAR: f32 = 1000.0;
+
+/// The camera's world -> camera matrix (scale ignored, like the renderer).
+#[must_use]
+pub fn view_matrix(camera: &Transform) -> Mat4 {
+    camera_to_world(camera).inverse()
+}
+
+/// The camera's own placement, camera -> world (rotation + translation only).
+#[must_use]
+pub fn camera_to_world(camera: &Transform) -> Mat4 {
+    Mat4::from_rotation_translation(normalize_or_identity(camera.rotation), camera.translation)
+}
+
+fn normalize_or_identity(q: Quat) -> Quat {
+    let len = q.length();
+    if len.is_finite() && len > 1e-6 {
+        q / len
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// World -> clip space of a camera: `projection * view`. Kept from one frame to the next
+/// as the *previous* view-projection, which is how a pixel finds where its surface was on
+/// screen last frame.
+#[must_use]
+pub fn view_projection(camera: &Transform, fov_y: f32, aspect: f32) -> Mat4 {
+    projection(fov_y, aspect) * view_matrix(camera)
+}
+
+/// Where a world-space point lands on a `size`-pixel screen for `view_proj`: pixel
+/// coordinates (continuous, `(0.5, 0.5)` = center of the top-left pixel) and the linear
+/// view depth (meters along the view axis, = clip w). `None` behind the camera.
+#[must_use]
+pub fn project_to_pixel(view_proj: Mat4, world: Vec3, size: Vec2) -> Option<(Vec2, f32)> {
+    let clip = view_proj * world.extend(1.0);
+    if clip.w <= 1e-6 {
+        return None;
+    }
+    let ndc = Vec2::new(clip.x, clip.y) / clip.w;
+    Some(((ndc * 0.5 + 0.5) * size, clip.w))
+}
+
+/// The world-space direction of the camera ray through the *center* of `pixel`, exactly
+/// as `rt_scene.comp` builds it from the inverse matrices.
+#[must_use]
+pub fn pixel_ray(inv_view: Mat4, inv_proj: Mat4, pixel: Vec2, size: Vec2) -> Vec3 {
+    let ndc = (pixel + 0.5) / size * 2.0 - 1.0;
+    let target = inv_proj * Vec4::new(ndc.x, ndc.y, 1.0, 1.0);
+    let cam_dir = (target.truncate() / target.w).normalize();
+    (inv_view * cam_dir.extend(0.0)).truncate().normalize()
+}
+
+/// The screen-space motion vector of a surface point (`gb_motion.xy`): where its pixel
+/// center was last frame minus where it is now, in pixels.
+///
+/// - `world`: the point now (world space).
+/// - `prev_from_world`: the point's object moved back to last frame: `prev_model *
+///   model⁻¹` (identity for static geometry, see [`prev_from_current`]).
+/// - `prev_view_proj`: last frame's camera.
+///
+/// Also returns the depth the point had last frame (`gb_motion.z`), which the temporal
+/// pass compares with the previous depth buffer to detect disocclusion. `None` if the
+/// point was behind the previous camera (no history possible).
+#[must_use]
+pub fn motion_vector(
+    prev_view_proj: Mat4,
+    prev_from_world: Mat4,
+    world: Vec3,
+    pixel: Vec2,
+    size: Vec2,
+) -> Option<(Vec2, f32)> {
+    let prev_world = prev_from_world.transform_point3(world);
+    let (prev_pixel, prev_depth) = project_to_pixel(prev_view_proj, prev_world, size)?;
+    Some((prev_pixel - (pixel + 0.5), prev_depth))
+}
+
+/// The matrix taking a point of an object *now* to where the same point of the object
+/// was last frame: `prev * current⁻¹`. Identity when it did not move. A degenerate
+/// current matrix (zero scale) has no inverse: identity (= treat as static).
+#[must_use]
+pub fn prev_from_current(prev: Mat4, current: Mat4) -> Mat4 {
+    let det = current.determinant();
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return Mat4::IDENTITY;
+    }
+    prev * current.inverse()
+}
+
+// ---- Temporal accumulation --------------------------------------------------------------
+
+/// The four texels a bilinear fetch at continuous pixel position `pos` (pixel centers at
+/// `+0.5`) blends, and their weights (sum 1). Order: (0,0), (1,0), (0,1), (1,1).
+#[must_use]
+pub fn bilinear_taps(pos: Vec2) -> ([[i32; 2]; 4], [f32; 4]) {
+    let p = pos - 0.5;
+    let base = p.floor();
+    let f = p - base;
+    let (x, y) = (base.x as i32, base.y as i32);
+    (
+        [[x, y], [x + 1, y], [x, y + 1], [x + 1, y + 1]],
+        [
+            (1.0 - f.x) * (1.0 - f.y),
+            f.x * (1.0 - f.y),
+            (1.0 - f.x) * f.y,
+            f.x * f.y,
+        ],
+    )
+}
+
+/// Relative depth slack of the history test (2% of the depth), on top of the gradient
+/// term: covers float rounding and the half-precision `gb_motion.z`.
+pub const HISTORY_DEPTH_RELATIVE: f32 = 0.02;
+/// How many "pixels of depth slope" a history tap may differ by: a tap is up to one pixel
+/// away from the exact reprojected position, and on a surface seen at a grazing angle
+/// depth changes a lot from one pixel to the next.
+pub const HISTORY_DEPTH_GRADIENT: f32 = 2.0;
+/// Smallest cosine between the normal now and the history tap's (about 37 degrees).
+pub const HISTORY_NORMAL_COS: f32 = 0.8;
+
+/// Is the previous frame's texel the same surface as this pixel? (`tap_consistent` in
+/// `denoise_temporal.comp`). Disocclusion detection: if something else was visible there
+/// last frame (another object, a wall that was in front, the sky), its history must not
+/// leak into this pixel.
+///
+/// - `expected_depth`: the depth this pixel's point had last frame ([`motion_vector`]).
+/// - `prev_depth`: the depth stored in the previous depth buffer at the tap (0 = sky).
+/// - `depth_slope`: how much depth changes per pixel here (`|dz/dx| + |dz/dy|`).
+/// - normals (unit) and object ids (mesh index + 1; 0 = sky) now and at the tap.
+#[must_use]
+pub fn tap_consistent(
+    expected_depth: f32,
+    prev_depth: f32,
+    depth_slope: f32,
+    normal: Vec3,
+    prev_normal: Vec3,
+    id: u32,
+    prev_id: u32,
+) -> bool {
+    if prev_depth <= 0.0 || id != prev_id {
+        return false;
+    }
+    let tolerance = HISTORY_DEPTH_RELATIVE * expected_depth + HISTORY_DEPTH_GRADIENT * depth_slope;
+    (expected_depth - prev_depth).abs() <= tolerance
+        && normal.dot(prev_normal) >= HISTORY_NORMAL_COS
+}
+
+/// How much of *this* frame goes into the running average (`mix(history, new, alpha)`).
+///
+/// An exponential moving average with a fixed `alpha` forgets old frames at a steady rate
+/// but starts badly: after a disocclusion, frame 1 would be weighted only `alpha`
+/// against garbage. So for the first frames of a history we take the plain average of
+/// all frames so far (`1 / length`), then settle at `alpha`. `length` counts this frame.
+#[must_use]
+pub fn history_alpha(length: f32, temporal_alpha: f32) -> f32 {
+    temporal_alpha.max(1.0 / length.max(1.0))
+}
+
+/// Blend factor of the *specular* history: smooth surfaces keep less history (their
+/// highlights move with the view, which our surface motion vectors do not follow), rough
+/// ones as much as diffuse. Never below the diffuse rule.
+#[must_use]
+pub fn specular_alpha(roughness: f32, length: f32, temporal_alpha: f32) -> f32 {
+    let t = smoothstep(0.15, 0.5, roughness);
+    let alpha = SPECULAR_GLOSSY_ALPHA + (temporal_alpha - SPECULAR_GLOSSY_ALPHA) * t;
+    history_alpha(length, alpha.max(temporal_alpha))
+}
+
+/// Specular history blend factor for mirror-like surfaces (roughness <= 0.15).
+pub const SPECULAR_GLOSSY_ALPHA: f32 = 0.5;
+
+/// How many standard deviations of the 3x3 neighborhood the specular history may lie
+/// from the neighborhood mean before it is clamped (glossy -> rough).
+#[must_use]
+pub fn specular_clamp_sigma(roughness: f32) -> f32 {
+    1.0 + 2.0 * smoothstep(0.15, 0.5, roughness)
+}
+
+/// GLSL `smoothstep`.
+#[must_use]
+pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Variance of a signal from its first two moments: `E[x²] - E[x]²` (never negative:
+/// rounding can make the difference slightly negative).
+#[must_use]
+pub fn variance_from_moments(m1: f32, m2: f32) -> f32 {
+    (m2 - m1 * m1).max(0.0)
+}
+
+/// Below this history length the temporal moments are too few to trust: the variance is
+/// estimated spatially (7x7 neighborhood) instead, as in SVGF.
+pub const MIN_HISTORY_FOR_TEMPORAL_VARIANCE: f32 = 4.0;
+
+// ---- The à-trous wavelet filter ---------------------------------------------------------
+
+/// One dimension of the 5-tap B3-spline kernel `[1, 4, 6, 4, 1] / 16`, scaled so the
+/// center is 1 (`h[|offset|]`). The 2D weight of tap `(x, y)` is `h[|x|] * h[|y|]`.
+pub const ATROUS_KERNEL: [f32; 3] = [1.0, 2.0 / 3.0, 1.0 / 6.0];
+
+/// Spatial (kernel) weight of tap `(dx, dy)`, `dx, dy` in `-2..=2`.
+#[must_use]
+pub fn atrous_kernel_weight(dx: i32, dy: i32) -> f32 {
+    ATROUS_KERNEL[dx.unsigned_abs() as usize] * ATROUS_KERNEL[dy.unsigned_abs() as usize]
+}
+
+/// Distance in pixels between taps in iteration `i` (0-based): 1, 2, 4, 8, 16. "À trous"
+/// (French: "with holes"): the same 5x5 kernel spread wider each time, so five passes of
+/// 25 taps cover a 125-pixel-wide footprint (instead of one pass of 15625 taps).
+#[must_use]
+pub fn atrous_step(iteration: u32) -> u32 {
+    1 << iteration.min(15)
+}
+
+/// Width in pixels of the footprint `iterations` passes cover together.
+#[must_use]
+pub fn atrous_footprint(iterations: u32) -> u32 {
+    (0..iterations).map(|i| 4 * atrous_step(i)).sum::<u32>() + 1
+}
+
+/// Exponent of the normal weight (`phiNormal` in SVGF): high = only nearly parallel
+/// normals blend.
+pub const PHI_NORMAL: f32 = 64.0;
+/// Scale of the luminance weight (`phiColor`): how many standard deviations of the noise
+/// two pixels may differ by and still blend.
+pub const PHI_LUMINANCE: f32 = 4.0;
+/// Scale of the depth weight (`phiDepth`), in units of "expected depth change".
+pub const PHI_DEPTH: f32 = 1.0;
+
+/// Edge-stopping on normals: `max(0, n_p . n_q)^phi`. 1 for parallel normals, falls off
+/// quickly: a crease between two faces stops the blur.
+#[must_use]
+pub fn normal_weight(n_p: Vec3, n_q: Vec3, phi: f32) -> f32 {
+    n_p.dot(n_q).max(0.0).powf(phi)
+}
+
+/// Edge-stopping on depth, as an exponent (the caller adds the exponents and calls `exp`
+/// once): `|z_p - z_q| / (phi * |gradient . offset|)`. `depth_slope` is the change of depth
+/// per pixel at `p`, `offset_px` the distance to `q` in pixels: a smooth slanted floor has
+/// a large slope, so far taps on it are expected to differ, but a step (an object edge)
+/// differs far more than the slope predicts.
+#[must_use]
+pub fn depth_exponent(z_p: f32, z_q: f32, depth_slope: f32, offset_px: f32, phi: f32) -> f32 {
+    let expected = phi * depth_slope * offset_px;
+    (z_p - z_q).abs() / expected.max(1e-6 * z_p.max(1e-3))
+}
+
+/// Edge-stopping on the noisy signal itself, as an exponent: `|l_p - l_q| / (phi * σ)`
+/// with `σ` = standard deviation of the noise at `p`. Where the estimate is noisy (large
+/// variance) bright and dark neighbors blend; once it has converged (small variance) a real
+/// lighting edge (shadow boundary) keeps its sharpness.
+#[must_use]
+pub fn luminance_exponent(l_p: f32, l_q: f32, variance: f32, phi: f32) -> f32 {
+    (l_p - l_q).abs() / (phi * variance.max(0.0).sqrt() + 1e-6)
+}
+
+/// All three edge-stopping functions together, as one weight in `[0, 1]`.
+#[must_use]
+pub fn edge_weight(normal_w: f32, depth_exponent: f32, luminance_exponent: f32) -> f32 {
+    normal_w * (-depth_exponent.max(0.0) - luminance_exponent.max(0.0)).exp()
+}
+
+/// Variance after a weighted average: averaging `k` independent samples with weights
+/// `w_i` gives variance `Σ w_i² var_i / (Σ w_i)²`. The à-trous pass propagates it this
+/// way, so later (wider) passes know how much noise is left.
+#[must_use]
+pub fn filtered_variance(weights: &[f32], variances: &[f32]) -> f32 {
+    let sum_w: f32 = weights.iter().sum();
+    let sum: f32 = weights.iter().zip(variances).map(|(w, v)| w * w * v).sum();
+    sum / (sum_w * sum_w).max(1e-12)
+}
+
+/// Rec. 709 luminance of linear RGB (the shaders' `luminance`).
+#[must_use]
+pub fn luminance(c: Vec3) -> f32 {
+    c.dot(Vec3::new(0.2126, 0.7152, 0.0722))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f32, b: f32, eps: f32) -> bool {
+        (a - b).abs() <= eps
+    }
+
+    #[test]
+    fn octahedral_normals_round_trip() {
+        // Axes, diagonals, both hemispheres, and a spread of random-ish directions.
+        let mut dirs = vec![
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+            Vec3::ONE.normalize(),
+            Vec3::new(1.0, -1.0, -1.0).normalize(),
+        ];
+        for i in 0..200 {
+            let a = i as f32 * 2.399_963; // golden angle
+            let z = 1.0 - 2.0 * (i as f32 + 0.5) / 200.0;
+            let r = (1.0 - z * z).sqrt();
+            dirs.push(Vec3::new(r * a.cos(), r * a.sin(), z));
+        }
+        for n in dirs {
+            let e = oct_encode(n);
+            assert!(e.x.abs() <= 1.0 && e.y.abs() <= 1.0, "{n} -> {e}");
+            let back = oct_decode(e);
+            assert!(back.dot(n) > 0.999_999, "float: {n} -> {back}");
+            // Through the 2 x 16-bit G-buffer encoding: error under 0.05 degrees.
+            let packed = unpack_normal(pack_normal(n));
+            let angle_deg = packed.dot(n).clamp(-1.0, 1.0).acos().to_degrees();
+            assert!(angle_deg < 0.05, "{n} -> {packed}: {angle_deg} degrees");
+        }
+    }
+
+    #[test]
+    fn snorm_packing_matches_glsl() {
+        assert_eq!(pack_snorm_2x16(Vec2::new(1.0, -1.0)), 0x8001_7fff);
+        assert_eq!(pack_snorm_2x16(Vec2::ZERO), 0);
+        assert_eq!(unpack_snorm_2x16(0x8001_7fff), Vec2::new(1.0, -1.0));
+        // -32768 also decodes to -1 (GLSL clamps it).
+        assert_eq!(unpack_snorm_2x16(0x8000_8000), Vec2::new(-1.0, -1.0));
+    }
+
+    fn cam(pos: Vec3, yaw_deg: f32, pitch_deg: f32) -> Transform {
+        Transform {
+            translation: pos,
+            rotation: Quat::from_rotation_y(yaw_deg.to_radians())
+                * Quat::from_rotation_x(pitch_deg.to_radians()),
+            scale: Vec3::ONE,
+        }
+    }
+
+    #[test]
+    fn projection_inverts_the_shaders_pixel_rays() {
+        // The shader shoots rays through pixel centers with the inverse matrices; projecting
+        // a point on such a ray with the forward view-projection must land on that center.
+        let size = Vec2::new(1280.0, 720.0);
+        let camera = cam(Vec3::new(1.0, 1.7, 4.0), 30.0, -10.0);
+        let fov = 70f32.to_radians();
+        let proj = projection(fov, size.x / size.y);
+        let vp = view_projection(&camera, fov, size.x / size.y);
+        for pixel in [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(639.0, 359.0),
+            Vec2::new(1279.0, 100.0),
+        ] {
+            let dir = pixel_ray(camera_to_world(&camera), proj.inverse(), pixel, size);
+            let t = 7.5;
+            let point = camera.translation + dir * t;
+            let (px, depth) = project_to_pixel(vp, point, size).unwrap();
+            assert!(px.distance(pixel + 0.5) < 1e-2, "{pixel} -> {px}");
+            // Linear view depth = distance along the view axis (camera -Z).
+            let forward = camera.rotation * Vec3::NEG_Z;
+            assert!(close(depth, t * dir.dot(forward), 1e-3));
+        }
+        // Behind the camera: no pixel.
+        let behind = camera.translation - (camera.rotation * Vec3::NEG_Z);
+        assert!(project_to_pixel(vp, behind, size).is_none());
+    }
+
+    #[test]
+    fn static_scene_with_a_still_camera_has_zero_motion() {
+        let size = Vec2::new(800.0, 600.0);
+        let camera = cam(Vec3::new(0.0, 2.0, 0.0), -40.0, -5.0);
+        let vp = view_projection(&camera, 1.2, size.x / size.y);
+        let pixel = Vec2::new(321.0, 123.0);
+        let dir = pixel_ray(
+            camera_to_world(&camera),
+            projection(1.2, size.x / size.y).inverse(),
+            pixel,
+            size,
+        );
+        let world = camera.translation + dir * 12.0;
+        let (motion, prev_depth) = motion_vector(vp, Mat4::IDENTITY, world, pixel, size).unwrap();
+        assert!(motion.length() < 1e-2, "{motion}");
+        assert!(prev_depth > 0.0);
+    }
+
+    #[test]
+    fn camera_strafe_moves_near_points_more_than_far_ones() {
+        // Strafing right by 10 cm: the scene slides left on screen, near points more
+        // (parallax). The motion vector points to where the point *was*: to the right.
+        let size = Vec2::new(1280.0, 720.0);
+        let aspect = size.x / size.y;
+        let now = cam(Vec3::new(0.1, 1.5, 0.0), 0.0, 0.0);
+        let before = cam(Vec3::new(0.0, 1.5, 0.0), 0.0, 0.0);
+        let prev_vp = view_projection(&before, 1.2, aspect);
+        let inv_proj = projection(1.2, aspect).inverse();
+        let pixel = Vec2::new(640.0, 360.0);
+        let dir = pixel_ray(camera_to_world(&now), inv_proj, pixel, size);
+        let near = motion_vector(
+            prev_vp,
+            Mat4::IDENTITY,
+            now.translation + dir * 2.0,
+            pixel,
+            size,
+        )
+        .unwrap()
+        .0;
+        let far = motion_vector(
+            prev_vp,
+            Mat4::IDENTITY,
+            now.translation + dir * 20.0,
+            pixel,
+            size,
+        )
+        .unwrap()
+        .0;
+        assert!(near.x > 0.0 && far.x > 0.0, "{near} {far}");
+        assert!(near.x > 5.0 * far.x, "parallax: {near} vs {far}");
+        assert!(near.y.abs() < 1e-3);
+    }
+
+    #[test]
+    fn moving_objects_use_their_previous_transform() {
+        // A box moved +1 m in x since last frame, camera still: a point on it maps back
+        // to where it was, 1 m to the left.
+        let size = Vec2::new(1000.0, 1000.0);
+        let camera = cam(Vec3::new(0.0, 0.0, 10.0), 0.0, 0.0);
+        let vp = view_projection(&camera, 90f32.to_radians(), 1.0);
+        let prev_model = Mat4::from_translation(Vec3::new(-1.0, 0.0, 0.0));
+        let model = Mat4::IDENTITY;
+        let back = prev_from_current(prev_model, model);
+        let world = Vec3::new(0.0, 0.0, 0.0); // center of screen
+        let (px, _) = project_to_pixel(vp, world, size).unwrap();
+        let pixel = px - 0.5;
+        let (motion, depth) = motion_vector(vp, back, world, pixel, size).unwrap();
+        // 1 m at 10 m distance with a 90 degree FOV over 1000 px: 1/10 * 500 px = 50 px.
+        assert!(close(motion.x, -50.0, 0.05), "{motion}");
+        assert!(close(depth, 10.0, 1e-3));
+        // Static instance, or a degenerate current matrix: identity.
+        assert_eq!(prev_from_current(model, model), Mat4::IDENTITY);
+        assert_eq!(
+            prev_from_current(model, Mat4::from_scale(Vec3::ZERO)),
+            Mat4::IDENTITY
+        );
+    }
+
+    #[test]
+    fn bilinear_taps_and_weights() {
+        // Exactly on a pixel center: one tap with weight 1.
+        let (taps, w) = bilinear_taps(Vec2::new(10.5, 20.5));
+        assert_eq!(taps[0], [10, 20]);
+        assert_eq!(w, [1.0, 0.0, 0.0, 0.0]);
+        // Halfway between four centers: a quarter each.
+        let (taps, w) = bilinear_taps(Vec2::new(11.0, 21.0));
+        assert_eq!(taps, [[10, 20], [11, 20], [10, 21], [11, 21]]);
+        assert_eq!(w, [0.25; 4]);
+        let (_, w) = bilinear_taps(Vec2::new(3.2, 7.9));
+        assert!(close(w.iter().sum::<f32>(), 1.0, 1e-6));
+    }
+
+    #[test]
+    fn history_rejects_other_surfaces() {
+        let n = Vec3::Y;
+        // Same surface: accepted.
+        assert!(tap_consistent(10.0, 10.05, 0.01, n, n, 3, 3));
+        // Another object, or the sky, under the tap: rejected.
+        assert!(!tap_consistent(10.0, 10.0, 0.01, n, n, 3, 4));
+        assert!(!tap_consistent(10.0, 0.0, 0.01, n, n, 0, 0));
+        // A wall 1 m in front (disocclusion): rejected.
+        assert!(!tap_consistent(10.0, 9.0, 0.01, n, n, 3, 3));
+        // ...unless the surface is so slanted that depth changes by meters per pixel.
+        assert!(tap_consistent(10.0, 9.0, 0.6, n, n, 3, 3));
+        // A crease: normals 90 degrees apart.
+        assert!(!tap_consistent(10.0, 10.0, 0.01, n, Vec3::X, 3, 3));
+    }
+
+    #[test]
+    fn alpha_starts_as_a_plain_average_then_settles() {
+        assert_eq!(history_alpha(1.0, 0.1), 1.0); // fresh: this frame only
+        assert_eq!(history_alpha(2.0, 0.1), 0.5);
+        assert_eq!(history_alpha(4.0, 0.1), 0.25);
+        assert_eq!(history_alpha(30.0, 0.1), 0.1); // settled
+        // Specular: mirrors keep little history, rough surfaces as much as diffuse.
+        assert_eq!(specular_alpha(0.05, 30.0, 0.1), SPECULAR_GLOSSY_ALPHA);
+        assert_eq!(specular_alpha(0.9, 30.0, 0.1), 0.1);
+        assert!(specular_alpha(0.3, 30.0, 0.1) > 0.1);
+        assert_eq!(specular_alpha(0.9, 2.0, 0.1), 0.5);
+        assert!(specular_clamp_sigma(0.0) < specular_clamp_sigma(1.0));
+    }
+
+    #[test]
+    fn variance_from_moments_is_never_negative() {
+        // Samples 0 and 1 half the time: mean 0.5, E[x²] 0.5, variance 0.25.
+        assert!(close(variance_from_moments(0.5, 0.5), 0.25, 1e-6));
+        assert_eq!(variance_from_moments(1.0, 0.999_999), 0.0);
+    }
+
+    #[test]
+    fn atrous_kernel_is_the_b3_spline() {
+        // Normalized over the 5x5 footprint, the weights are [1 4 6 4 1]/16 squared.
+        let total: f32 = (-2..=2)
+            .flat_map(|y| (-2..=2).map(move |x| atrous_kernel_weight(x, y)))
+            .sum();
+        let one_d = [1.0, 4.0, 6.0, 4.0, 1.0].map(|v: f32| v / 16.0);
+        for y in -2..=2i32 {
+            for x in -2..=2i32 {
+                let expected = one_d[(x + 2) as usize] * one_d[(y + 2) as usize];
+                let w = atrous_kernel_weight(x, y) / total;
+                assert!(close(w, expected, 1e-6), "({x},{y}): {w} vs {expected}");
+            }
+        }
+        assert_eq!(atrous_kernel_weight(0, 0), 1.0);
+        assert_eq!(atrous_kernel_weight(-2, 1), atrous_kernel_weight(2, -1));
+        // Steps double; each pass reaches 2 * step on each side, so five passes cover
+        // 2 * 2 * (1 + 2 + 4 + 8 + 16) + 1 = 125 pixels across.
+        assert_eq!(
+            (0..5).map(atrous_step).collect::<Vec<_>>(),
+            [1, 2, 4, 8, 16]
+        );
+        assert_eq!(atrous_footprint(5), 125);
+        assert_eq!(atrous_footprint(1), 5);
+    }
+
+    #[test]
+    fn edge_stopping_functions_behave() {
+        // Normals: parallel 1, perpendicular 0, a few degrees apart still high, a 30
+        // degree crease nearly 0.
+        assert_eq!(normal_weight(Vec3::Y, Vec3::Y, PHI_NORMAL), 1.0);
+        assert_eq!(normal_weight(Vec3::Y, Vec3::X, PHI_NORMAL), 0.0);
+        let tilt = |deg: f32| Quat::from_rotation_z(deg.to_radians()) * Vec3::Y;
+        assert!(normal_weight(Vec3::Y, tilt(3.0), PHI_NORMAL) > 0.9);
+        assert!(normal_weight(Vec3::Y, tilt(30.0), PHI_NORMAL) < 1e-3);
+
+        // Depth: along a slanted plane the difference matches the slope (weight e^-1 at
+        // most); across an object edge it is far larger (weight ~0).
+        let slope = 0.05;
+        let along = depth_exponent(10.0, 10.0 + 2.0 * slope, slope, 2.0, PHI_DEPTH);
+        assert!(along <= 1.0 + 1e-4, "{along}");
+        let edge = depth_exponent(10.0, 12.0, slope, 2.0, PHI_DEPTH);
+        assert!(edge > 15.0, "{edge}");
+
+        // Luminance: with high variance (noisy) a 0-vs-1 difference blends; once the
+        // variance is small, the same difference is a real edge and stops the blur.
+        let noisy = luminance_exponent(0.0, 1.0, 0.25, PHI_LUMINANCE);
+        let converged = luminance_exponent(0.0, 1.0, 0.0001, PHI_LUMINANCE);
+        assert!(edge_weight(1.0, 0.0, noisy) > 0.5);
+        assert!(edge_weight(1.0, 0.0, converged) < 1e-6);
+        // Identical pixels: weight 1.
+        assert_eq!(
+            edge_weight(1.0, 0.0, luminance_exponent(0.3, 0.3, 0.01, 4.0)),
+            1.0
+        );
+    }
+
+    #[test]
+    fn filtering_reduces_variance() {
+        // Averaging 4 equal-weight samples of variance 1: variance 1/4.
+        assert!(close(filtered_variance(&[1.0; 4], &[1.0; 4]), 0.25, 1e-6));
+        // One sample: unchanged.
+        assert!(close(filtered_variance(&[0.7], &[2.0]), 2.0, 1e-6));
+        assert!(close(luminance(Vec3::ONE), 1.0, 1e-6));
+    }
+}
