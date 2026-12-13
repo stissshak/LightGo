@@ -119,7 +119,14 @@ fn docs(attrs: &[Attribute]) -> Option<String> {
                 .to_owned()
         })
         .collect();
-    let text = lines.join("\n").trim().to_owned();
+    // Un-wrap: lines of one paragraph are joined with spaces (source comments are
+    // hard-wrapped at ~90 columns; tools re-wrap anyway); blank lines separate paragraphs.
+    let text = lines
+        .split(|l| l.trim().is_empty())
+        .map(|para| para.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" "))
+        .filter(|para| !para.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     (!text.is_empty()).then_some(text)
 }
 

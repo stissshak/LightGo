@@ -62,15 +62,20 @@ impl History {
         }
     }
 
-    /// Parse a JSON command, run it, and return the JSON reply: the response, or
-    /// `{"error": {"kind", "message"}}`. The one-call entry point for text front-ends
-    /// (the CLI example, an MCP server).
-    pub fn execute_json(&mut self, world: &mut World, text: &str) -> serde_json::Value {
+    /// Parse a JSON command, run it, and return the JSON reply (pretty-printed): the
+    /// response, or `{"error": {"kind", "message"}}`. The one-call entry point for text
+    /// front-ends (the CLI example, an MCP server).
+    ///
+    /// Returns text rather than a `serde_json::Value` on purpose: `serde_json::Value`
+    /// sorts object keys alphabetically, while serializing the response directly keeps
+    /// declaration order (`translation, rotation, scale`; `x, y, z`).
+    pub fn execute_json(&mut self, world: &mut World, text: &str) -> String {
         let result = Command::from_json(text).and_then(|cmd| self.execute(world, &cmd));
-        match result {
-            Ok(response) => serde_json::to_value(&response).unwrap_or_default(),
-            Err(e) => e.to_json(),
-        }
+        let json = match result {
+            Ok(response) => serde_json::to_string_pretty(&response),
+            Err(e) => serde_json::to_string_pretty(&e),
+        };
+        json.unwrap_or_default()
     }
 
     /// Revert the last step.

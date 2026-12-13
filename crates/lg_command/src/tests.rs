@@ -610,10 +610,11 @@ fn error_messages_guide_the_caller() {
     );
 
     // JSON form of an error.
-    let j = h.execute_json(&mut w, r#"{"op": "get_entity", "entity": 99}"#);
+    let parse = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
+    let j = parse(h.execute_json(&mut w, r#"{"op": "get_entity", "entity": 99}"#));
     assert_eq!(j["error"]["kind"], "entity_not_found");
     assert_eq!(j["error"]["message"], "no entity with id 99");
-    let j = h.execute_json(&mut w, "not json");
+    let j = parse(h.execute_json(&mut w, "not json"));
     assert_eq!(j["error"]["kind"], "invalid_command");
 }
 
