@@ -13,6 +13,7 @@ rust-version = "1.87"
 lg_core = { path = "crates/lg_core" }
 lg_math = { path = "crates/lg_math" }
 lg_ecs = { path = "crates/lg_ecs" }
+lg_engine = { path = "crates/lg_engine" }
 lg_platform = { path = "crates/lg_platform" }
 lg_render = { path = "crates/lg_render" }
 
