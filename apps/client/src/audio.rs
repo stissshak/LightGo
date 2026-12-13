@@ -73,6 +73,7 @@ impl GameAudio {
                     Some(MovementSound::Land) => (Sfx::Land, 0.6),
                     None => return,
                 };
+                log::debug!("sound: {sfx:?}");
                 self.bank.play_2d(&mut self.audio, sfx, volume);
             }
             // Dead, connecting, ...: start fresh when we move again.
@@ -81,6 +82,8 @@ impl GameAudio {
     }
 
     fn play_event(&mut self, s: GameSound) {
+        // `RUST_LOG=client::audio=debug` lists every sound event.
+        log::debug!("sound: {s:?}");
         let (a, b) = (&mut self.audio, &self.bank);
         match s {
             GameSound::OwnShot { weapon } => b.play_2d(a, shot_sfx(weapon), 0.55),
