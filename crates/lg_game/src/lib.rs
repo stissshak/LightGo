@@ -54,7 +54,9 @@ pub mod spawn;
 
 pub use bot::{AimBot, BotConfig};
 pub use client::{NetSession, NetStatus, OwnView};
-pub use client_combat::{ClientCombat, ClientCombatStats, ExplosionView, ProjectileView, Tracer};
+pub use client_combat::{
+    ClientCombat, ClientCombatStats, ExplosionView, GameSound, ProjectileView, Tracer,
+};
 pub use combat::{Combat, CombatStats, Fighter};
 pub use hud::{CombatHud, DamageTaken, HitMarker, KillFeedEntry};
 pub use level::{

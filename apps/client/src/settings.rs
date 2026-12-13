@@ -1,13 +1,20 @@
 //! Player settings that outlive a session: the graphics options a player chooses
-//! (anti-aliasing, render scale, sharpening; see `docs/learn/15-anti-aliasing-and-upscaling.md`).
+//! (anti-aliasing, render scale, sharpening; see `docs/learn/15-anti-aliasing-and-upscaling.md`)
+//! and the sound volumes ([`audio_volumes`], `docs/learn/17-audio.md`).
 //!
 //! Stored like the editor's settings (`apps/editor/src/settings.rs`): a small JSON file
 //! in the user's config folder, `client_settings.json` (`lg_core::config` has the
 //! per-OS folders), or wherever `LIGHTGO_CLIENT_SETTINGS` points.
 //!
 //! ```json
-//! { "graphics": { "aa": "taa", "render_scale": 0.67, "sharpen": 0.5 } }
+//! {
+//!   "graphics": { "aa": "taa", "render_scale": 0.67, "sharpen": 0.5 },
+//!   "audio": { "master": 0.8, "sfx": 1.0 }
+//! }
 //! ```
+//!
+//! Each section is written without touching the others (saving the graphics keeps the
+//! `audio` section the player typed in, and any section a newer version added).
 //!
 //! How values flow: file -> `RenderSettings` resource at startup -> environment variables
 //! (`LIGHTGO_QUALITY`, `LIGHTGO_AA`, `LIGHTGO_RENDER_SCALE`, `LIGHTGO_SHARPEN`) override for
@@ -132,7 +139,18 @@ impl Graphics {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, self.to_json())
+        // Replace only our section of what is there (see the module docs).
+        let mut file: Value = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let ours: Value = serde_json::from_str(&self.to_json()).unwrap_or(Value::Null);
+        file["graphics"] = ours["graphics"].clone();
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(&file).unwrap_or_default(),
+        )
     }
 
     /// One line for logs and the HUD, e.g. `TAA 67% + CAS 0.5 (Performance)`.
@@ -158,6 +176,29 @@ impl Graphics {
 #[must_use]
 pub fn settings_path() -> Option<PathBuf> {
     lg_core::config::user_config_file(FILE_NAME, PATH_ENV)
+}
+
+/// The sound volumes in the settings file's `audio` section (`master`, `sfx`: 0..1);
+/// missing or invalid values are the defaults, out-of-range ones are clamped.
+#[must_use]
+pub fn audio_volumes_from_json(text: &str) -> lg_audio::Volumes {
+    let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let d = lg_audio::Volumes::default();
+    let get = |key: &str, default: f32| v["audio"][key].as_f64().map_or(default, |x| x as f32);
+    lg_audio::Volumes {
+        master: get("master", d.master),
+        sfx: get("sfx", d.sfx),
+    }
+    .clamped()
+}
+
+/// The saved sound volumes (defaults without a settings file). Read-only for now: the
+/// player edits the file (there is no in-game volume menu yet).
+#[must_use]
+pub fn audio_volumes() -> lg_audio::Volumes {
+    settings_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map_or_else(lg_audio::Volumes::default, |t| audio_volumes_from_json(&t))
 }
 
 /// Render scales F6 cycles through (native, then about 70%, 45% and 25% of the pixels).
@@ -234,6 +275,27 @@ mod tests {
             Graphics::load_from(&dir.join("missing.json")),
             Graphics::default()
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn audio_section_reads_and_survives_graphics_saves() {
+        let v = audio_volumes_from_json(r#"{"audio": {"master": 0.3, "sfx": 7}}"#);
+        assert_eq!(v.master, 0.3);
+        assert_eq!(v.sfx, 1.0, "clamped");
+        assert_eq!(
+            audio_volumes_from_json("nope"),
+            lg_audio::Volumes::default()
+        );
+
+        let dir = std::env::temp_dir().join(format!("lg_client_audio_{}", std::process::id()));
+        let path = dir.join(FILE_NAME);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"audio": {"master": 0.25, "sfx": 0.5}}"#).unwrap();
+        Graphics::default().save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(audio_volumes_from_json(&text).master, 0.25, "{text}");
+        assert_eq!(Graphics::from_json(&text), Graphics::default());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -461,6 +461,12 @@ impl NetSession {
             .explosions(self.last_now.unwrap_or_else(Instant::now))
     }
 
+    /// Sounds since the last call (shots, explosions, hits, ...): see
+    /// [`GameSound`](crate::client_combat::GameSound).
+    pub fn drain_sounds(&mut self) -> Vec<crate::client_combat::GameSound> {
+        self.combat.drain_sounds()
+    }
+
     #[must_use]
     pub fn combat(&self) -> &ClientCombat {
         &self.combat

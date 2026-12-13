@@ -395,6 +395,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "lg_assets",
+ "lg_audio",
  "lg_command",
  "lg_core",
  "lg_ecs",
