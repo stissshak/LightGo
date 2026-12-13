@@ -240,7 +240,7 @@ pub fn affects_weapons(kind: &PickupKind) -> bool {
 /// it doesn't depend on when you picked it up and costs no extra state).
 #[must_use]
 pub fn decay_overheal(health: u8, tick: lg_core::Tick, tick_hz: u32) -> u8 {
-    if health > MAX_HEALTH && tick.0 % tick_hz.max(1) == 0 {
+    if health > MAX_HEALTH && tick.0.is_multiple_of(tick_hz.max(1)) {
         health - 1
     } else {
         health
