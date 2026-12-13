@@ -20,6 +20,8 @@ pub const DENOISE_VARIANCE_COMP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/denoise_variance.comp.spv"));
 pub const DENOISE_ATROUS_COMP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/denoise_atrous.comp.spv"));
+pub const DENOISE_GRADIENT_COMP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/denoise_gradient.comp.spv"));
 pub const DENOISE_COMPOSITE_COMP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/denoise_composite.comp.spv"));
 /// SPIR-V of the anti-aliasing / upscaling / sharpening passes (`shaders/post_*.comp`,
@@ -71,6 +73,7 @@ mod tests {
             DENOISE_VARIANCE_COMP,
             DENOISE_ATROUS_COMP,
             DENOISE_COMPOSITE_COMP,
+            DENOISE_GRADIENT_COMP,
             POST_TAA_COMP,
             POST_FXAA_COMP,
             POST_SMAA_EDGES_COMP,

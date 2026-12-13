@@ -86,6 +86,8 @@ pub struct DenoisePush {
 
 /// `flags` bit: ignore all history this frame.
 pub const FLAG_RESET: u32 = 1;
+/// `flags` bit (temporal pass): `src` holds the reconstructed A-SVGF gradient image.
+pub const FLAG_GRADIENT: u32 = 2;
 
 impl DenoisePush {
     pub const SIZE: u32 = 64;
@@ -121,6 +123,8 @@ pub enum Pass {
     Variance = 1,
     Atrous = 2,
     Composite = 3,
+    /// A-SVGF: one à-trous pass over the temporal gradient image (one texel per stratum).
+    Gradient = 4,
 }
 
 /// Every image of the G-buffer and the denoiser, sized like the swapchain.
@@ -270,7 +274,7 @@ pub struct Denoiser {
     pub set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     /// Indexed by [`Pass`].
-    pipelines: [vk::Pipeline; 4],
+    pipelines: [vk::Pipeline; 5],
     pool: vk::DescriptorPool,
     /// The one set (written by [`Denoiser::write_set`]).
     pub set: vk::DescriptorSet,
@@ -288,7 +292,7 @@ impl Denoiser {
             device: d.clone(),
             set_layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 4],
+            pipelines: [vk::Pipeline::null(); 5],
             pool: vk::DescriptorPool::null(),
             set: vk::DescriptorSet::null(),
         };
@@ -342,6 +346,7 @@ impl Denoiser {
             (shader::DENOISE_VARIANCE_COMP, "denoise_variance.comp"),
             (shader::DENOISE_ATROUS_COMP, "denoise_atrous.comp"),
             (shader::DENOISE_COMPOSITE_COMP, "denoise_composite.comp"),
+            (shader::DENOISE_GRADIENT_COMP, "denoise_gradient.comp"),
         ];
         for (i, (spirv, name)) in shaders.into_iter().enumerate() {
             let module = shader::create_module(d, spirv, name)?;

@@ -20,6 +20,9 @@ layout(push_constant) uniform DenoisePush {
 } pc;
 
 const uint FLAG_RESET = 1u;
+// Temporal pass: an A-SVGF gradient image (one texel per 3x3 stratum) is in
+// filter_img[pc.src]; use it to cut the history where the lighting changed.
+const uint FLAG_GRADIENT = 2u;
 
 bool inside(ivec2 q) {
     return q.x >= 0 && q.y >= 0 && q.x < int(pc.render_size.x) && q.y < int(pc.render_size.y);

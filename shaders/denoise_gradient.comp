@@ -1,0 +1,55 @@
+// A-SVGF gradient reconstruction: one à-trous pass over the *gradient image* (one texel
+// per 3x3 stratum, see gradient_pass() in rt_scene.comp). Each stratum has a single noisy
+// gradient sample, and many have none (sky, disocclusion): a few wide, cheap blur passes
+// turn that into a smooth, dense estimate. At a ninth of the pixels, three passes with
+// 3x3 taps cost about as much as a third of one full-resolution pass.
+//
+// The numerator (|delta|) and the denominator (max luminance) are filtered *separately*
+// and only divided in the temporal pass (denoise/math.rs `gradient_lambda`): a ratio of
+// averages is far less noisy than an average of ratios (one dark sample with a tiny
+// denominator would otherwise dominate its neighborhood).
+//
+// No edge-stopping (the paper uses SVGF's depth/normal/luminance weights here too):
+// lighting changes are smooth across most edges, and a little bleeding of "changed"
+// across an edge only means that pixel trusts its history less for a few frames.
+//
+// In: filter_img[pc.src], out: filter_img[pc.dst], step pc.step_size strata. Texel =
+// (sum |delta|, sum max, weight of valid samples, 0), each normalized by the weights.
+#version 460
+
+#define DENOISE_SET 0
+#include "gbuffer.glsl"
+#include "denoise_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void main() {
+    ivec2 s = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 strata = (ivec2(pc.render_size) + 2) / 3;
+    if (s.x >= strata.x || s.y >= strata.y) {
+        return;
+    }
+    int step = int(pc.step_size);
+    vec2 sum = vec2(0.0);
+    float valid = 0.0;
+    float total = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 q = s + ivec2(x, y) * step;
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, strata))) {
+                continue;
+            }
+            // [1/4, 1/2, 1/4] in each direction (CPU copy: `gradient_kernel`).
+            float w = (x == 0 ? 0.5 : 0.25) * (y == 0 ? 0.5 : 0.25);
+            vec4 g = imageLoad(filter_img[pc.src], q);
+            // g.z = how much real (valid) sample this texel holds: weigh by it, so the
+            // empty strata do not pull the estimate toward zero.
+            sum += w * g.z * g.xy;
+            valid += w * g.z;
+            total += w;
+        }
+    }
+    vec2 mean = valid > 0.0 ? sum / valid : vec2(0.0);
+    // Validity spreads too (a hole surrounded by samples becomes valid).
+    imageStore(filter_img[pc.dst], s, vec4(mean, valid / max(total, 1e-6), 0.0));
+}

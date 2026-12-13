@@ -132,6 +132,8 @@ layout(push_constant) uniform PushConstants {
     uint parity;          // which copy of the double-buffered G-buffer images to write
     float lod_bias;       // added to every texture LOD (negative with TAA: sharper)
     vec2 jitter;          // sub-pixel offset of the primary rays (TAA), render pixels
+    vec2 gradient_offset; // gradient pass: last frame's jitter - this frame's (pixels)
+    uint gradient_mode;   // 1: the A-SVGF temporal gradient pass (see gradient_pass())
 } pc;
 
 const float PI = 3.14159265358979;
@@ -195,8 +197,13 @@ float ign(vec2 pixel) {
 // Two well-spread numbers for (pixel, light), shifted every frame by the golden ratio
 // (the most irrational number: successive frames' offsets fill [0, 1) evenly, so a later
 // temporal denoiser sees different, well-distributed samples each frame).
+// Frames to go back from the current frame counter when picking the random numbers:
+// 0 normally; 1 while the temporal gradient pass re-shades a sample with *last* frame's
+// random numbers (see gradient_pass()).
+uint g_frame_back = 0u;
+
 vec2 shadow_base_sample(ivec2 pixel, uint light) {
-    float frame = float(light_info.y % 1024u);
+    float frame = float((light_info.y - g_frame_back) % 1024u);
     vec2 p = vec2(pixel) + vec2(float(light) * 5.588238, float(light) * 3.1415);
     vec2 u = vec2(ign(p), ign(p + vec2(47.0, 17.0)));
     return fract(u + frame * vec2(0.61803399, 0.75487767));
@@ -552,11 +559,95 @@ void direct_light(vec3 hit, vec3 g, vec3 v, Surface s, float cone_width, ivec2 p
     }
 }
 
+// --- A-SVGF temporal gradients (Schied et al. 2018; docs/learn/14 "Temporal gradients") ---
+//
+// SVGF's temporal accumulation trusts the history wherever the *surface* is the same as
+// last frame (same object, similar depth and normal). When only the *lighting* changes
+// (a shadow moves over a static wall: a player walks past a light), the surface tests
+// pass, the old lit/unlit value is kept, and the shadow lags behind its caster for
+// ~1/alpha frames. A-SVGF measures how much the lighting changed: re-shade a few pixels
+// *with the same random numbers as last frame* (so the noise cancels out) and compare
+// with last frame's value. Same sample, same light positions on the disk, same surface:
+// the only thing that can differ is the lighting itself.
+//
+// This pass runs *before* the main trace (so `lit_diffuse` still holds last frame's
+// noisy lighting), one invocation per 3x3 stratum, at one rotating pixel of it.
+// Simplification over the paper's forward projection: we take this frame's surface at
+// the chosen pixel and look *back* (motion vector) to the pixel that saw it last frame,
+// then shade our surface with *that* pixel's random numbers. Up to a sub-pixel position
+// difference it is the same sample. Output: filter_img[2] (PONG) at the stratum's
+// coordinates: (|new - old|, max(new, old), valid, 0) in luminance.
+
+// CPU copy and tests: denoise/math.rs `hash_u32`, `gradient_pixel`.
+uint hash_u32(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+ivec2 gradient_pixel(uvec2 stratum, uint frame) {
+    uint phase = hash_u32(stratum.x ^ (stratum.y * 0x9e3779b9u));
+    uint k = (phase + frame) % 9u;
+    return ivec2(stratum * 3u + uvec2(k % 3u, k / 3u));
+}
+
+const uint GRADIENT_OUT = 3u;  // filter_img index (PONG, free until the variance pass)
+
+void store_gradient(ivec2 stratum, vec4 value) {
+    imageStore(filter_img[GRADIENT_OUT], stratum, value);
+}
+
+// The gradient sample of this frame's surface at `pixel` (see above).
+void gradient_pass(ivec2 stratum, ivec2 pixel, vec3 hit, vec3 g, vec3 v, Surface s,
+                   float cone_width, InstanceData idata, int mesh) {
+    // Where was this point last frame (same as the motion vector, unjittered)?
+    vec4 h = vec4(hit, 1.0);
+    vec3 prev_hit = vec3(dot(idata.motion[0], h), dot(idata.motion[1], h),
+                         dot(idata.motion[2], h));
+    vec4 clip = pc.prev_view_proj * vec4(prev_hit, 1.0);
+    if (clip.w <= 1e-6) {
+        store_gradient(stratum, vec4(0.0));
+        return;
+    }
+    vec2 prev_pos = (clip.xy / clip.w * 0.5 + 0.5) * vec2(pc.render_size);
+    ivec2 pp = ivec2(floor(prev_pos));
+    uint prev = 1u - pc.parity;
+    // Last frame's pixel must have seen the same object (else: disocclusion, no gradient;
+    // the history test of the temporal pass handles that case anyway).
+    if (any(lessThan(pp, ivec2(0))) || any(greaterThanEqual(pp, ivec2(pc.render_size)))
+        || imageLoad(gb_object[prev], pp).x != uint(mesh) + 1u) {
+        store_gradient(stratum, vec4(0.0));
+        return;
+    }
+    float old_l = luminance(imageLoad(lit_diffuse, pp).rgb);
+    // Last frame's random numbers, of the pixel that shaded this point last frame.
+    g_frame_back = 1u;
+    vec3 diffuse, specular;
+    direct_light(hit, g, v, s, cone_width, pp, diffuse, specular);
+    g_frame_back = 0u;
+    float new_l = luminance(diffuse);
+    store_gradient(stratum, vec4(abs(new_l - old_l), max(new_l, old_l), 1.0, 0.0));
+}
+
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     // Not imageSize(): the editor shows the scene in a smaller viewport rectangle, and we
     // trace only that many pixels (into the image's top-left corner).
     ivec2 size = ivec2(pc.render_size);
+    // Gradient pass: one invocation per 3x3 stratum (dispatched at a third of the size).
+    ivec2 stratum = pixel;
+    if (pc.gradient_mode != 0u) {
+        pixel = gradient_pixel(uvec2(stratum), light_info.y);
+        if (pixel.x >= size.x || pixel.y >= size.y) {
+            if (stratum.x * 3 < size.x && stratum.y * 3 < size.y) {
+                store_gradient(stratum, vec4(0.0));
+            }
+            return;
+        }
+    }
     if (pixel.x >= size.x || pixel.y >= size.y) {
         return;
     }
@@ -565,6 +656,10 @@ void main() {
     // `inv_proj` is jittered: this "center" is really at pixel + 0.5 + pc.jitter of the
     // unjittered image (post/math.rs `jittered_projection`).
     vec2 ndc = (vec2(pixel) + 0.5) / vec2(size) * 2.0 - 1.0;
+    if (pc.gradient_mode != 0u) {
+        // Last frame's sample position of this pixel (TracePushConstants::gradient_offset).
+        ndc = (vec2(pixel) + 0.5 + pc.gradient_offset) / vec2(size) * 2.0 - 1.0;
+    }
     vec3 origin = (pc.inv_view * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
     vec4 target = pc.inv_proj * vec4(ndc, 1.0, 1.0);
     vec3 dir = normalize((pc.inv_view * vec4(normalize(target.xyz / target.w), 0.0)).xyz);
@@ -703,6 +798,10 @@ void main() {
 
         // --- Lighting ---
         vec3 hit = origin + t * dir;
+        if (pc.gradient_mode != 0u) {
+            gradient_pass(stratum, pixel, hit, g, v, s, cone_width, idata, mesh);
+            return;
+        }
         vec3 direct_diffuse, direct_specular;
         direct_light(hit, g, v, s, cone_width, pixel, direct_diffuse, direct_specular);
 
@@ -749,6 +848,10 @@ void main() {
         }
         imageStore(gb_motion, pixel, motion);
     } else {
+        if (pc.gradient_mode != 0u) {
+            store_gradient(stratum, vec4(0.0));  // sky: no lighting to compare
+            return;
+        }
         // Sky: only the base color; the G-buffer says "nothing here" (depth 0, id 0).
         imageStore(lit_diffuse, pixel, vec4(0.0));
         imageStore(lit_specular, pixel, vec4(0.0));

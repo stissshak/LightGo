@@ -28,6 +28,10 @@ pub struct RenderSettings {
     pub temporal_alpha: f32,
     /// What the viewport shows: the final image or an intermediate buffer.
     pub debug_view: DebugView,
+    /// A-SVGF temporal gradients: find where the lighting changed (shadows moving over
+    /// static surfaces, lights switched) and drop the denoiser's history there, so
+    /// moving shadows do not lag behind their caster. Costs ~0.2 ms at 1080p.
+    pub temporal_gradients: bool,
     /// Anti-aliasing: Off (sharpest, edges shimmer), Fxaa (cheap, soft), Smaa (sharp edges,
     /// single frame), Taa (smoothest and most stable, slight blur and ghosting in motion;
     /// also the upscaler when render_scale < 1).
@@ -49,6 +53,7 @@ impl Default for RenderSettings {
             atrous_iterations: 5,
             temporal_alpha: 0.1,
             debug_view: DebugView::Final,
+            temporal_gradients: true,
             ..Self::from_preset(QualityPreset::DEFAULT)
         }
     }
@@ -64,6 +69,7 @@ impl RenderSettings {
             atrous_iterations: 5,
             temporal_alpha: 0.1,
             debug_view: DebugView::Final,
+            temporal_gradients: true,
             aa,
             render_scale,
             sharpen,
@@ -216,11 +222,13 @@ pub enum DebugView {
     Normals,
     /// Linear depth (near = white).
     Depth,
+    /// A-SVGF temporal gradient (black = lighting unchanged, red/yellow = changed).
+    Gradient,
 }
 
 impl DebugView {
     /// Every view, in menu order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Final,
         Self::Noisy,
         Self::Lighting,
@@ -229,6 +237,7 @@ impl DebugView {
         Self::Variance,
         Self::Normals,
         Self::Depth,
+        Self::Gradient,
     ];
 
     /// Menu label.
@@ -243,6 +252,7 @@ impl DebugView {
             Self::Variance => "Variance",
             Self::Normals => "Normals",
             Self::Depth => "Depth",
+            Self::Gradient => "Temporal gradient",
         }
     }
 
@@ -259,6 +269,7 @@ impl DebugView {
             Self::Variance => "variance",
             Self::Normals => "normals",
             Self::Depth => "depth",
+            Self::Gradient => "gradient",
         }
     }
 

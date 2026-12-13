@@ -29,6 +29,9 @@ const float HISTORY_DEPTH_RELATIVE = 0.02;
 const float HISTORY_DEPTH_GRADIENT = 2.0;
 const float HISTORY_NORMAL_COS = 0.8;
 const float SPECULAR_GLOSSY_ALPHA = 0.5;
+// Must match denoise/math.rs and the composite's VIEW_GRADIENT.
+const float GRADIENT_MIN_LUMINANCE = 1e-3;
+const uint VIEW_GRADIENT = 8u;
 
 // Is last frame's texel the same surface as this pixel? (CPU copy: `tap_consistent`.)
 bool tap_consistent(float expected_depth, float prev_depth, float slope, vec3 n, vec3 prev_n,
@@ -130,8 +133,29 @@ void main() {
 
     // Diffuse: exponential moving average; the plain average while the history is short
     // (CPU copy: `history_alpha`). Fresh pixels take this frame only.
+    // A-SVGF: where the lighting itself changed (a moving shadow), the history test above
+    // passes (same surface) but the history is wrong. The temporal gradient λ (0 = same
+    // lighting, 1 = changed completely; rt_scene.comp gradient_pass(), reconstructed by
+    // denoise_gradient.comp) moves the blend toward the new frame and shortens the
+    // history, so the pixel stays responsive (1/len) for a few frames.
+    // CPU copies and tests: denoise/math.rs `gradient_lambda`, `gradient_temporal`.
+    float lambda = 0.0;
+    if ((pc.flags & FLAG_GRADIENT) != 0u) {
+        vec4 g = imageLoad(filter_img[pc.src], p / 3);
+        if (g.z > 0.0) {
+            lambda = clamp(g.x / max(g.y, GRADIENT_MIN_LUMINANCE), 0.0, 1.0);
+        }
+        len = max(len * (1.0 - lambda), 1.0);
+    }
     float alpha = valid ? max(pc.temporal_alpha, 1.0 / len) : 1.0;
     float alpha_m = valid ? max(pc.moments_alpha, 1.0 / len) : 1.0;
+    alpha = mix(alpha, 1.0, lambda);
+    alpha_m = mix(alpha_m, 1.0, lambda);
+    if (pc.debug_view == VIEW_GRADIENT) {
+        // The composite's "gradient" view reads λ from here (lit_base is only needed
+        // by the final image, which that view does not show).
+        imageStore(lit_base, p, vec4(lambda, 0.0, 0.0, 0.0));
+    }
     vec3 out_diffuse = mix(h_diffuse, diffuse, alpha);
     float l = luminance(diffuse);
     vec2 out_moments = mix(h_moments, vec2(l, l * l), alpha_m);
@@ -163,6 +187,7 @@ void main() {
     vec3 clamped = clamp(h_specular, mean - k * sigma, mean + k * sigma);
     float alpha_s = SPECULAR_GLOSSY_ALPHA + (pc.temporal_alpha - SPECULAR_GLOSSY_ALPHA) * t;
     alpha_s = valid ? max(max(alpha_s, pc.temporal_alpha), 1.0 / len) : 1.0;
+    alpha_s = mix(alpha_s, 1.0, lambda);
     vec3 out_specular = mix(clamped, specular, alpha_s);
 
     imageStore(filter_img[pc.dst], p, vec4(out_diffuse, 0.0));
