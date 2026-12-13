@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use ash::vk;
 use lg_assets::{MeshAsset, SceneAsset};
-use lg_math::{Mat4, Transform, Vec3, camera};
+use lg_math::{Mat4, Transform, Vec3, Vec4, camera};
 use raw_window_handle::HasDisplayHandle;
 
 use crate::dynamic::{
@@ -191,8 +191,9 @@ pub struct Renderer {
     frame_index: usize,
     /// Set when the swapchain no longer matches the window (resize, out of date...).
     needs_recreate: bool,
-    /// Where to save a screenshot of the next rendered frame, if requested.
-    screenshot_request: Option<PathBuf>,
+    /// Screenshots of the next rendered frame: files to write and callbacks to call.
+    /// All requests pending at that frame share one GPU readback.
+    screenshot_requests: Vec<ScreenshotTarget>,
     /// Blocking time since the last `take_wait_stats` (diagnostics only).
     wait_stats: WaitStats,
 }
@@ -258,7 +259,7 @@ impl Renderer {
             window_size: window.inner_size(),
             frame_index: 0,
             needs_recreate: true,
-            screenshot_request: None,
+            screenshot_requests: Vec::new(),
             wait_stats: WaitStats::default(),
         };
         renderer.recreate_swapchain()?;
@@ -300,7 +301,72 @@ impl Renderer {
     /// presented. On the rare surface that does not allow reading swapchain images it is
     /// the ray traced image alone (a warning is logged).
     pub fn request_screenshot(&mut self, path: impl Into<PathBuf>) {
-        self.screenshot_request = Some(path.into());
+        self.screenshot_requests
+            .push(ScreenshotTarget::File(path.into()));
+    }
+
+    /// Capture the next rendered frame as an in-memory PNG and pass it to `deliver`.
+    ///
+    /// Why a callback and not a return value: the picture does not exist yet. It is
+    /// rendered by the *next* [`Renderer::render_frame`], copied by the GPU into a
+    /// CPU-readable buffer, and only then encoded; `deliver` runs at the end of that call
+    /// (on the calling thread). The remote-control endpoint uses this to answer a
+    /// `screenshot` request a frame after it arrived (it moves the request's reply handle
+    /// into the closure).
+    ///
+    /// While the window is minimized no frame is rendered, so `deliver` waits. If the
+    /// renderer is dropped first, `deliver` is dropped without being called (a remote
+    /// reply handle then answers "dropped" by itself).
+    pub fn request_screenshot_png(
+        &mut self,
+        deliver: impl FnOnce(Result<Screenshot, String>) + Send + 'static,
+    ) {
+        self.screenshot_requests
+            .push(ScreenshotTarget::Callback(Box::new(deliver)));
+    }
+
+    /// Number of meshes of the loaded scene: valid [`LevelInstance::mesh`] values are
+    /// `0..scene_mesh_count()` (the order of `SceneAsset::meshes`).
+    #[must_use]
+    pub fn scene_mesh_count(&self) -> usize {
+        self.scene.meshes.len()
+    }
+
+    /// Replace the level's instances: from now on the level is drawn as `instances`
+    /// instead of the node list `load_scene` built. Call it every frame (or whenever the
+    /// level changes) to make the level follow game data, e.g. ECS entities that tools
+    /// move, recolor, spawn and delete.
+    ///
+    /// Cheap: it only rebuilds a CPU list (64 bytes per instance); the TLAS is rebuilt
+    /// every frame anyway, and the meshes' BLASes are reused as they are. That is why only
+    /// meshes uploaded by `load_scene` can be used: a new mesh would need a BLAS build.
+    ///
+    /// # Errors
+    /// If an instance names a mesh index the scene does not have (nothing is changed).
+    pub fn set_level_instances(&mut self, instances: &[LevelInstance]) -> Result<()> {
+        let count = self.scene.meshes.len();
+        if let Some(bad) = instances.iter().find(|i| i.mesh as usize >= count) {
+            anyhow::bail!(
+                "level instance uses mesh {} but the loaded scene has {count} mesh(es)",
+                bad.mesh
+            );
+        }
+        self.scene.instances.clear();
+        self.scene.instance_data.clear();
+        for inst in instances {
+            let mesh = &self.scene.meshes[inst.mesh as usize];
+            // Scene meshes come first in the mesh-info table: table index = mesh index.
+            self.scene.instances.push(accel::instance(
+                &mesh.blas,
+                inst.transform.to_matrix(),
+                inst.mesh,
+            ));
+            self.scene.instance_data.push(
+                inst.color_override
+                    .map_or(GpuInstanceData::UNTINTED, GpuInstanceData::with_override),
+            );
+        }
+        Ok(())
     }
 
     /// Return how long rendering was blocked (and on what) since the previous call, and
@@ -463,7 +529,7 @@ impl Renderer {
         } else {
             ShotSource::Storage
         };
-        let readback = match &self.screenshot_request {
+        let readback = match self.screenshot_requests.first() {
             Some(_) => {
                 if shot_source == ShotSource::Storage {
                     log::warn!(
@@ -598,7 +664,7 @@ impl Renderer {
             Err(err) => return Err(err).context("vkQueuePresentKHR failed"),
         }
 
-        if let (Some(readback), Some(path)) = (readback, self.screenshot_request.take()) {
+        if let Some(readback) = readback {
             // Rare one-off: simply block until this frame's GPU work is done.
             // SAFETY: the fence belongs to this device and was submitted above.
             unsafe { device.wait_for_fences(&[frame.in_flight], true, u64::MAX) }?;
@@ -609,14 +675,14 @@ impl Renderer {
                 ShotSource::Swapchain(format) => screenshot::swapchain_to_rgba8(pixels, format)?,
                 ShotSource::Storage => screenshot::rgba16f_to_srgb8(pixels),
             };
-            screenshot::save_png(&path, &rgba8, extent.width, extent.height)?;
-            log::info!(
-                "Screenshot saved to {} ({}x{})",
-                path.display(),
+            // `readback` is dropped at the end of this block; the fence wait proved the
+            // GPU is done with it.
+            deliver_screenshots(
+                std::mem::take(&mut self.screenshot_requests),
+                &rgba8,
                 extent.width,
-                extent.height
-            );
-            // `readback` is dropped here; the fence wait proved the GPU is done with it.
+                extent.height,
+            )?;
         }
 
         self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
@@ -672,7 +738,7 @@ impl Renderer {
         self.instance_list.extend_from_slice(&self.scene.instances);
         self.instance_data.clear();
         self.instance_data
-            .resize(self.scene.instances.len(), GpuInstanceData::UNTINTED);
+            .extend_from_slice(&self.scene.instance_data);
         // Dynamic meshes sit right after the scene's meshes in the mesh-info table.
         let table_base = u32::try_from(self.scene.mesh_infos.len())?;
         for inst in dynamic {
@@ -689,6 +755,7 @@ impl Renderer {
             ));
             self.instance_data.push(GpuInstanceData {
                 tint: inst.color_tint.map_or([1.0; 4], |c| c.to_array()),
+                ..GpuInstanceData::UNTINTED
             });
         }
         Ok(())
@@ -831,6 +898,67 @@ fn record_to_general(device: &ash::Device, cmd: vk::CommandBuffer, image: vk::Im
             &vk::DependencyInfo::default().image_memory_barriers(&barrier),
         );
     }
+}
+
+/// One level piece to draw: a mesh of the loaded scene placed by `transform`. See
+/// [`Renderer::set_level_instances`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LevelInstance {
+    /// Index into the loaded scene's meshes (`SceneAsset::meshes`).
+    pub mesh: u32,
+    /// Local -> world placement (non-uniform scale is fine).
+    pub transform: Transform,
+    /// Replace the mesh material's base color (linear RGB; alpha ignored). `None` = the
+    /// material's own color.
+    pub color_override: Option<Vec4>,
+}
+
+/// A captured frame, encoded as PNG (see [`Renderer::request_screenshot_png`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screenshot {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Where a screenshot goes.
+enum ScreenshotTarget {
+    File(PathBuf),
+    Callback(Box<dyn FnOnce(Result<Screenshot, String>) + Send>),
+}
+
+/// Hand one captured frame to every request: write the files, encode the PNG once for
+/// all callbacks. Every callback is called (with an error if encoding failed); a file
+/// error is returned after all requests were served.
+fn deliver_screenshots(
+    targets: Vec<ScreenshotTarget>,
+    rgba8: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    let mut png: Option<Result<Screenshot, String>> = None;
+    let mut file_error = None;
+    for target in targets {
+        match target {
+            ScreenshotTarget::File(path) => {
+                match screenshot::save_png(&path, rgba8, width, height) {
+                    Ok(()) => {
+                        log::info!("Screenshot saved to {} ({width}x{height})", path.display())
+                    }
+                    Err(e) => file_error = Some(e),
+                }
+            }
+            ScreenshotTarget::Callback(deliver) => {
+                let shot = png.get_or_insert_with(|| {
+                    screenshot::encode_png(rgba8, width, height)
+                        .map(|png| Screenshot { png, width, height })
+                        .map_err(|e| format!("{e:#}"))
+                });
+                deliver(shot.clone());
+            }
+        }
+    }
+    file_error.map_or(Ok(()), Err)
 }
 
 /// Where a screenshot's pixels come from.

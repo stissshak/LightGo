@@ -22,7 +22,8 @@
 //!   -> materials[material]   (storage buffer, binding 3)
 //! ray query hit
 //!   -> instanceId            (position in this frame's TLAS instance array, set by Vulkan)
-//!   -> instance_data[id]     (per-frame storage buffer, binding 4: color tint)
+//!   -> instance_data[id]     (per-frame storage buffer, binding 4: color tint and
+//!                             override)
 //! ```
 //!
 //! Why device addresses instead of one descriptor per vertex buffer? A ray can hit *any*
@@ -35,7 +36,7 @@ use anyhow::{Context, Result};
 use ash::vk;
 use lg_assets::{MeshAsset, SceneAsset};
 
-use crate::dynamic::DynamicMeshes;
+use crate::dynamic::{DynamicMeshes, GpuInstanceData};
 use crate::vulkan::accel::{self, AccelerationStructure, TriangleMesh};
 use crate::vulkan::device::Device;
 use crate::vulkan::memory::{Buffer, GpuAllocator, one_time_submit};
@@ -141,17 +142,21 @@ impl GpuMesh {
 }
 
 /// The level: its meshes (BLAS + buffers), CPU copies of its table entries, and one TLAS
-/// instance per node.
+/// instance per placed level piece.
 pub struct GpuScene {
-    /// TLAS instances, one per scene node. Copied into the per-frame TLAS every frame,
-    /// followed by that frame's dynamic instances.
+    /// TLAS instances of the level: one per scene node after `upload`, or whatever the
+    /// game last gave to `Renderer::set_level_instances`. Copied into the per-frame TLAS
+    /// every frame, followed by that frame's dynamic instances. CPU-side only, so it may
+    /// be replaced at any time (frames in flight have their own copies).
     pub instances: Vec<vk::AccelerationStructureInstanceKHR>,
+    /// Shading data of `instances`, same order and length (color override).
+    pub instance_data: Vec<GpuInstanceData>,
     /// Mesh-info entries, index = scene mesh index (materials relative to `materials`).
     pub mesh_infos: Vec<GpuMeshInfo>,
     pub materials: Vec<GpuMaterial>,
-    /// Never read on the CPU, but must live as long as the scene: the instances point at
-    /// these BLASes and the mesh-info table at these buffers.
-    _meshes: Vec<GpuMesh>,
+    /// Must live as long as the scene: the instances point at these BLASes and the
+    /// mesh-info table at these buffers. Index = scene mesh index.
+    pub meshes: Vec<GpuMesh>,
 }
 
 impl GpuScene {
@@ -159,9 +164,10 @@ impl GpuScene {
     pub fn empty() -> Self {
         Self {
             instances: Vec::new(),
+            instance_data: Vec::new(),
             mesh_infos: Vec::new(),
             materials: Vec::new(),
-            _meshes: Vec::new(),
+            meshes: Vec::new(),
         }
     }
 
@@ -216,10 +222,11 @@ impl GpuScene {
             instances.len()
         );
         Ok(Self {
+            instance_data: vec![GpuInstanceData::UNTINTED; instances.len()],
             instances,
             mesh_infos,
             materials,
-            _meshes: meshes,
+            meshes,
         })
     }
 }
