@@ -163,6 +163,70 @@ pub fn ray_cone_lod(
 /// thin ellipse, which a single LOD cannot represent; see the docs).
 pub const MIN_CONE_COS: f32 = 0.15;
 
+// --- Ray traced reflections (docs/learn/19-rt-reflections.md) ---
+
+/// Width of the roughness band below the cutoff over which the traced reflection fades
+/// into the sky-only approximation (`REFLECTION_FADE` in `scene_shading.glsl`).
+pub const REFLECTION_FADE: f32 = 0.1;
+
+/// How much of the specular ambient comes from the traced reflection ray (1) instead of
+/// the sky approximation (0), for a surface of `roughness`: 1 well below `cutoff`,
+/// linearly 0 at it, so there is no seam where tracing stops. `cutoff <= 0` = off.
+/// GPU copy: `reflection_blend` in `scene_shading.glsl`.
+#[must_use]
+pub fn reflection_blend(roughness: f32, cutoff: f32) -> f32 {
+    if cutoff <= 0.0 {
+        return 0.0;
+    }
+    ((cutoff - roughness) / REFLECTION_FADE).clamp(0.0, 1.0)
+}
+
+/// Smith masking G1 for GGX: the fraction of microfacets with normal `h` that a viewer
+/// at `n_dot_v` sees (not hidden behind their neighbors).
+#[must_use]
+pub fn ggx_g1(n_dot_v: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    2.0 * n_dot_v / (n_dot_v + (a2 + (1.0 - a2) * n_dot_v * n_dot_v).sqrt())
+}
+
+/// Density (per steradian of microfacet normals) of [`sample_ggx_vndf`]: the
+/// distribution of *visible* normals `D_v(h) = G1(v) max(0, v.h) D(h) / (n.v)` (Heitz
+/// 2018). Tangent frame: `n = +Z`.
+#[must_use]
+pub fn ggx_vndf_pdf(v: Vec3, h: Vec3, alpha: f32) -> f32 {
+    let n_dot_v = v.z;
+    if n_dot_v <= 0.0 || h.z <= 0.0 {
+        return 0.0;
+    }
+    ggx_g1(n_dot_v, alpha) * v.dot(h).max(0.0) * ggx_d(h.z, alpha) / n_dot_v
+}
+
+/// Sample a microfacet normal from the GGX distribution of visible normals (Heitz 2018,
+/// "Sampling the GGX Distribution of Visible Normals"), in the tangent frame (`n = +Z`),
+/// for the view direction `v` (unit, pointing away from the surface) and two uniform
+/// numbers `u` in [0, 1). GPU copy: `sample_ggx_vndf` in `scene_shading.glsl`.
+#[must_use]
+pub fn sample_ggx_vndf(v: Vec3, alpha: f32, u: Vec2) -> Vec3 {
+    // Stretch: GGX of roughness alpha = the unit hemisphere squashed by alpha in x, y.
+    let vh = Vec3::new(alpha * v.x, alpha * v.y, v.z).normalize();
+    let lensq = vh.x * vh.x + vh.y * vh.y;
+    let t1 = if lensq > 0.0 {
+        Vec3::new(-vh.y, vh.x, 0.0) / lensq.sqrt()
+    } else {
+        Vec3::X
+    };
+    let t2 = vh.cross(t1);
+    // Uniform point on the disk, the hidden half folded onto the visible half.
+    let r = u.x.sqrt();
+    let phi = 2.0 * std::f32::consts::PI * u.y;
+    let p1 = r * phi.cos();
+    let s = 0.5 * (1.0 + vh.z);
+    let p2 = (1.0 - s) * (1.0 - p1 * p1).max(0.0).sqrt() + s * (r * phi.sin());
+    // Lift onto the hemisphere, unstretch.
+    let nh = p1 * t1 + p2 * t2 + (1.0 - p1 * p1 - p2 * p2).max(0.0).sqrt() * vh;
+    Vec3::new(alpha * nh.x, alpha * nh.y, nh.z.max(1e-6)).normalize()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,5 +374,106 @@ mod tests {
         assert!(lod(one_texel, 1.0, 256).abs() < 1e-3);
         // Spread: a 70° fov over 720 rows is about 0.0017 rad per pixel.
         assert!((spread - 0.001_945).abs() < 1e-4, "{spread}");
+    }
+
+    /// Low-discrepancy points in [0, 1)^2 (R2 sequence, as the shader uses).
+    fn r2(i: u32) -> Vec2 {
+        let x = 0.5 + i as f64 * 0.754_877_666_246_692_8;
+        let y = 0.5 + i as f64 * 0.569_840_290_998_053_3;
+        Vec2::new(x.fract() as f32, y.fract() as f32)
+    }
+
+    #[test]
+    fn vndf_pdf_is_normalized() {
+        // ∫ D_v(h) dω_h = 1 over the hemisphere, for several roughnesses and views.
+        for roughness in [0.2_f32, 0.5, 0.8] {
+            let alpha = alpha_from_roughness(roughness);
+            for theta in [0.0_f32, 30.0, 60.0, 80.0] {
+                let v = view(theta);
+                let (steps_c, steps_p) = (2000, 400);
+                let mut sum = 0.0f64;
+                for i in 0..steps_c {
+                    // Quadratic grid in 1 - cos θ: dense near the pole (sharp lobes).
+                    let a = i as f64 / steps_c as f64;
+                    let b = (i + 1) as f64 / steps_c as f64;
+                    let (c0, c1) = (1.0 - a * a, 1.0 - b * b);
+                    let cos_t = 0.5 * (c0 + c1);
+                    let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+                    for j in 0..steps_p {
+                        let phi = (j as f64 + 0.5) / steps_p as f64 * 2.0 * std::f64::consts::PI;
+                        let h = Vec3::new(
+                            (sin_t * phi.cos()) as f32,
+                            (sin_t * phi.sin()) as f32,
+                            cos_t as f32,
+                        );
+                        let d_omega = (c0 - c1) * 2.0 * std::f64::consts::PI / steps_p as f64;
+                        sum += f64::from(ggx_vndf_pdf(v, h, alpha)) * d_omega;
+                    }
+                }
+                assert!(
+                    (sum - 1.0).abs() < 0.02,
+                    "roughness {roughness} view {theta}: {sum}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vndf_samples_follow_the_pdf() {
+        // The mean sampled normal must equal ∫ h D_v(h) dω (checked against the pdf by
+        // importance-sampling identity: E[h.z] from samples vs. numerical integral), and
+        // every sample is visible (v.h > 0) and above the surface.
+        for roughness in [0.3_f32, 0.6] {
+            let alpha = alpha_from_roughness(roughness);
+            let v = view(45.0);
+            let n = 20_000;
+            let mut mean = Vec3::ZERO;
+            for i in 0..n {
+                let h = sample_ggx_vndf(v, alpha, r2(i));
+                assert!(h.z > 0.0 && v.dot(h) > -1e-4 && (h.length() - 1.0).abs() < 1e-4);
+                mean += h;
+            }
+            mean /= n as f32;
+            // Numerical E[h] under the pdf.
+            let (steps_c, steps_p) = (800, 256);
+            let mut expect = Vec3::ZERO;
+            for i in 0..steps_c {
+                let cos_t = (i as f32 + 0.5) / steps_c as f32;
+                let sin_t = (1.0 - cos_t * cos_t).sqrt();
+                for j in 0..steps_p {
+                    let phi = (j as f32 + 0.5) / steps_p as f32 * 2.0 * PI;
+                    let h = Vec3::new(sin_t * phi.cos(), sin_t * phi.sin(), cos_t);
+                    expect += h * ggx_vndf_pdf(v, h, alpha);
+                }
+            }
+            expect *= 2.0 * PI / (steps_c * steps_p) as f32;
+            assert!(
+                (mean - expect).abs().max_element() < 0.02,
+                "{mean} vs {expect}"
+            );
+            // Symmetric in y (the view lies in the xz plane), tilted toward the viewer.
+            assert!(mean.y.abs() < 0.01 && mean.x > 0.0);
+        }
+        // A near-mirror reflects (almost) exactly: h ≈ n, so reflect(-v, h) ≈ mirror.
+        let v = view(30.0);
+        let h = sample_ggx_vndf(v, 1e-4, Vec2::new(0.3, 0.7));
+        assert!((h - Vec3::Z).length() < 1e-3);
+    }
+
+    #[test]
+    fn reflection_blend_fades_below_the_cutoff() {
+        assert_eq!(reflection_blend(0.1, 0.0), 0.0); // off
+        assert_eq!(reflection_blend(0.1, 0.6), 1.0);
+        assert_eq!(reflection_blend(0.5, 0.6), 1.0);
+        assert!((reflection_blend(0.55, 0.6) - 0.5).abs() < 1e-5);
+        assert_eq!(reflection_blend(0.6, 0.6), 0.0);
+        assert_eq!(reflection_blend(0.9, 0.6), 0.0);
+        // Monotonic: rougher never reflects more.
+        let mut last = 1.0;
+        for i in 0..=100 {
+            let b = reflection_blend(i as f32 / 100.0, 0.6);
+            assert!(b <= last);
+            last = b;
+        }
     }
 }

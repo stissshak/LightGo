@@ -1389,6 +1389,20 @@ fn anti_aliasing_menu(ui: &mut egui::Ui, s: &mut RenderSettings) {
         ui.radio_value(&mut s.primary, p, p.label());
     }
     ui.separator();
+    // Ray traced reflections (docs/learn/19).
+    ui.checkbox(&mut s.reflections, "Ray traced reflections")
+        .on_hover_text(
+            "Smooth surfaces trace one reflection ray per pixel: metals and glossy floors \
+             reflect the level instead of only the sky",
+        );
+    ui.add_enabled(
+        s.reflections,
+        egui::Slider::new(&mut s.reflection_cutoff, 0.05..=1.0)
+            .text("Reflection roughness cutoff")
+            .fixed_decimals(2),
+    )
+    .on_hover_text("Surfaces rougher than this keep the cheap sky-only reflection");
+    ui.separator();
     ui.add(
         egui::Slider::new(&mut s.render_scale, 0.5..=1.0)
             .text("Render scale")

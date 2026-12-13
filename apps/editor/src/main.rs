@@ -982,6 +982,8 @@ fn post_settings(world: &World) -> lg_render::PostSettings {
             lg_engine::PrimaryVisibility::RayTraced => lg_render::PrimaryVisibility::RayTraced,
             lg_engine::PrimaryVisibility::Raster => lg_render::PrimaryVisibility::Raster,
         },
+        reflections: s.reflections,
+        reflection_cutoff: s.reflection_cutoff,
     }
 }
 

@@ -963,6 +963,7 @@ impl Renderer {
         let mut push = frame_push_constants(traced, params, proj, prev_view_proj, parity);
         push.jitter = jitter.to_array();
         push.lod_bias = pmath::texture_lod_bias(temporal, traced.height, output.height);
+        push.reflection_cutoff = post_settings.reflection_cutoff();
         let raster_primary = post_settings.primary == PrimaryVisibility::Raster;
         if let Some(timer) = &mut self.gpu_timer {
             timer.record_start(cmd, self.frame_index);
@@ -1458,6 +1459,7 @@ fn frame_push_constants(
         jitter: [0.0; 2],
         gradient_offset: [0.0; 2],
         gradient_mode: 0,
+        reflection_cutoff: 0.0,
         instances_address: 0,
     }
 }
