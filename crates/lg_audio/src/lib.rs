@@ -361,10 +361,12 @@ pub enum Sfx {
     Jump,
     Land,
     Respawn,
+    /// An item was picked up (`lg_game::GameSound::Pickup`).
+    Pickup,
 }
 
 impl Sfx {
-    pub const ALL: [Sfx; 9] = [
+    pub const ALL: [Sfx; 10] = [
         Sfx::RifleShot,
         Sfx::RocketLaunch,
         Sfx::Explosion,
@@ -374,6 +376,7 @@ impl Sfx {
         Sfx::Jump,
         Sfx::Land,
         Sfx::Respawn,
+        Sfx::Pickup,
     ];
 
     /// File stem in the sounds folder (`<stem>.wav`), as in [`synth::SOUNDS`].
@@ -389,6 +392,7 @@ impl Sfx {
             Sfx::Jump => "jump",
             Sfx::Land => "land",
             Sfx::Respawn => "respawn",
+            Sfx::Pickup => "pickup",
         }
     }
 }

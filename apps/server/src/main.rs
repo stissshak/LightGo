@@ -87,6 +87,8 @@ fn main() -> Result<()> {
 
     let mut server = GameServer::new(transport, world);
     server.set_volumes(volumes);
+    // Pickup items: numbered the same way on both sides (same file, entity order).
+    server.set_pickups(lg_game::level_pickups(&level)?);
     run(&mut server, &stop);
 
     log::info!(

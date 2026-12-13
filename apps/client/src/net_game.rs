@@ -53,6 +53,8 @@ impl NetGame {
         let mut session = NetSession::connect(server, sim, world)
             .with_context(|| format!("cannot open a UDP socket to reach {server}"))?;
         session.set_volumes(volumes);
+        // Pickup items: numbered the same way on both sides (same file, entity order).
+        session.set_pickups(lg_game::level_pickups(level)?);
         log::info!("Connecting to {server}...");
         let move_cfg = lg_game::move_config();
         Ok(Self {
@@ -241,6 +243,10 @@ impl Session for NetGame {
 
     fn is_online(&self) -> bool {
         true
+    }
+
+    fn pickups(&self) -> Vec<(lg_engine::PickupItem, bool)> {
+        self.session.pickups()
     }
 
     fn current_tick(&self) -> Option<u32> {

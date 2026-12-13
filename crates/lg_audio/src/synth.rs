@@ -29,7 +29,7 @@ pub const SAMPLE_RATE: u32 = 22_050;
 pub type Recipe = fn() -> Vec<f32>;
 
 /// The placeholder sounds: file stem and recipe.
-pub const SOUNDS: [(&str, Recipe); 9] = [
+pub const SOUNDS: [(&str, Recipe); 10] = [
     ("rifle_shot", rifle_shot),
     ("rocket_launch", rocket_launch),
     ("explosion", explosion),
@@ -39,6 +39,7 @@ pub const SOUNDS: [(&str, Recipe); 9] = [
     ("jump", jump),
     ("land", land),
     ("respawn", respawn),
+    ("pickup", pickup),
 ];
 
 /// Deterministic white noise in -1..1 (xorshift32: three shifts and xors per number; not
@@ -223,6 +224,25 @@ pub fn respawn() -> Vec<f32> {
             let k = ((t / note_len) as usize).min(notes.len() - 1);
             let local = t - k as f32 * note_len;
             o.run(notes[k]) * env(local, if k == 2 { 0.15 } else { 0.05 }) * 0.4
+        })
+        .collect()
+}
+
+/// Item pickup: two quick rising blips (a fifth apart) with a little shimmer, short and
+/// bright so it reads as "got it" over gunfire without sounding like a hit marker.
+#[must_use]
+pub fn pickup() -> Vec<f32> {
+    let mut o = Osc { phase: 0.0 };
+    let mut shimmer = Osc { phase: 0.0 };
+    let blip = 0.07;
+    (0..frames(0.22))
+        .map(|i| {
+            let t = time(i);
+            let second = t >= blip;
+            let local = if second { t - blip } else { t };
+            let base = if second { 1174.66 } else { 783.99 };
+            let tone = o.run(base + 600.0 * local) + 0.25 * shimmer.run(base * 2.0);
+            tone * env(local, if second { 0.06 } else { 0.025 }) * 0.35
         })
         .collect()
 }

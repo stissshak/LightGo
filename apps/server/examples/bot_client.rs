@@ -103,6 +103,8 @@ fn main() -> Result<()> {
     );
     let mut session = NetSession::connect(opts.server, sim, world)?;
     session.set_volumes(volumes);
+    // Pickup items: numbered the same way on both sides (same file, entity order).
+    session.set_pickups(lg_game::level_pickups(&level)?);
 
     let frame_len = Duration::from_secs_f32(1.0 / opts.fps.max(1.0));
     let start = Instant::now();

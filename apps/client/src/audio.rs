@@ -9,6 +9,7 @@
 //! | explosions                  | server events                                    | 3D       |
 //! | hit marker, damage taken    | server events                                    | 2D       |
 //! | respawn                     | our own combat state                             | 2D       |
+//! | item pickup (own / others') | server pickup events (not predicted)             | 2D / 3D  |
 //! | footsteps, jump, land       | our predicted movement, [`lg_audio::footsteps`]  | 2D       |
 //!
 //! Why the predicted shot? The server's confirmation is a round trip away (50-150 ms):
@@ -97,6 +98,14 @@ impl GameAudio {
             }
             GameSound::Hurt { .. } => b.play_2d(a, Sfx::Hurt, 0.8),
             GameSound::Respawned => b.play_2d(a, Sfx::Respawn, 0.5),
+            // Ours: loud and centered (it's feedback). Someone else's: positional and
+            // quieter, it tells you where an item just went (Quake players listen for
+            // that to time item respawns).
+            GameSound::Pickup { own: true, .. } => b.play_2d(a, Sfx::Pickup, 0.7),
+            GameSound::Pickup {
+                position,
+                own: false,
+            } => b.play_3d(a, Sfx::Pickup, position, 0.5),
         }
     }
 }

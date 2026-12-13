@@ -105,4 +105,16 @@ pub trait Session {
     fn own_movement(&self) -> Option<MoveState> {
         None
     }
+
+    /// The level's pickup items and whether each is on the floor right now. Online this
+    /// is the server's availability bitset; the default (offline: no pickup rules run)
+    /// shows every `Pickup` entity of the world as available, so level designers see
+    /// where items are.
+    fn pickups(&self) -> Vec<(lg_engine::PickupItem, bool)> {
+        lg_engine::PickupItems::from_world(self.world(), lg_game::TICK_RATE_HZ)
+            .items
+            .into_iter()
+            .map(|it| (it, true))
+            .collect()
+    }
 }
