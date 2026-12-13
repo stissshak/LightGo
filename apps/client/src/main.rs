@@ -12,7 +12,8 @@
 //! window input into a `FrameInput`, asks the session for a [`View`] and draws it.
 //!
 //! Controls: click to capture the mouse, WASD to move, Space to jump, Ctrl or C to crouch,
-//! mouse to look. Escape releases the mouse; Escape again (or closing the window) quits.
+//! mouse to look, F3 toggles the HUD's FPS / network line. Escape releases the mouse;
+//! Escape again (or closing the window) quits.
 //!
 //! Environment variables:
 //! - `LIGHTGO_SMOKE_TEST_SECS=4 cargo run -p client` resizes the window halfway through
@@ -28,6 +29,9 @@
 //! - `LIGHTGO_DEMO_BOTS=4` spawns 4 render-only fake players walking in circles in front
 //!   of the spawn point (see `bots.rs`): a renderer test for moving objects, no networking.
 //! - `LIGHTGO_CONNECT=host:port` is the same as `--connect host:port`.
+//! - `LIGHTGO_HUD_DEMO=1` fills the HUD (`hud.rs`) with demo values (health, ammo, kill
+//!   feed, hit marker) for screenshots; `LIGHTGO_HUD_DEMO=dead` shows the death screen.
+//!   F3 toggles the FPS / network status line.
 //! - `LIGHTGO_NETSIM="latency=40,jitter=5,loss=2"` (network mode) simulates a bad network
 //!   on our socket (see `docs/learn/06-netcode.md`).
 //!
@@ -38,6 +42,7 @@
 
 mod bots;
 mod game;
+mod hud;
 mod net_game;
 mod players;
 mod session;
@@ -56,6 +61,7 @@ use lg_render::{
 
 use crate::bots::Bots;
 use crate::game::Game;
+use crate::hud::Hud;
 use crate::net_game::NetGame;
 use crate::players::{PlayerMeshes, player_tint};
 use crate::session::Session;
@@ -78,6 +84,8 @@ struct Client {
     instances: Vec<DynamicInstance>,
     /// Current window title (set only when it changes).
     title: String,
+    /// The 2D HUD drawn over the frame.
+    hud: Hud,
     start: Instant,
     last_frame: Instant,
     // FPS counter, reported once per second.
@@ -108,6 +116,7 @@ impl Client {
             bots: None,
             instances: Vec::new(),
             title: String::new(),
+            hud: Hud::from_env(),
             start: now,
             last_frame: now,
             stats_since: now,
@@ -159,6 +168,8 @@ impl App for Client {
         {
             session.set_sensitivity(sensitivity.to_radians());
         }
+        // Until the first once-per-second update, the HUD's status line shows the title.
+        self.hud.set_stats(0.0, session.title());
         self.session = Some(session);
         self.renderer = Some(renderer);
         log::info!("Click the window to capture the mouse; Escape releases it");
@@ -189,6 +200,9 @@ impl App for Client {
         }
         // The capturing click's frame is not gameplay yet (no shot, no mouse jump).
         let captured = window.is_cursor_captured() && !just_captured;
+        if input.was_key_pressed(KeyCode::F3) {
+            self.hud.toggle_status();
+        }
 
         if let Some(smoke) = &mut self.smoke_test {
             let running = self.start.elapsed();
@@ -239,15 +253,16 @@ impl App for Client {
             let eye = view.camera.translation;
             let fps = f64::from(self.frames_since) / elapsed.as_secs_f64();
             let waits = renderer.take_wait_stats();
+            let status = session.status_line();
             log::info!(
-                "{} | {fps:.1} FPS | {} | eye ({:.2}, {:.2}, {:.2}){}",
-                session.status_line(),
+                "{status} | {fps:.1} FPS | {} | eye ({:.2}, {:.2}, {:.2}){}",
                 format_waits(&waits),
                 eye.x,
                 eye.y,
                 eye.z,
                 throttle_note(fps, &waits, elapsed)
             );
+            self.hud.set_stats(fps as f32, status);
             self.frames_since = 0;
             self.stats_since = now;
         }
@@ -271,11 +286,13 @@ impl App for Client {
                 );
             }
         }
+        let overlay = self.hud.overlay(time, renderer.surface_size());
         renderer.render_frame(&FrameParams {
             camera_transform: view.camera,
             fov_y: view.fov_y,
             time,
             instances: &self.instances,
+            overlay: Some(&overlay),
         })?;
         Ok(AppControl::Continue)
     }

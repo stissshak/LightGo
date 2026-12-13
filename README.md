@@ -28,7 +28,8 @@ title shows connecting / connected / disconnected. Other players are drawn as co
 figures (the color follows the player id).
 
 Controls: click the window to capture the mouse, mouse to look, WASD to move, Space to
-jump, Ctrl or C to crouch. Escape releases the mouse; Escape again quits.
+jump, Ctrl or C to crouch, F3 to toggle the FPS / network line. Escape releases the
+mouse; Escape again quits.
 
 Simulate a bad network on one machine (on the client, the server, or both):
 

@@ -17,8 +17,11 @@
 //!    compute shader AS reads;
 //!    b. storage image -> GENERAL, dispatch the ray query compute shader into it;
 //!    c. storage image -> TRANSFER_SRC, swapchain image -> TRANSFER_DST, blit (converts
-//!    RGBA16F linear to the swapchain's sRGB format), optionally copy to a screenshot
-//!    buffer, then swapchain image -> PRESENT_SRC;
+//!    RGBA16F linear to the swapchain's sRGB format);
+//!    d. if there is an overlay (HUD): swapchain image -> COLOR_ATTACHMENT, draw the
+//!    overlay's triangles on top with the raster pipeline (`overlay_pass.rs`);
+//!    e. optionally copy the swapchain image (or, if the surface does not allow reading
+//!    it, the storage image) to a screenshot buffer, then swapchain image -> PRESENT_SRC;
 //! 4. submit: wait `image_available` (only at the blit stage, so the ray tracing work can
 //!    start before the image is free), signal `render_finished[image]` and the fence;
 //! 5. present: wait `render_finished[image]`, then show the image.
@@ -36,6 +39,8 @@ use crate::dynamic::{
     DynamicInstance, DynamicMeshes, FrameInstances, GpuInstanceData, MaterialDesc, MeshHandle,
     grown_capacity,
 };
+use crate::overlay::Overlay;
+use crate::overlay_pass::OverlayPass;
 use crate::scene::{GpuMesh, GpuScene, ShadingTables};
 use crate::screenshot;
 use crate::trace_pass::{
@@ -92,9 +97,11 @@ pub struct WaitStats {
 /// Conventions (shared with `lg_engine`): meters, +Y up, the camera looks down its local
 /// -Z axis (so a yaw of 0 looks toward -Z), +X is to its right.
 ///
-/// The lifetime `'a` is that of the borrowed `instances` slice: the renderer copies what it
-/// needs during [`Renderer::render_frame`], so the caller can rebuild the list every frame
-/// in a reused `Vec` (no allocation per frame).
+/// The lifetime `'a` is that of the borrowed `instances` slice and `overlay`: the renderer
+/// copies what it needs during [`Renderer::render_frame`], so the caller can rebuild them
+/// every frame in reused buffers (no allocation per frame).
+///
+/// [`FrameParams::new`] fills in the optional parts (no moving objects, no overlay).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameParams<'a> {
     /// World-space camera position and orientation. Scale is ignored.
@@ -105,6 +112,25 @@ pub struct FrameParams<'a> {
     pub time: f32,
     /// Moving objects to draw this frame, in addition to the level. `&[]` for none.
     pub instances: &'a [DynamicInstance],
+    /// 2D shapes and text drawn on top of the frame (HUD), in screen pixels. `None` for
+    /// none. Drawn after tonemapping, straight into the swapchain image, so its colors
+    /// are exactly the sRGB values asked for.
+    pub overlay: Option<&'a Overlay>,
+}
+
+impl<'a> FrameParams<'a> {
+    /// The camera alone: time 0, no moving objects, no overlay. Set the other fields with
+    /// struct update syntax, e.g. `FrameParams { overlay: Some(&hud), ..FrameParams::new(cam, fov) }`.
+    #[must_use]
+    pub fn new(camera_transform: Transform, fov_y: f32) -> Self {
+        Self {
+            camera_transform,
+            fov_y,
+            time: 0.0,
+            instances: &[],
+            overlay: None,
+        }
+    }
 }
 
 /// Initial TLAS capacity; `render_frame` grows a frame's TLAS when it needs more.
@@ -130,6 +156,8 @@ pub struct Renderer {
     // GPU memory -> allocator -> device -> surface -> instance. TLASes reference the
     // scene's BLASes by address, so they go first.
     trace_pass: TracePass,
+    /// The 2D overlay's raster pipeline, font atlas and per-frame vertex buffers.
+    overlay_pass: OverlayPass,
     /// Ray traced output, same size as the swapchain. `None` until the first swapchain.
     ///
     /// One image (not one per frame in flight) is enough: all GPU work runs in order on one
@@ -201,9 +229,18 @@ impl Renderer {
             .map(|i| create_frame_instances(&device, &allocator, i, INITIAL_MAX_INSTANCES))
             .collect::<Result<Vec<_>>>()?;
         let trace_pass = TracePass::new(&device, FRAMES_IN_FLIGHT)?;
+        // Built for the usual swapchain format; `recreate_swapchain` rebuilds its pipeline
+        // if the surface gives us another one.
+        let overlay_pass = OverlayPass::new(
+            &device,
+            &allocator,
+            FRAMES_IN_FLIGHT,
+            vk::Format::B8G8R8A8_SRGB,
+        )?;
 
         let mut renderer = Self {
             trace_pass,
+            overlay_pass,
             storage_image: None,
             frame_instances,
             tables,
@@ -234,6 +271,19 @@ impl Renderer {
         &self.device.name
     }
 
+    /// Size in pixels of the images we render into (the swapchain's), or of the window
+    /// before the first swapchain exists. Lay out [`Overlay`]s for this size.
+    #[must_use]
+    pub fn surface_size(&self) -> (u32, u32) {
+        if self.needs_recreate {
+            // A resize is pending: the next frame will use the new window size.
+            return self.window_size;
+        }
+        self.swapchain
+            .as_ref()
+            .map_or(self.window_size, |s| (s.extent.width, s.extent.height))
+    }
+
     /// Tell the renderer the window's drawable size changed. `(0, 0)` (minimized) pauses
     /// rendering until the size becomes non-zero again.
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -245,6 +295,10 @@ impl Renderer {
 
     /// Save the next rendered frame as a PNG at `path`. The file is written (blocking
     /// briefly for the GPU) at the end of that [`Renderer::render_frame`] call.
+    ///
+    /// The picture is the final swapchain image, overlay included, i.e. exactly what was
+    /// presented. On the rare surface that does not allow reading swapchain images it is
+    /// the ray traced image alone (a warning is logged).
     pub fn request_screenshot(&mut self, path: impl Into<PathBuf>) {
         self.screenshot_request = Some(path.into());
     }
@@ -351,6 +405,15 @@ impl Renderer {
         // they can hold. Only this slot: the other one may still be in flight, and grows
         // when its own turn comes. No GPU-wide stall needed.
         self.ensure_instance_capacity()?;
+        // Same moment for the overlay: this slot's vertex buffer is no longer read by the
+        // GPU, so it can be overwritten (or replaced by a bigger one).
+        let overlay_vertices = params.overlay.map_or(&[][..], Overlay::vertices);
+        self.overlay_pass.prepare(
+            &self.device,
+            &self.allocator,
+            self.frame_index,
+            overlay_vertices,
+        )?;
 
         let (Some(swapchain), Some(storage)) = (&self.swapchain, &self.storage_image) else {
             return Ok(()); // checked above
@@ -389,19 +452,38 @@ impl Renderer {
             Err(err) => return Err(err).context("vkAcquireNextImageKHR failed"),
         };
         let swap_image = swapchain.images[image_index as usize];
+        let swap_view = swapchain.views[image_index as usize];
         let render_finished = swapchain.render_finished[image_index as usize];
         let extent = swapchain.extent;
 
-        // A screenshot needs a CPU-readable buffer for the copy recorded below.
+        // A screenshot needs a CPU-readable buffer for the copy recorded below: 4 bytes per
+        // pixel from the swapchain image, or 8 (RGBA16F) from the storage image.
+        let shot_source = if swapchain.readable {
+            ShotSource::Swapchain(swapchain.format)
+        } else {
+            ShotSource::Storage
+        };
         let readback = match &self.screenshot_request {
-            Some(_) => Some(Buffer::new(
-                &self.device,
-                &self.allocator,
-                "screenshot readback",
-                u64::from(extent.width) * u64::from(extent.height) * 8, // RGBA16F
-                vk::BufferUsageFlags::TRANSFER_DST,
-                MemoryLocation::GpuToCpu,
-            )?),
+            Some(_) => {
+                if shot_source == ShotSource::Storage {
+                    log::warn!(
+                        "The surface does not allow reading swapchain images: the \
+                         screenshot shows the ray traced image without the overlay"
+                    );
+                }
+                let bytes_per_pixel = match shot_source {
+                    ShotSource::Swapchain(_) => 4,
+                    ShotSource::Storage => 8,
+                };
+                Some(Buffer::new(
+                    &self.device,
+                    &self.allocator,
+                    "screenshot readback",
+                    u64::from(extent.width) * u64::from(extent.height) * bytes_per_pixel,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                    MemoryLocation::GpuToCpu,
+                )?)
+            }
             None => None,
         };
 
@@ -439,8 +521,36 @@ impl Renderer {
         let push = frame_push_constants(extent, params);
         self.trace_pass.record(cmd, self.frame_index, &push, extent);
 
-        // 3c. Copy to the swapchain image (and the screenshot buffer).
-        record_blit_to_swapchain(device, cmd, storage, swap_image, readback.as_ref());
+        // 3c. Copy to the swapchain image.
+        let mut swap_state = record_blit_to_swapchain(device, cmd, storage, swap_image);
+
+        // 3d. Draw the overlay on top, with the raster pipeline. The blit's writes must be
+        // finished and visible before the blending *reads* them (read-after-write), and
+        // the image must be in the layout color attachments use.
+        if self.overlay_pass.has_vertices(self.frame_index) {
+            swap_state = record_transition(
+                device,
+                cmd,
+                swap_image,
+                swap_state,
+                ImageState::COLOR_ATTACHMENT,
+            );
+            self.overlay_pass
+                .record(cmd, self.frame_index, swap_view, extent);
+        }
+
+        // 3e. Screenshot copy, then hand the image to the presentation engine.
+        if let Some(buffer) = &readback {
+            swap_state = record_screenshot_copy(
+                device,
+                cmd,
+                shot_source,
+                (swap_image, swap_state),
+                storage,
+                buffer,
+            );
+        }
+        record_transition(device, cmd, swap_image, swap_state, ImageState::PRESENT);
         // SAFETY: `cmd` is in the recording state.
         unsafe { device.end_command_buffer(cmd) }?;
 
@@ -495,7 +605,10 @@ impl Renderer {
             let pixels = readback
                 .mapped()
                 .context("screenshot buffer is not host-visible")?;
-            let rgba8 = screenshot::rgba16f_to_srgb8(pixels);
+            let rgba8 = match shot_source {
+                ShotSource::Swapchain(format) => screenshot::swapchain_to_rgba8(pixels, format)?,
+                ShotSource::Storage => screenshot::rgba16f_to_srgb8(pixels),
+            };
             screenshot::save_png(&path, &rgba8, extent.width, extent.height)?;
             log::info!(
                 "Screenshot saved to {} ({}x{})",
@@ -543,6 +656,8 @@ impl Renderer {
             // Every frame's descriptor set points at the output image: repoint them all
             // (safe: the device is idle).
             self.write_descriptor_sets();
+            // The overlay pipeline is built for one attachment format (normally unchanged).
+            self.overlay_pass.set_color_format(swapchain.format)?;
         }
         // Assigning drops the old swapchain (after the new one was created from it).
         self.swapchain = new;
@@ -718,19 +833,103 @@ fn record_to_general(device: &ash::Device, cmd: vk::CommandBuffer, image: vk::Im
     }
 }
 
-/// Blit the finished storage image into the swapchain image and prepare that for
-/// presenting. With `readback`, also copy the storage image's raw pixels into it.
+/// Where a screenshot's pixels come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShotSource {
+    /// The final swapchain image (overlay included), in this 8-bit format.
+    Swapchain(vk::Format),
+    /// The ray traced RGBA16F storage image (no overlay): fallback for surfaces that do
+    /// not allow `TRANSFER_SRC` swapchain images.
+    Storage,
+}
+
+/// What the swapchain image is doing at a point of the command buffer: its layout and
+/// the last stage/access that touched it. Each barrier goes from one state to the next:
+/// "wait for `stage` and make `access` visible, then change the layout".
+#[derive(Debug, Clone, Copy)]
+struct ImageState {
+    layout: vk::ImageLayout,
+    stage: vk::PipelineStageFlags2,
+    access: vk::AccessFlags2,
+}
+
+impl ImageState {
+    /// Written by the blit from the storage image.
+    const BLITTED: Self = Self {
+        layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        stage: vk::PipelineStageFlags2::BLIT,
+        access: vk::AccessFlags2::TRANSFER_WRITE,
+    };
+    /// Drawn into by the overlay. Blending *reads* the attachment too, so the access
+    /// includes READ: the blit's writes must be visible to it.
+    const COLOR_ATTACHMENT: Self = Self {
+        layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        access: vk::AccessFlags2::from_raw(
+            vk::AccessFlags2::COLOR_ATTACHMENT_READ.as_raw()
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw(),
+        ),
+    };
+    /// Read by the screenshot copy.
+    const COPY_SOURCE: Self = Self {
+        layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        stage: vk::PipelineStageFlags2::COPY,
+        access: vk::AccessFlags2::TRANSFER_READ,
+    };
+    /// Handed to the presentation engine. Presentation is synchronized by the
+    /// `render_finished` semaphore, so nothing later in this queue waits: stage NONE.
+    const PRESENT: Self = Self {
+        layout: vk::ImageLayout::PRESENT_SRC_KHR,
+        stage: vk::PipelineStageFlags2::NONE,
+        access: vk::AccessFlags2::NONE,
+    };
+}
+
+/// Record a barrier moving `image` from state `from` to `to`; returns `to`.
+fn record_transition(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    from: ImageState,
+    to: ImageState,
+) -> ImageState {
+    // Only *writes* need to be made available; a previous read just needs the execution
+    // dependency (the src stage), so read-only access bits are dropped from the src side.
+    let src_access =
+        from.access & (vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE);
+    let barrier = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(from.stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(to.stage)
+        .dst_access_mask(to.access)
+        .old_layout(from.layout)
+        .new_layout(to.layout)
+        .image(image)
+        .subresource_range(color_subresource_range())];
+    // SAFETY: `cmd` is recording; the image is alive for the whole submission and is in
+    // `from.layout` at this point of the command buffer (the caller tracks it).
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&barrier),
+        );
+    }
+    to
+}
+
+/// Blit the finished storage image into the swapchain image. Leaves the storage image in
+/// TRANSFER_SRC and returns the swapchain image's state ([`ImageState::BLITTED`]).
 fn record_blit_to_swapchain(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
     storage: &Image,
     swap_image: vk::Image,
-    readback: Option<&Buffer>,
-) {
+) -> ImageState {
     let extent = storage.extent;
     let to_transfer = [
         // Storage image: compute shader writes must be finished and visible to the
-        // transfer reads (read-after-write).
+        // transfer reads (read-after-write). ALL_TRANSFER covers both the blit and a
+        // possible screenshot copy.
         vk::ImageMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -754,11 +953,6 @@ fn record_blit_to_swapchain(
             .subresource_range(color_subresource_range()),
     ];
 
-    let layers = vk::ImageSubresourceLayers::default()
-        .aspect_mask(vk::ImageAspectFlags::COLOR)
-        .mip_level(0)
-        .base_array_layer(0)
-        .layer_count(1);
     let corner = vk::Offset3D {
         x: i32::try_from(extent.width).unwrap_or(i32::MAX),
         y: i32::try_from(extent.height).unwrap_or(i32::MAX),
@@ -768,25 +962,13 @@ fn record_blit_to_swapchain(
     // swapchain's 8-bit sRGB out (the hardware applies the sRGB encoding). Same size on
     // both sides, so no scaling happens and NEAREST filtering is exact.
     let blit = [vk::ImageBlit::default()
-        .src_subresource(layers)
+        .src_subresource(color_layers())
         .src_offsets([vk::Offset3D::default(), corner])
-        .dst_subresource(layers)
+        .dst_subresource(color_layers())
         .dst_offsets([vk::Offset3D::default(), corner])];
 
-    // Swapchain image: blit writes done -> PRESENT_SRC. Presentation is synchronized by the
-    // `render_finished` semaphore, so nothing later in this queue waits: dst is NONE.
-    let to_present = [vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::BLIT)
-        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-        .dst_stage_mask(vk::PipelineStageFlags2::NONE)
-        .dst_access_mask(vk::AccessFlags2::NONE)
-        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-        .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-        .image(swap_image)
-        .subresource_range(color_subresource_range())];
-
-    // SAFETY: `cmd` is recording; both images (and `readback`) stay alive until the
-    // submission completes; layouts match the barriers recorded just before each use.
+    // SAFETY: `cmd` is recording; both images stay alive until the submission completes;
+    // layouts match the barriers recorded just before.
     unsafe {
         device.cmd_pipeline_barrier2(
             cmd,
@@ -801,44 +983,76 @@ fn record_blit_to_swapchain(
             &blit,
             vk::Filter::NEAREST,
         );
+    }
+    ImageState::BLITTED
+}
 
-        if let Some(buffer) = readback {
-            // Raw copy of the RGBA16F pixels, rows tightly packed (row length 0 = width).
-            let region = [vk::BufferImageCopy::default()
-                .buffer_offset(0)
-                .buffer_row_length(0)
-                .buffer_image_height(0)
-                .image_subresource(layers)
-                .image_extent(vk::Extent3D {
-                    width: extent.width,
-                    height: extent.height,
-                    depth: 1,
-                })];
-            device.cmd_copy_image_to_buffer(
-                cmd,
-                storage.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                buffer.buffer,
-                &region,
-            );
-            // Make the copy's writes visible to the CPU once the fence is signalled.
-            let to_host = [vk::BufferMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                .dst_access_mask(vk::AccessFlags2::HOST_READ)
-                .buffer(buffer.buffer)
-                .offset(0)
-                .size(vk::WHOLE_SIZE)];
-            device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().buffer_memory_barriers(&to_host),
-            );
+/// Copy the screenshot's pixels into `buffer` and make them visible to the CPU once the
+/// frame's fence signals. From the swapchain image (`swap`: image + its current state,
+/// moved to TRANSFER_SRC first) or from the storage image (already TRANSFER_SRC, see
+/// [`record_blit_to_swapchain`]). Returns the swapchain image's new state.
+fn record_screenshot_copy(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    source: ShotSource,
+    swap: (vk::Image, ImageState),
+    storage: &Image,
+    buffer: &Buffer,
+) -> ImageState {
+    let (swap_image, mut swap_state) = swap;
+    let src_image = match source {
+        ShotSource::Swapchain(_) => {
+            swap_state =
+                record_transition(device, cmd, swap_image, swap_state, ImageState::COPY_SOURCE);
+            swap_image
         }
-
+        ShotSource::Storage => storage.image,
+    };
+    let extent = storage.extent; // same size as the swapchain image
+    // Raw copy of the pixels, rows tightly packed (row length 0 = width).
+    let region = [vk::BufferImageCopy::default()
+        .buffer_offset(0)
+        .buffer_row_length(0)
+        .buffer_image_height(0)
+        .image_subresource(color_layers())
+        .image_extent(vk::Extent3D {
+            width: extent.width,
+            height: extent.height,
+            depth: 1,
+        })];
+    // Make the copy's writes visible to the CPU once the fence is signalled.
+    let to_host = [vk::BufferMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COPY)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+        .dst_access_mask(vk::AccessFlags2::HOST_READ)
+        .buffer(buffer.buffer)
+        .offset(0)
+        .size(vk::WHOLE_SIZE)];
+    // SAFETY: `cmd` is recording; the source image is in TRANSFER_SRC_OPTIMAL (barrier
+    // above, or the blit's); image and buffer outlive the submission (the renderer waits
+    // for the fence before dropping the buffer); the buffer holds width x height pixels.
+    unsafe {
+        device.cmd_copy_image_to_buffer(
+            cmd,
+            src_image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            buffer.buffer,
+            &region,
+        );
         device.cmd_pipeline_barrier2(
             cmd,
-            &vk::DependencyInfo::default().image_memory_barriers(&to_present),
+            &vk::DependencyInfo::default().buffer_memory_barriers(&to_host),
         );
     }
+    swap_state
+}
+
+/// Mip 0, layer 0 of a color image (for blits and copies).
+fn color_layers() -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .mip_level(0)
+        .base_array_layer(0)
+        .layer_count(1)
 }
