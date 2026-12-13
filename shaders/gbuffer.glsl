@@ -7,9 +7,10 @@
 //
 // What a "G-buffer" is: per pixel, the *geometry* of the visible surface (depth, normal,
 // object id, motion) and its *material* (albedo, roughness), stored in images so later
-// passes can work on surfaces without tracing again. Today the compute primary pass
-// fills it; in milestone 7b a raster pass will fill the very same images, and the
-// denoiser will not notice the difference. That is the point of this interface.
+// passes can work on surfaces without tracing again. The compute primary pass fills it
+// (rt_scene.comp: a primary ray; hybrid_shade.comp: the triangle a raster pass found,
+// docs/learn/18) and the denoiser does not notice the difference. That is the point of
+// this interface.
 //
 // Images that must be compared with *last frame's* exist twice ([2], picked by the
 // frame's parity: `cur` is written now, `1 - cur` holds the previous frame's).
@@ -47,6 +48,10 @@ layout(set = DENOISE_SET, binding = 8, rgba16f) uniform image2D filter_img[4];
 layout(set = DENOISE_SET, binding = 9, rgba16f) uniform image2D hist_specular[2];
 // The renderer's output image (tonemapped, then blitted to the swapchain).
 layout(set = DENOISE_SET, binding = 10, rgba16f) uniform image2D final_output;
+// Raster primary visibility (RenderSettings.primary = Raster, docs/learn/18): written by
+// the raster pass as a color attachment, read by hybrid_shade.comp. x: instance id + 1
+// (0 = nothing drawn: sky), y: triangle index in its mesh. Unused by the RT path.
+layout(set = DENOISE_SET, binding = 11, rg32ui) uniform uimage2D gb_visibility;
 
 // Octahedral normal encoding (CPU copy and tests: denoise/math.rs `oct_encode`). A unit
 // vector has two degrees of freedom; this stores it as two numbers in [-1, 1] with even

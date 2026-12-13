@@ -308,7 +308,10 @@ options: `aa` (`Off`, `Fxaa`, `Smaa`, `Taa`; default `Taa`), `render_scale` (0.5
 fraction of the view traced, upscaled by the TAA or a bicubic filter) and `sharpen`
 (0..1, CAS sharpening). Example: `set_resource` `RenderSettings` with
 `{"aa": "Smaa", "render_scale": 1.0, "sharpen": 0}` (the "Competitive" preset). The game
-client saves these three when they change (its `client_settings.json`).
+client saves these three when they change (its `client_settings.json`). `primary`
+(`Raster`, the default, or `RayTraced`) picks how each pixel's visible surface is found:
+a raster pass or a primary ray. The image is the same (shadows are ray traced in both);
+only the GPU cost differs.
 
 ### 4.10 Jump pads and teleporters
 

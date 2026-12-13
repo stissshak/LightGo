@@ -87,12 +87,17 @@ pub struct TracePushConstants {
     /// invocation per 3x3 stratum, re-shading one pixel with last frame's random numbers
     /// (docs/learn/14, "Temporal gradients"). 0: the normal trace.
     pub gradient_mode: u32,
+    /// Raster primary path only (`hybrid_shade.comp`): GPU address of this frame's TLAS
+    /// instance array, where the shading pass finds the transform and mesh of the
+    /// instance id the visibility buffer names (0 in the ray traced path).
+    pub instances_address: u64,
 }
 
 impl TracePushConstants {
     /// Size in bytes: three 4x4 float matrices, a uvec2, two floats, a uint, a float and
-    /// a vec2 (8-byte aligned: it lands at 216 right after `lod_bias`), a vec2, a uint.
-    const SIZE: u32 = 3 * 64 + 2 * 4 + 2 * 4 + 4 + 4 + 2 * 4 + 2 * 4 + 4;
+    /// a vec2 (8-byte aligned: it lands at 216 right after `lod_bias`), a vec2, a uint,
+    /// 4 bytes of padding (a uvec2 is 8-byte aligned), a uvec2 (the address, at 240).
+    pub(crate) const SIZE: u32 = 3 * 64 + 2 * 4 + 2 * 4 + 4 + 4 + 2 * 4 + 2 * 4 + 4 + 4 + 8;
 
     /// Serialize in the shader's layout. Built field by field rather than by casting the
     /// struct to bytes, so no `unsafe` (and no padding surprises) are involved.
@@ -111,6 +116,10 @@ impl TracePushConstants {
             .chain(self.jitter.iter().flat_map(|f| f.to_ne_bytes()))
             .chain(self.gradient_offset.iter().flat_map(|f| f.to_ne_bytes()))
             .chain(self.gradient_mode.to_ne_bytes())
+            .chain(0u32.to_ne_bytes()) // padding before the 8-byte aligned uvec2
+            // uvec2 (low, high) = a little-endian u64 on every GPU we run on.
+            .chain((self.instances_address as u32).to_ne_bytes())
+            .chain(((self.instances_address >> 32) as u32).to_ne_bytes())
             .collect()
     }
 }
@@ -139,6 +148,8 @@ pub struct TracePass {
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    /// The same shading with raster primary visibility (`hybrid_shade.comp`); same layout.
+    hybrid_pipeline: vk::Pipeline,
     pool: vk::DescriptorPool,
     /// One per frame in flight (freed with the pool).
     sets: Vec<vk::DescriptorSet>,
@@ -169,6 +180,7 @@ impl TracePass {
             set_layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
+            hybrid_pipeline: vk::Pipeline::null(),
             pool: vk::DescriptorPool::null(),
             sets: Vec::new(),
         };
@@ -229,22 +241,18 @@ impl TracePass {
             )?;
         }
 
-        let module = shader::create_module(d, shader::RT_SCENE_COMP, "rt_scene.comp")?;
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
-            .name(c"main");
-        let pipeline_info = [vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(this.pipeline_layout)];
-        // SAFETY: the module and layout are valid and match the shader's interface.
-        let pipelines =
-            unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &pipeline_info, None) };
-        // SAFETY: the module is only needed during pipeline creation, which is over.
-        unsafe { d.destroy_shader_module(module, None) };
-        this.pipeline = pipelines
-            .map_err(|(_, err)| err)
-            .context("failed to create the ray tracing compute pipeline")?[0];
+        this.pipeline = create_compute(
+            d,
+            this.pipeline_layout,
+            shader::RT_SCENE_COMP,
+            "rt_scene.comp",
+        )?;
+        this.hybrid_pipeline = create_compute(
+            d,
+            this.pipeline_layout,
+            shader::HYBRID_SHADE_COMP,
+            "hybrid_shade.comp",
+        )?;
 
         let count = u32::try_from(frames_in_flight)?;
         let pool_sizes = [
@@ -320,6 +328,9 @@ impl TracePass {
 
     /// Record the dispatch: one invocation per pixel of `extent`, using frame `frame`'s set.
     /// The G-buffer images (`gbuffer` set) are always in the GENERAL layout.
+    /// `raster_primary`: run `hybrid_shade.comp` (visibility from the raster pass, see
+    /// `raster_pass.rs`) instead of `rt_scene.comp`.
+    #[allow(clippy::too_many_arguments)] // all distinct per-dispatch inputs
     pub fn record(
         &self,
         cmd: vk::CommandBuffer,
@@ -328,13 +339,19 @@ impl TracePass {
         gbuffer: vk::DescriptorSet,
         push: &TracePushConstants,
         extent: vk::Extent2D,
+        raster_primary: bool,
     ) {
         let bytes = push.to_bytes();
+        let pipeline = if raster_primary {
+            self.hybrid_pipeline
+        } else {
+            self.pipeline
+        };
         // SAFETY: `cmd` is recording; pipeline, layout and set are valid and compatible;
         // the push constant bytes match the declared range.
         unsafe {
             self.device
-                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -369,12 +386,38 @@ impl Drop for TracePass {
         unsafe {
             self.device.destroy_descriptor_pool(self.pool, None);
             self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline(self.hybrid_pipeline, None);
             self.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.set_layout, None);
         }
     }
+}
+
+/// One compute pipeline of `spirv` with `layout`.
+fn create_compute(
+    d: &ash::Device,
+    layout: vk::PipelineLayout,
+    spirv: &[u8],
+    name: &str,
+) -> Result<vk::Pipeline> {
+    let module = shader::create_module(d, spirv, name)?;
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(c"main");
+    let pipeline_info = [vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(layout)];
+    // SAFETY: the module and layout are valid and match the shader's interface.
+    let pipelines =
+        unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &pipeline_info, None) };
+    // SAFETY: the module is only needed during pipeline creation, which is over.
+    unsafe { d.destroy_shader_module(module, None) };
+    Ok(pipelines
+        .map_err(|(_, err)| err)
+        .with_context(|| format!("failed to create the {name} compute pipeline"))?[0])
 }
 
 #[cfg(test)]
@@ -395,6 +438,7 @@ mod tests {
             jitter: [0.125, -0.375],
             gradient_offset: [0.25, 0.5],
             gradient_mode: 1,
+            instances_address: 0x1234_5678_9abc_def0,
         };
         let bytes = push.to_bytes();
         assert_eq!(bytes.len(), TracePushConstants::SIZE as usize);
@@ -413,5 +457,7 @@ mod tests {
         assert_eq!((float_at(216), float_at(220)), (0.125, -0.375)); // jitter
         assert_eq!((float_at(224), float_at(228)), (0.25, 0.5)); // gradient_offset
         assert_eq!(u32_at(232), 1); // gradient_mode
+        // instances_address: uvec2 at 240 (8-byte aligned), low half first.
+        assert_eq!((u32_at(240), u32_at(244)), (0x9abc_def0, 0x1234_5678));
     }
 }

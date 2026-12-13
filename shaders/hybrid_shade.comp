@@ -1,0 +1,8 @@
+// Hybrid renderer's shading pass (RenderSettings.primary = Raster, docs/learn/18).
+// Primary visibility comes from the raster pass's visibility buffer (gb_visibility:
+// instance + triangle per pixel) instead of a primary ray; the rest (materials, lights,
+// ray-query shadows, G-buffer outputs, A-SVGF gradient mode) is the exact same code as
+// rt_scene.comp, from scene_shading.glsl.
+#version 460
+#define RASTER_PRIMARY 1
+#include "scene_shading.glsl"

@@ -161,6 +161,8 @@ pub struct GpuMesh {
     positions: Buffer,
     attributes: Buffer,
     indices: Buffer,
+    /// Indices (3 per triangle): the raster pass draws this many vertices.
+    pub index_count: u32,
 }
 
 impl GpuMesh {
@@ -219,6 +221,7 @@ impl GpuMesh {
             positions: position_buffer,
             attributes: attribute_buffer,
             indices: index_buffer,
+            index_count: u32::try_from(mesh.indices.len())?,
         })
     }
 

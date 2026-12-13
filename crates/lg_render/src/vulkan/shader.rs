@@ -13,6 +13,14 @@ use ash::vk;
 
 /// SPIR-V of `shaders/rt_scene.comp`.
 pub const RT_SCENE_COMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt_scene.comp.spv"));
+/// SPIR-V of `shaders/hybrid_shade.comp` (the raster path's shading pass).
+pub const HYBRID_SHADE_COMP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/hybrid_shade.comp.spv"));
+/// SPIR-V of the raster visibility pass (`shaders/gbuffer_raster.*`, `raster_pass.rs`).
+pub const GBUFFER_RASTER_VERT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gbuffer_raster.vert.spv"));
+pub const GBUFFER_RASTER_FRAG: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gbuffer_raster.frag.spv"));
 /// SPIR-V of the denoiser passes (`shaders/denoise_*.comp`, see `denoise/pass.rs`).
 pub const DENOISE_TEMPORAL_COMP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/denoise_temporal.comp.spv"));
@@ -67,6 +75,9 @@ mod tests {
     fn embedded_shaders_are_spirv() {
         for spirv in [
             RT_SCENE_COMP,
+            HYBRID_SHADE_COMP,
+            GBUFFER_RASTER_VERT,
+            GBUFFER_RASTER_FRAG,
             OVERLAY_VERT,
             OVERLAY_FRAG,
             DENOISE_TEMPORAL_COMP,

@@ -286,6 +286,12 @@ pub struct FrameTlas {
 }
 
 impl FrameTlas {
+    /// GPU address of the instance array (`VkAccelerationStructureInstanceKHR[]`): the
+    /// raster path's shading pass reads instance transforms and mesh indices from it.
+    pub fn instances_address(&self) -> vk::DeviceAddress {
+        self.instances.device_address
+    }
+
     /// Create an (unbuilt) TLAS that can hold up to `max_instances` instances.
     pub fn new(
         device: &Device,

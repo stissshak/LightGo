@@ -44,6 +44,55 @@ pub struct RenderSettings {
     /// Contrast Adaptive Sharpening after AA and upscaling, 0 (off)..1 (strong).
     #[reflect(range(0.0, 1.0))]
     pub sharpen: f32,
+    /// How primary visibility (what each pixel sees) is found: RayTraced (a ray per pixel)
+    /// or Raster (the hybrid renderer: a raster pass, then ray traced shadows). The
+    /// image is the same; only the cost differs (docs/learn/18-hybrid-rendering.md).
+    pub primary: PrimaryVisibility,
+}
+
+/// How the renderer finds the surface each pixel sees (same variants as
+/// `lg_render::PrimaryVisibility`). See `docs/learn/18-hybrid-rendering.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, lg_reflect::Reflect)]
+pub enum PrimaryVisibility {
+    /// A primary ray per pixel (ray query into the TLAS).
+    RayTraced,
+    /// The rasterizer draws a visibility buffer; shading still traces shadow rays. The
+    /// default: the same image as RayTraced (RMSE < 1/255), slightly cheaper.
+    #[default]
+    Raster,
+}
+
+impl PrimaryVisibility {
+    /// Every mode, in menu order.
+    pub const ALL: [Self; 2] = [Self::RayTraced, Self::Raster];
+
+    /// Menu label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RayTraced => "Ray traced",
+            Self::Raster => "Raster (hybrid)",
+        }
+    }
+
+    /// Short name (the client's `LIGHTGO_PRIMARY` values: `rt`, `raster`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RayTraced => "rt",
+            Self::Raster => "raster",
+        }
+    }
+
+    /// Parse [`PrimaryVisibility::name`] (also accepts `raytraced`, `ray`, `hybrid`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "rt" | "ray" | "raytraced" | "ray_traced" => Some(Self::RayTraced),
+            "raster" | "hybrid" => Some(Self::Raster),
+            _ => None,
+        }
+    }
 }
 
 impl Default for RenderSettings {
@@ -73,6 +122,7 @@ impl RenderSettings {
             aa,
             render_scale,
             sharpen,
+            primary: PrimaryVisibility::Raster,
         }
     }
 
@@ -349,6 +399,20 @@ mod tests {
             r.set_path(&mut world, "sharpen", Value::Float(-0.1))
                 .is_err()
         );
+        // Primary visibility (docs/learn/18): enum by variant name, Raster by default.
+        assert_eq!(RenderSettings::default().primary, PrimaryVisibility::Raster);
+        r.set_path(&mut world, "primary", Value::from("RayTraced"))
+            .unwrap();
+        assert_eq!(
+            world.resource::<RenderSettings>().unwrap().primary,
+            PrimaryVisibility::RayTraced
+        );
+        assert!(
+            r.set_path(&mut world, "primary", Value::from("PathTraced"))
+                .is_err()
+        );
+        let built: RenderSettings = lg_reflect::from_json(r#"{"primary": "RayTraced"}"#).unwrap();
+        assert_eq!(built.primary, PrimaryVisibility::RayTraced);
         // Partial JSON fills the rest from Default.
         let built: RenderSettings = lg_reflect::from_json(r#"{"denoiser": false}"#).unwrap();
         assert_eq!(
@@ -400,6 +464,18 @@ mod tests {
         for aa in AntiAliasing::ALL {
             assert_eq!(AntiAliasing::from_name(aa.name()), Some(aa));
         }
+    }
+
+    #[test]
+    fn primary_visibility_names_round_trip() {
+        for p in PrimaryVisibility::ALL {
+            assert_eq!(PrimaryVisibility::from_name(p.name()), Some(p));
+        }
+        assert_eq!(
+            PrimaryVisibility::from_name(" Hybrid "),
+            Some(PrimaryVisibility::Raster)
+        );
+        assert_eq!(PrimaryVisibility::from_name("pathtraced"), None);
     }
 
     #[test]

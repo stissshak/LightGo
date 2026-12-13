@@ -83,8 +83,9 @@ reflected image and a roughness-driven spatial filter. Not needed for direct hig
 "G-buffer" (geometry buffer) = per-pixel images describing *what surface the pixel
 sees*: depth, normal, object id, albedo, roughness, motion. `shaders/gbuffer.glsl`
 declares them as **one descriptor set**. The ray tracer binds it as set 2, the denoiser
-passes as set 0. A future raster G-buffer pass (M7b hybrid rendering) can write the same
-images and the denoiser will not notice. Layout and formats:
+passes as set 0. The hybrid renderer (M7b stage 2, `18-hybrid-rendering.md`) fills the
+same images from a raster visibility pass and the denoiser does not notice (binding 11,
+`gb_visibility`, is that pass's output). Layout and formats:
 
 | binding | image | format | content |
 |---|---|---|---|
@@ -97,6 +98,7 @@ images and the denoiser will not notice. Layout and formats:
 | 8 | `filter_img[4]` | RGBA16F | diffuse history x2, ping, pong (rgb + variance in a) |
 | 9 | `hist_specular[2]` | RGBA16F | specular history, history length in a |
 | 10 | `final_output` | RGBA16F | the tonemapped image the renderer blits to the swapchain |
+| 11 | `gb_visibility` | RG32UI | raster path only: instance id + 1, triangle index (docs/learn/18) |
 
 The `[2]` arrays are double-buffered: this frame writes index `parity`, reads last
 frame's `1 - parity`. Indexing an image array with a push constant needs the device

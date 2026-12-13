@@ -763,7 +763,7 @@ mod tests {
             .collect();
         assert!(offsets.len() >= 5, "{offsets:?}");
         // Must match the shader's copy of the hash.
-        let glsl = include_str!("../../../../shaders/rt_scene.comp");
+        let glsl = include_str!("../../../../shaders/scene_shading.glsl");
         assert!(glsl.contains("0x7feb352du") && glsl.contains("0x846ca68bu"));
     }
 

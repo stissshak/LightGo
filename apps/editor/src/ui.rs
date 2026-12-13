@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, Pos2, Stroke};
 use lg_command::{Command, EntityRef};
-use lg_engine::{AntiAliasing, DebugView, QualityPreset, RenderSettings};
+use lg_engine::{AntiAliasing, DebugView, PrimaryVisibility, QualityPreset, RenderSettings};
 use lg_math::{Transform, Vec2, Vec3};
 use lg_reflect::ReflectWorldExt;
 
@@ -1377,6 +1377,16 @@ fn anti_aliasing_menu(ui: &mut egui::Ui, s: &mut RenderSettings) {
     ui.label(egui::RichText::new("Mode").weak());
     for aa in AntiAliasing::ALL {
         ui.radio_value(&mut s.aa, aa, aa.label());
+    }
+    ui.separator();
+    // Not anti-aliasing, but the same "how the frame is rendered" family (docs/learn/18).
+    ui.label(egui::RichText::new("Primary visibility").weak())
+        .on_hover_text(
+            "How each pixel's visible surface is found: a primary ray, or the hybrid \
+             renderer's raster pass (shadows stay ray traced). Same image, different cost.",
+        );
+    for p in PrimaryVisibility::ALL {
+        ui.radio_value(&mut s.primary, p, p.label());
     }
     ui.separator();
     ui.add(

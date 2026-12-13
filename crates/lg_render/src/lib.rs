@@ -40,6 +40,7 @@ mod overlay;
 mod overlay_pass;
 pub mod pbr;
 pub mod post;
+pub mod raster_pass;
 mod renderer;
 mod scene;
 mod screenshot;
@@ -52,7 +53,7 @@ pub use dynamic::{DynamicInstance, MaterialDesc, MeshHandle};
 pub use gpu_timer::GpuPassTime;
 pub use lights::{Environment, Light, LightType, MAX_LIGHTS};
 pub use overlay::{Anchor, Color, Overlay, OverlayVertex, srgb_to_linear, text_size};
-pub use post::{AntiAliasing, PostSettings};
+pub use post::{AntiAliasing, PostSettings, PrimaryVisibility};
 pub use renderer::{
     FrameParams, LevelInstance, PresentModePreference, Renderer, RendererOptions, Screenshot,
     Viewport, WaitStats,

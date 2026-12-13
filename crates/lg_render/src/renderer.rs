@@ -60,7 +60,7 @@ use crate::lights::{Environment, FrameLights, GpuLight, Light, LightingState};
 use crate::overlay::Overlay;
 use crate::overlay_pass::OverlayPass;
 use crate::post::pass::{Jitter, PostFrame, PostImages, PostProcessor, record_post};
-use crate::post::{PostSettings, UpscaleImage, math as pmath};
+use crate::post::{PostSettings, PrimaryVisibility, UpscaleImage, math as pmath};
 use crate::scene::{GpuMesh, GpuScene, ShadingTables};
 use crate::screenshot;
 use crate::textures::{FIRST_FREE_SLOT, TextureArray};
@@ -213,6 +213,8 @@ pub struct Renderer {
     // GPU memory -> allocator -> device -> surface -> instance. TLASes reference the
     // scene's BLASes by address, so they go first.
     trace_pass: TracePass,
+    /// The hybrid renderer's raster visibility pass (`PrimaryVisibility::Raster`).
+    raster_pass: crate::raster_pass::RasterPass,
     /// Anti-aliasing / upscaling / sharpening pipelines, set and lookup textures (before
     /// `denoiser`: its pipeline layout uses the denoiser's set layout too).
     post: PostProcessor,
@@ -277,6 +279,8 @@ pub struct Renderer {
     /// to reuse the allocations.
     instance_list: Vec<vk::AccelerationStructureInstanceKHR>,
     instance_data: Vec<GpuInstanceData>,
+    /// This frame's raster draws (one per TLAS instance, same order), raster path only.
+    raster_draws: Vec<crate::raster_pass::RasterDraw>,
     frames: Vec<Frame>,
     swapchain: Option<Swapchain>,
     allocator: GpuAllocator,
@@ -340,6 +344,7 @@ impl Renderer {
             textures.set_layout,
             denoiser.set_layout,
         )?;
+        let raster_pass = crate::raster_pass::RasterPass::new(&device, textures.set_layout)?;
         let gpu_timer = GpuTimer::new(&device, &instance.instance, FRAMES_IN_FLIGHT)?;
         // Built for the usual swapchain format; `recreate_swapchain` rebuilds its pipeline
         // if the surface gives us another one.
@@ -359,6 +364,7 @@ impl Renderer {
 
         let mut renderer = Self {
             trace_pass,
+            raster_pass,
             post,
             denoiser,
             gpu_timer,
@@ -385,6 +391,7 @@ impl Renderer {
             dynamic,
             textures,
             instance_list: Vec::new(),
+            raster_draws: Vec::new(),
             instance_data: Vec::new(),
             frames,
             swapchain: None,
@@ -741,7 +748,7 @@ impl Renderer {
             for (label, t) in times {
                 self.pass_times.add(label, t);
                 match label {
-                    "trace" => self.wait_stats.trace_gpu += t,
+                    "trace" | "raster" | "shade" => self.wait_stats.trace_gpu += t,
                     "gradient" | "grad_filter" | "temporal" | "variance" | "atrous"
                     | "composite" => {
                         self.wait_stats.denoise_gpu += t;
@@ -956,8 +963,31 @@ impl Renderer {
         let mut push = frame_push_constants(traced, params, proj, prev_view_proj, parity);
         push.jitter = jitter.to_array();
         push.lod_bias = pmath::texture_lod_bias(temporal, traced.height, output.height);
+        let raster_primary = post_settings.primary == PrimaryVisibility::Raster;
         if let Some(timer) = &mut self.gpu_timer {
             timer.record_start(cmd, self.frame_index);
+        }
+        if raster_primary {
+            // Hybrid renderer (docs/learn/18): rasterize which triangle each pixel sees,
+            // with the same jittered projection the rays would use (reversed-Z for the
+            // depth test only), so both paths sample the very same positions. The
+            // shading pass then finds instance transforms in the TLAS instance array.
+            push.instances_address = self.frame_instances[self.frame_index]
+                .tlas
+                .instances_address();
+            self.raster_pass.record(
+                cmd,
+                self.textures.set,
+                (gbuffer.visibility.image, gbuffer.visibility.view),
+                (gbuffer.raster_depth.image, gbuffer.raster_depth.view),
+                traced,
+                crate::raster_pass::reverse_z(proj) * dmath::view_matrix(&params.camera_transform),
+                push.lod_bias,
+                &self.raster_draws,
+            );
+            if let Some(timer) = &mut self.gpu_timer {
+                timer.mark(cmd, self.frame_index, "raster");
+            }
         }
         // A-SVGF temporal gradients (docs/learn/14): *before* the trace, because it
         // compares with last frame's noisy lighting, which the trace overwrites. Needs a
@@ -982,6 +1012,7 @@ impl Renderer {
                     width: w,
                     height: h,
                 },
+                raster_primary,
             );
             if let Some(timer) = &mut self.gpu_timer {
                 timer.mark(cmd, self.frame_index, "gradient");
@@ -997,9 +1028,12 @@ impl Renderer {
             self.denoiser.set,
             &push,
             traced,
+            raster_primary,
         );
         if let Some(timer) = &mut self.gpu_timer {
-            timer.mark(cmd, self.frame_index, "trace");
+            // Raster path: this pass shades the visibility buffer (no primary rays).
+            let label = if raster_primary { "shade" } else { "trace" };
+            timer.mark(cmd, self.frame_index, label);
         }
         record_compute_barrier(device, cmd);
         let exposure = self.lighting.exposure();
@@ -1273,6 +1307,38 @@ impl Renderer {
                 ..GpuInstanceData::UNTINTED
             });
         }
+        // The raster path's draws: the same instances, in the same order (the
+        // visibility buffer stores the index into this list = the TLAS instance id).
+        self.raster_draws.clear();
+        if self.post_settings.primary == PrimaryVisibility::Raster {
+            let scene_meshes = self.scene.mesh_infos.len();
+            for inst in &self.instance_list {
+                let mesh = inst.instance_custom_index_and_mask.low_24() as usize;
+                let (info, index_count) = if mesh < scene_meshes {
+                    (
+                        self.scene.mesh_infos[mesh],
+                        self.scene.meshes[mesh].index_count,
+                    )
+                } else {
+                    let i = mesh - scene_meshes;
+                    let count = self
+                        .dynamic
+                        .get(MeshHandle(u32::try_from(i)?))
+                        .map_or(0, |m| m.index_count);
+                    (self.dynamic.mesh_infos()[i], count)
+                };
+                let m = inst.transform.matrix;
+                self.raster_draws.push(crate::raster_pass::RasterDraw {
+                    rows: [
+                        [m[0], m[1], m[2], m[3]],
+                        [m[4], m[5], m[6], m[7]],
+                        [m[8], m[9], m[10], m[11]],
+                    ],
+                    mesh: info,
+                    index_count,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -1392,6 +1458,7 @@ fn frame_push_constants(
         jitter: [0.0; 2],
         gradient_offset: [0.0; 2],
         gradient_mode: 0,
+        instances_address: 0,
     }
 }
 

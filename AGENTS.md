@@ -170,7 +170,7 @@ writes a G-buffer + split lighting (`shaders/gbuffer.glsl`, one descriptor set);
 compute passes (`denoise_*.comp`) filter it, plus A-SVGF temporal gradients (the trace's
 `gradient_mode` dispatch before the trace + `denoise_gradient.comp`; docs/learn/14 9b).
 The binding table in `denoise/pass.rs`, the
-push constants (`DenoisePush` 64 B, trace push 236 B) and the CPU math copies in
+push constants (`DenoisePush` 64 B, trace push 248 B) and the CPU math copies in
 `denoise/math.rs` have tests that tie them to the shaders: change both together. Moving
 things need a stable `key` (`LevelInstance`/`DynamicInstance`) for motion vectors; a
 teleport/cut of the camera sets `FrameParams::reset_history`. Debug with
@@ -187,6 +187,15 @@ upscale (non-TAA modes below scale 1), then CAS; the final image is blitted from
 textures are third-party data (`crates/lg_render/data/smaa/README.md`, MIT). Player
 options live in `RenderSettings` (`aa`, `render_scale`, `sharpen`, `QualityPreset`); the
 client saves them (`apps/client/src/settings.rs`).
+
+**Hybrid renderer** (`docs/learn/18-hybrid-rendering.md`, `RenderSettings.primary` =
+`Raster` (default) | `RayTraced`, client `LIGHTGO_PRIMARY=raster|rt`): a raster pass
+(`raster_pass.rs`, `gbuffer_raster.vert/.frag`, dynamic rendering, reversed-Z, vertex
+pulling, one draw per TLAS instance in TLAS order) writes a *visibility buffer* (instance
+id + 1, triangle; G-buffer binding 11); `hybrid_shade.comp` then runs the same shader as
+`rt_scene.comp` (both are `scene_shading.glsl`, `#ifdef RASTER_PRIMARY`), intersecting the
+pixel's camera ray with that triangle instead of tracing it. Edit shading in
+`scene_shading.glsl` only. GPU timer labels: `raster` + `shade` vs `trace`.
 
 **Arena volumes** (`docs/learn/16-arena-gameplay-volumes.md`, `crates/lg_engine/src/gameplay.rs`,
 `crates/lg_game/src/gameplay.rs`): `TriggerVolume` + `JumpPad` / `Teleporter` (destination
