@@ -21,4 +21,6 @@ pub mod player;
 pub use app::{App, AppExit, CurrentTick, FixedDt, FrameAlpha, FrameDt, Plugin, Stage};
 pub use input::{Buttons, InputDecodeError, PlayerInput};
 pub use interp::{Camera, CameraSnapshot, PreviousTransform, RenderObject, RenderSnapshot};
-// (movement/player re-exports added once implemented)
+pub use movement::{
+    Aabb, AabbWorld, CollisionWorld, HalfSpace, MoveConfig, MoveState, SweepHit, step,
+};
