@@ -63,12 +63,16 @@
 //!   F3 toggles the FPS / network status line.
 //! - `LIGHTGO_NETSIM="latency=40,jitter=5,loss=2"` (network mode) simulates a bad network
 //!   on our socket (see `docs/learn/06-netcode.md`).
+//! - Sound (`audio.rs`, `docs/learn/17-audio.md`): `LIGHTGO_MUTE=1` opens no audio device
+//!   at all. Volumes are in the settings file's `audio` section
+//!   (`{"audio": {"master": 0.8, "sfx": 1.0}}`, 0..1).
 //!
 //! The once-per-second FPS log line also says where the CPU waited (GPU fence, swapchain
 //! acquire, present). On Wayland a window that nobody can see (hidden behind others,
 //! minimized, or the screen is locked) is throttled by the compositor, about 20 FPS on
 //! KWin: the line then flags it, because that number says nothing about engine speed.
 
+mod audio;
 mod bots;
 mod effects;
 mod game;
@@ -164,6 +168,8 @@ struct Client {
     /// The graphics options as last loaded or saved: when the world's differ (F4-F6, a
     /// tool), they are saved.
     graphics_saved: settings::Graphics,
+    /// Sound (`audio.rs`); `None` until `init`.
+    audio: Option<audio::GameAudio>,
 }
 
 struct SmokeTest {
@@ -214,6 +220,7 @@ impl Client {
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|s| *s > 0.0),
             graphics_saved: settings::Graphics::default(),
+            audio: None,
         }
     }
 }
@@ -277,6 +284,7 @@ impl App for Client {
         self.hud.set_stats(0.0, session.title());
         self.session = Some(session);
         self.renderer = Some(renderer);
+        self.audio = Some(audio::GameAudio::new(settings::audio_volumes()));
         log::info!("Click the window to capture the mouse; Escape releases it");
         let now = Instant::now();
         self.last_frame = now;
@@ -374,6 +382,9 @@ impl App for Client {
             None => &mut self.no_remote_sim,
         };
         let view = session.frame(&frame_input, frame_time, sim);
+        if let Some(audio) = &mut self.audio {
+            audio.frame(session.as_mut(), &view, frame_time);
+        }
 
         // Tool requests: after simulating, before drawing (see remote.rs for why).
         if let Some(remote) = &mut self.remote {

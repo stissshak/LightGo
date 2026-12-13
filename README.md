@@ -103,6 +103,11 @@ menu, MCP, scene files) and work online without prediction corrections
 `LIGHTGO_LEVEL=scenes/arena_demo.json cargo run --release -p client` (offline), or start the
 server with the same `LIGHTGO_LEVEL` and `--connect` to it.
 
+Sound: shots, explosions, hit markers, footsteps and jumps, positioned in 3D
+(`crates/lg_audio`, `docs/learn/17-audio.md`). Volumes: `{"audio": {"master": 0.8, "sfx": 1.0}}`
+in `client_settings.json`; `LIGHTGO_MUTE=1` disables audio. Without a sound device the game
+runs silently. Placeholder sounds are generated: `cargo run -p lg_audio --example gen_sounds`.
+
 ## LLM interface (MCP)
 
 `lightgo-mcp` is an [MCP](https://modelcontextprotocol.io) server: it lets an LLM client

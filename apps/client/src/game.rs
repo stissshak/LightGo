@@ -206,6 +206,12 @@ impl Session for Game {
         false
     }
 
+    fn own_movement(&self) -> Option<lg_engine::MoveState> {
+        let world = self.app.world();
+        let player = world.resource::<LocalPlayer>()?.0;
+        world.get::<lg_engine::MoveState>(player).copied()
+    }
+
     fn current_tick(&self) -> Option<u32> {
         Some(Game::current_tick(self))
     }

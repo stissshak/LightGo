@@ -56,6 +56,7 @@ merge gate. Keep `Cargo.lock` committed and current (`--locked`).
 | `crates/lg_net` | UDP transport, snapshots, prediction, interpolation | no |
 | `crates/lg_game` | game rules shared by server and client: level loading, spawns, combat, server/client loops, bots | no |
 | `crates/lg_remote` | loopback TCP endpoint so tools drive a running app | no |
+| `crates/lg_audio` | sound effects (kira/cpal): silent fallback without a device, own 3D attenuation/panning, footstep tracker, generator of `assets/sounds/*.wav` (`committed_files_match_the_generator`); client and editor only, never the server | no |
 | `crates/lg_platform` | winit window + input as plain data | yes (is platform) |
 | `crates/lg_render` | Vulkan renderer (ray traced scene, overlay/HUD) | yes (is render) |
 | `apps/client` | game client (offline, `--connect`, `--remote`) | yes |
@@ -71,7 +72,9 @@ merge gate. Keep `Cargo.lock` committed and current (`--locked`).
 
 1. **Simulation crates never depend on `lg_render` or `lg_platform`** (`lg_ecs`,
    `lg_engine`, `lg_net`, `lg_game`, `lg_command`, `lg_reflect`, `lg_remote`, and later
-   `lg_physics`): the dedicated server is headless and links them.
+   `lg_physics`): the dedicated server is headless and links them. Nor on `lg_audio`:
+   audio is presentation, fed one way by events (`lg_game::GameSound`), never read back
+   (`apps/server/tests/headless_deps.rs` checks the server's tree).
 2. **Gameplay never reads wall-clock time.** Use `Tick` / `CurrentTick` and
    `FixedClock::dt()` / `FixedDt`. Systems in `Stage::FixedUpdate` must be deterministic;
    `Stage::Update` / `Extract` must not change server-relevant state.

@@ -19,6 +19,8 @@ lg_math.workspace = true
 # Remote control (`--remote`): the level as editable entities, driven by lightgo-mcp.
 lg_command.workspace = true
 lg_remote.workspace = true
+# Sound effects (client only: the server never links audio).
+lg_audio.workspace = true
 serde_json.workspace = true
 log.workspace = true
 anyhow.workspace = true

@@ -23,6 +23,7 @@ lg_reflect = { path = "crates/lg_reflect" }
 lg_reflect_derive = { path = "crates/lg_reflect_derive" }
 lg_command = { path = "crates/lg_command" }
 lg_remote = { path = "crates/lg_remote" }
+lg_audio = { path = "crates/lg_audio" }
 
 # External
 ash = "0.38"
@@ -69,6 +70,13 @@ egui = "0.35"
 # winit 0.30 <-> egui input translation (keys, text, IME, clipboard, cursor icons). Its
 # `links` feature (open URLs in a browser) is left out: the editor has no links.
 egui-winit = { version = "0.35", default-features = false, features = ["clipboard", "wayland", "x11"] }
+# Game audio (lg_audio; client and editor only, never the server): mixer, tracks, tweens,
+# WAV decoding and a cpal output (WASAPI on Windows, ALSA on Linux, which PipeWire and
+# PulseAudio also serve). 0.12 builds on our Rust 1.93. No default features: we only decode
+# PCM WAV (`wav` = the RIFF container, `pcm` = the sample codec inside it), and skip
+# `cpal-realtime-dbus` (asks the desktop for a realtime audio thread over D-Bus: one more
+# system library for little gain at our scale).
+kira = { version = "0.12", default-features = false, features = ["cpal", "wav", "pcm"] }
 # Ctrl+C / SIGTERM handler for the dedicated server (clean shutdown: send disconnects).
 ctrlc = { version = "3.4", features = ["termination"] }
 

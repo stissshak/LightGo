@@ -191,6 +191,23 @@ impl Session for NetGame {
         self.mapper.clear();
     }
 
+    fn drain_sounds(&mut self) -> Vec<lg_game::GameSound> {
+        self.session.drain_sounds()
+    }
+
+    fn own_movement(&self) -> Option<lg_engine::MoveState> {
+        // Dead (waiting to respawn): no footsteps from the frozen body.
+        let dead = self
+            .session
+            .combat()
+            .own()
+            .is_some_and(|o| o.respawn_tick.is_some());
+        if dead {
+            return None;
+        }
+        self.session.replication().own_state()
+    }
+
     fn set_sensitivity(&mut self, radians_per_px: f32) {
         self.mapper.set_sensitivity(radians_per_px);
     }

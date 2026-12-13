@@ -10,7 +10,8 @@
 use std::time::Duration;
 
 use lg_ecs::World;
-use lg_engine::FrameInput;
+use lg_engine::{FrameInput, MoveState};
+use lg_game::GameSound;
 use lg_math::Transform;
 
 use crate::hud::HudState;
@@ -92,4 +93,16 @@ pub trait Session {
     /// Put this frame's gameplay data (health, ammo, hit marker, kill feed, death screen)
     /// into the HUD. The default (offline play: no weapons yet) leaves it untouched.
     fn fill_hud(&self, _hud: &mut HudState) {}
+
+    /// Sounds produced since the last call (shots, explosions, hits: see
+    /// `lg_game::GameSound`), for `audio.rs`. The default (offline: no weapons) has none.
+    fn drain_sounds(&mut self) -> Vec<GameSound> {
+        Vec::new()
+    }
+
+    /// The local player's movement state for footsteps (`audio.rs`), `None` while there
+    /// is no live player to move (connecting, dead).
+    fn own_movement(&self) -> Option<MoveState> {
+        None
+    }
 }

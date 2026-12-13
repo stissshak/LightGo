@@ -51,6 +51,29 @@ struct WeaponEntry {
     state: WeaponState,
 }
 
+/// Most queued [`GameSound`]s kept when nobody drains them (the headless bot, tests).
+const MAX_QUEUED_SOUNDS: usize = 64;
+
+/// Something the player should *hear* this frame, for the client's audio
+/// (`crates/lg_audio`). Presentation only: produced from the same predicted / received
+/// data as the visual effects, never read back by the simulation. Drained with
+/// [`ClientCombat::drain_sounds`] (via `NetSession::drain_sounds`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GameSound {
+    /// We fired (predicted: heard the instant we click, like the tracer).
+    OwnShot { weapon: u8 },
+    /// Another player fired, at the moment the interpolated view shows it.
+    RemoteShot { weapon: u8, position: Vec3 },
+    /// A rocket exploded (anyone's), from the server.
+    Explosion { position: Vec3 },
+    /// The server confirmed one of our hits.
+    HitConfirmed { headshot: bool, killed: bool },
+    /// We took damage.
+    Hurt { damage: u8 },
+    /// We came back to life.
+    Respawned,
+}
+
 /// A line to draw for a hitscan shot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tracer {
@@ -110,9 +133,11 @@ pub struct ClientCombat {
     explosions: VecDeque<(Instant, Vec3, u8)>,
     predicted_rockets: Vec<Projectile>,
     remote_fire: BTreeMap<u32, u8>,
-    /// Remote hitscan shots waiting for the render time to reach their tick.
-    pending_remote_shots: VecDeque<(Tick, u32)>,
+    /// Remote shots (player, weapon) waiting for the render time to reach their tick.
+    pending_remote_shots: VecDeque<(Tick, u32, u8)>,
     stats: ClientCombatStats,
+    /// Sounds for the client to play (see [`GameSound`]).
+    sounds: Vec<GameSound>,
 }
 
 impl ClientCombat {
@@ -135,7 +160,21 @@ impl ClientCombat {
             remote_fire: BTreeMap::new(),
             pending_remote_shots: VecDeque::new(),
             stats: ClientCombatStats::default(),
+            sounds: Vec::new(),
         }
+    }
+
+    /// Queue a sound; the oldest are dropped if nobody drains the queue.
+    fn sound(&mut self, s: GameSound) {
+        if self.sounds.len() >= MAX_QUEUED_SOUNDS {
+            self.sounds.remove(0);
+        }
+        self.sounds.push(s);
+    }
+
+    /// The sounds produced since the last call (oldest first).
+    pub fn drain_sounds(&mut self) -> Vec<GameSound> {
+        std::mem::take(&mut self.sounds)
     }
 
     pub fn set_me(&mut self, id: u32) {
@@ -205,7 +244,10 @@ impl ClientCombat {
                     );
                     freeze = Some((snap.tick.next(), r));
                 }
-                (Some(_), None) => log::info!("You respawned with {} health", c.health),
+                (Some(_), None) => {
+                    log::info!("You respawned with {} health", c.health);
+                    self.sound(GameSound::Respawned);
+                }
                 _ => {}
             }
             // Weapon reconciliation (see the module docs).
@@ -251,6 +293,7 @@ impl ClientCombat {
                         if headshot { " (headshot)" } else { "" },
                         if killed { ", killed" } else { "" }
                     );
+                    self.sound(GameSound::HitConfirmed { headshot, killed });
                     self.hit_markers.push_back((
                         now,
                         HitMarker {
@@ -264,6 +307,7 @@ impl ClientCombat {
                 }
                 GameEventKind::Hurt { attacker, damage } => {
                     log::debug!("Hurt by player {attacker} for {damage}");
+                    self.sound(GameSound::Hurt { damage });
                     self.damage_taken.push_back((
                         now,
                         DamageTaken {
@@ -275,8 +319,9 @@ impl ClientCombat {
                 }
                 GameEventKind::Explosion { pos, weapon } => {
                     self.stats.explosions_seen += 1;
-                    self.explosions
-                        .push_back((now, quant::dequantize_pos(pos), weapon));
+                    let position = quant::dequantize_pos(pos);
+                    self.sound(GameSound::Explosion { position });
+                    self.explosions.push_back((now, position, weapon));
                 }
             }
         }
@@ -295,15 +340,13 @@ impl ClientCombat {
         });
         self.stats.rockets_confirmed += (before - self.predicted_rockets.len()) as u64;
 
-        // Remote shots: a changed fire counter means they fired (hitscan: draw a tracer
-        // when the render time reaches this snapshot).
+        // Remote shots: a changed fire counter means they fired (when the render time
+        // reaches this snapshot: a sound, and for hitscan weapons a tracer).
         for p in &snap.players {
             let prev = self.remote_fire.insert(p.id, p.fire_seq);
-            let hitscan = WEAPONS
-                .get(usize::from(p.weapon))
-                .is_some_and(|w| matches!(w.fire, FireMode::Hitscan(_)));
-            if prev.is_some_and(|f| f != p.fire_seq) && hitscan && p.alive {
-                self.pending_remote_shots.push_back((snap.tick, p.id));
+            if prev.is_some_and(|f| f != p.fire_seq) && p.alive {
+                self.pending_remote_shots
+                    .push_back((snap.tick, p.id, p.weapon));
             }
         }
         while self.pending_remote_shots.len() > 64 {
@@ -390,6 +433,9 @@ impl ClientCombat {
         };
         let me = self.me.unwrap_or(0);
         self.stats.shots_predicted += 1;
+        self.sound(GameSound::OwnShot {
+            weapon: shot.weapon,
+        });
         let eye = state.eye_position();
         let dir = shot_direction(state.yaw, state.pitch, shot, tick, me);
         match WEAPONS[usize::from(shot.weapon)].fire {
@@ -426,7 +472,7 @@ impl ClientCombat {
         now: Instant,
     ) {
         if let Some(render) = render_tick {
-            while let Some(&(tick, id)) = self.pending_remote_shots.front() {
+            while let Some(&(tick, id, weapon)) = self.pending_remote_shots.front() {
                 if f64::from(tick.0) > render {
                     break;
                 }
@@ -440,6 +486,16 @@ impl ClientCombat {
                     self.cfg.stand_eye_height
                 };
                 let eye = r.state.position + Vec3::Y * eye_h;
+                self.sound(GameSound::RemoteShot {
+                    weapon,
+                    position: eye,
+                });
+                let hitscan = WEAPONS
+                    .get(usize::from(weapon))
+                    .is_some_and(|w| matches!(w.fire, FireMode::Hitscan(_)));
+                if !hitscan {
+                    continue;
+                }
                 let dir = view_direction(r.state.yaw, r.state.pitch);
                 let range = 200.0;
                 let dist = raycast_world(world, eye, dir, range).unwrap_or(range);
