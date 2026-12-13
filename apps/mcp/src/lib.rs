@@ -322,8 +322,11 @@ impl McpServer {
     /// this process does not know), with examples generated from each schema and default
     /// values from our registry where the type is known here too.
     fn catalog(&mut self) -> Result<Value, ToolError> {
-        let mesh_note = "StaticMesh.mesh must be one of these names; all are unit cubes \
-                         (-0.5..0.5), so BoxCollider {} matches them at any Transform scale";
+        let mesh_note = "StaticMesh.mesh must be one of these names. The test level's \
+                         (`<name>_cube/0`) are unit cubes (-0.5..0.5), so BoxCollider {} matches \
+                         them at any Transform scale; names with a `<file stem>/` prefix come \
+                         from the scene's extra glTF mesh_libraries (any shape: size their \
+                         BoxCollider yourself)";
         if self.live.is_none() {
             let mut cat = lg_command::catalog::catalog(&self.offline.world)?;
             cat["mode"] = json!("offline");

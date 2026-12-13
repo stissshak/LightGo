@@ -1220,26 +1220,6 @@ fn draw_box(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spawn_position_on_the_ground_in_front() {
-        let cam = FlyCamera::default(); // above the ground, looking down 28 degrees
-        let b = lg_engine::Aabb::new(Vec3::new(-0.5, -0.5, -0.5), Vec3::splat(0.5));
-        let p = spawn_position(&cam, Some(&b));
-        assert!((p.y - 0.5).abs() < 1e-5, "rests on the ground: {p}");
-        assert!(p.z < cam.position.z, "in front of the camera");
-        let level = FlyCamera {
-            pitch: 0.0,
-            ..FlyCamera::default()
-        };
-        let p = spawn_position(&level, None);
-        assert!((p - (level.position + Vec3::NEG_Z * 5.0)).length() < 1e-4);
-    }
-}
-
 /// Project-relative `.glb`/`.gltf` files under the `allowed` folders of `root` (a few
 /// levels deep, sorted), for the Assets tab's import picker.
 pub fn find_gltf_files(root: &std::path::Path, allowed: &[String]) -> Vec<String> {
@@ -1270,4 +1250,24 @@ pub fn find_gltf_files(root: &std::path::Path, allowed: &[String]) -> Vec<String
     }
     out.sort();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_position_on_the_ground_in_front() {
+        let cam = FlyCamera::default(); // above the ground, looking down 28 degrees
+        let b = lg_engine::Aabb::new(Vec3::new(-0.5, -0.5, -0.5), Vec3::splat(0.5));
+        let p = spawn_position(&cam, Some(&b));
+        assert!((p.y - 0.5).abs() < 1e-5, "rests on the ground: {p}");
+        assert!(p.z < cam.position.z, "in front of the camera");
+        let level = FlyCamera {
+            pitch: 0.0,
+            ..FlyCamera::default()
+        };
+        let p = spawn_position(&level, None);
+        assert!((p - (level.position + Vec3::NEG_Z * 5.0)).length() < 1e-4);
+    }
 }

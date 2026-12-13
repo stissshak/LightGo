@@ -384,6 +384,69 @@ fn offline_static_mesh_names_are_checked() {
     );
 }
 
+/// A scene with extra glTF mesh libraries: loading it offline makes their (prefixed)
+/// meshes valid, `status` lists the libraries (a missing one as not loaded), and errors
+/// list the library meshes.
+#[test]
+fn offline_mesh_libraries_from_a_scene() {
+    let root = temp_root("libraries");
+    std::fs::create_dir_all(root.join("assets/models")).unwrap();
+    let level =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/levels/test_level.glb");
+    std::fs::copy(&level, root.join("assets/models/boxes.glb")).unwrap();
+    std::fs::write(
+        root.join("scenes/libs.json"),
+        json!({
+            "format": "lightgo.scene", "version": 1,
+            "entities": [{"id": 1, "name": "Box", "components": {"StaticMesh": {"mesh": "boxes/crate_cube/0"}}}],
+            "mesh_libraries": ["assets/models/boxes.glb", "assets/models/missing.glb"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut s = offline_server(&root);
+    ok(
+        &mut s,
+        "load_scene",
+        json!({"path": "scenes/libs.json", "replace": true}),
+    );
+    let status = ok(&mut s, "status", json!({}));
+    let libs = status["mesh_libraries"].as_array().unwrap();
+    assert_eq!(libs.len(), 2, "{status}");
+    assert_eq!(libs[0]["prefix"], "boxes/");
+    assert_eq!(libs[0]["loaded"], true);
+    assert_eq!(libs[1]["loaded"], false);
+    assert!(
+        status["meshes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("boxes/wall_cube/0"))
+    );
+    ok(
+        &mut s,
+        "spawn",
+        json!({"name": "Wall", "components": {"StaticMesh": {"mesh": "boxes/wall_cube/0"}}}),
+    );
+    let err = fails(
+        &mut s,
+        "spawn",
+        json!({"name": "Bad", "components": {"StaticMesh": {"mesh": "boxes/teapot/0"}}}),
+    );
+    assert!(
+        err.contains("boxes/crate_cube/0") && err.contains("NOT LOADED"),
+        "{err}"
+    );
+    // Saving writes the library list back.
+    ok(
+        &mut s,
+        "save_scene",
+        json!({"path": "scenes/libs_again.json"}),
+    );
+    let again = std::fs::read_to_string(root.join("scenes/libs_again.json")).unwrap();
+    assert!(again.contains("assets/models/missing.glb"), "{again}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn protocol_errors_and_unknown_versions() {
     let root = temp_root("proto");
