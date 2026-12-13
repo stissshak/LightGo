@@ -10,6 +10,8 @@
 //! that no longer exists after the new edit (that is what every editor does).
 
 use lg_ecs::World;
+use lg_reflect::{ReflectWorldExt, path, rotation};
+use serde::Deserialize;
 
 use crate::command::{Command, Response};
 use crate::error::CommandError;
@@ -78,6 +80,31 @@ impl History {
         json.unwrap_or_default()
     }
 
+    /// The structured entry point for tools (the remote endpoint, the MCP server): take
+    /// a command as a JSON value, run it, and return the response as a JSON value.
+    ///
+    /// Compared to [`History::execute_json`] the output is meant for tools: every `Quat`
+    /// in entity values (and in `get_field` results) gets a read-only
+    /// `"euler_deg": [yaw, pitch, roll]` helper (see `lg_reflect::rotation`), because
+    /// nobody can read a rotation from `x, y, z, w`. Input accepts and ignores it, so a
+    /// value read here can be sent back unchanged. Scene exports stay clean (files must
+    /// not carry derived data).
+    ///
+    /// # Errors
+    /// If the JSON is not a valid command or the command fails (nothing changed).
+    pub fn execute_value(
+        &mut self,
+        world: &mut World,
+        json: &serde_json::Value,
+    ) -> Result<serde_json::Value, CommandError> {
+        let cmd: Command = Command::deserialize(json)
+            .map_err(|e| CommandError::InvalidCommand(e.to_string()))?;
+        let mut response = self.execute(world, &cmd)?;
+        add_euler_helpers(world, &cmd, &mut response);
+        // Serializing our own types cannot fail (no non-string map keys, no I/O).
+        Ok(serde_json::to_value(&response).unwrap_or(serde_json::Value::Null))
+    }
+
     /// Revert the last step.
     ///
     /// If the revert fails (game code changed the world underneath, e.g. despawned the
@@ -144,5 +171,49 @@ impl History {
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+    }
+}
+
+/// See [`History::execute_value`].
+fn add_euler_helpers(world: &World, cmd: &Command, response: &mut Response) {
+    let Some(reg) = world.registry() else {
+        return;
+    };
+    let annotate_values = |values: &mut lg_reflect::Map| {
+        let names: Vec<String> = values.keys().map(str::to_owned).collect();
+        for name in names {
+            if let (Some(r), Some(v)) = (reg.get(&name), values.get_mut(&name)) {
+                rotation::add_euler_helpers(r.schema(), v);
+            }
+        }
+    };
+    match (cmd, response) {
+        (_, Response::Entity { entity }) => {
+            if let Some(values) = entity.values.as_mut() {
+                annotate_values(values);
+            }
+        }
+        (_, Response::Entities { entities, .. }) => {
+            for values in entities.iter_mut().filter_map(|e| e.values.as_mut()) {
+                annotate_values(values);
+            }
+        }
+        (
+            Command::GetField {
+                component,
+                path: p,
+                ..
+            },
+            Response::Value { value },
+        ) => {
+            // (No `if let .. && let ..` chains: they need Rust 1.88, our MSRV is 1.87.)
+            let schema = reg
+                .get(component)
+                .and_then(|r| path::schema_at(r.schema(), p).ok().map(|(s, _)| s.clone()));
+            if let Some(schema) = schema {
+                rotation::add_euler_helpers(&schema, value);
+            }
+        }
+        _ => {}
     }
 }

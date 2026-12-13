@@ -36,11 +36,15 @@ const HELP: &str = r#"One JSON command per line. Examples:
   {"op": "batch", "commands": [{"op": "spawn", "name": "A"}, {"op": "spawn", "name": "B"}]}
   {"op": "undo"}    {"op": "redo"}
   {"op": "export_scene"}
+  {"op": "list_resources"}
+  {"op": "set_resource", "resource": "MoveConfig", "path": "gravity", "value": 15}
+  {"op": "set_field", "entity": "Lamp", "component": "Transform", "path": "rotation", "value": {"yaw_pitch_roll_deg": [90, 0, 0]}}
 Other: help, save <file>, load <file>, quit"#;
 
 fn demo_world() -> World {
     let mut world = World::new();
     register_world_types(&mut world);
+    world.insert_resource(MoveConfig::default());
     let mut h = History::new();
     // Built with commands, like a tool would.
     for json in [

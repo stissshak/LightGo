@@ -60,7 +60,8 @@ const GROUND_PROBE: f32 = 0.05;
 /// Tuning knobs. Defaults are roughly Counter-Strike/Quake values converted to meters.
 ///
 /// Every client and the server must use the *same* config, or prediction will mispredict.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, lg_reflect::Reflect)]
+#[reflect(default)]
 pub struct MoveConfig {
     /// Max running speed on the ground (m/s). CS: 250 u/s ~ 6.35 m/s.
     pub max_speed: f32,

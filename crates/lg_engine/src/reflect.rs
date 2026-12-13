@@ -6,16 +6,18 @@
 //! because only *registered* types can be looked up by name at runtime: the registry is
 //! filled by code that runs, and Rust has no "run this for every type with a derive".
 //!
+//! Resources: `MoveConfig` (movement tuning), so a tool can try "gravity 15" live with
+//! `set_resource` (and undo it).
+//!
 //! Not registered on purpose: `CurrentInput` (per-tick network input, overwritten every
-//! tick; editing it from a tool makes no sense) and resources (the command API edits
-//! entities only, for now).
+//! tick; editing it from a tool makes no sense).
 
 use lg_ecs::World;
 use lg_math::Transform;
 use lg_reflect::{ReflectWorldExt, TypeRegistry};
 
 use crate::interp::{Camera, PreviousTransform};
-use crate::movement::MoveState;
+use crate::movement::{MoveConfig, MoveState};
 use crate::player::Player;
 
 /// Add the engine's components to `registry`.
@@ -25,7 +27,8 @@ pub fn register_types(registry: &mut TypeRegistry) {
         .register::<PreviousTransform>()
         .register::<Camera>()
         .register::<Player>()
-        .register::<MoveState>();
+        .register::<MoveState>()
+        .register_resource::<MoveConfig>();
 }
 
 /// Same, on the world's [`TypeRegistry`] resource (inserted if missing).
@@ -39,7 +42,6 @@ mod tests {
     use lg_reflect::{Reflect, Value};
 
     use super::*;
-    use crate::movement::MoveConfig;
     use crate::player::spawn_player;
 
     #[test]

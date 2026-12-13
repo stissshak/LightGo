@@ -17,4 +17,5 @@ pub enum ChangeEvent {
     ComponentAdded { id: u64, component: String },
     ComponentChanged { id: u64, component: String },
     ComponentRemoved { id: u64, component: String },
+    ResourceChanged { resource: String },
 }
