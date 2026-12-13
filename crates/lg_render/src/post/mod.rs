@@ -15,7 +15,7 @@
 //! - `math`: CPU copies of the per-pixel formulas (Halton, jitter, YCoCg, variance
 //!   clipping, Catmull-Rom, CAS) and the render-size rule, with tests.
 //! - `pass`: the Vulkan side (images, lookup textures, pipelines, the pass chain).
-//! - [`Upscaler`]: the boundary a temporal upscaler plugs into (the built-in TAA today;
+//! - `Upscaler` (crate-internal): the boundary a temporal upscaler plugs into (the built-in TAA today;
 //!   DLSS or FSR 2/3 later, see the trait docs).
 //!
 //! **Where AA runs, and on what.** All AA here works on the *tonemapped* image (ACES,
@@ -126,7 +126,7 @@ impl PostSettings {
     }
 }
 
-/// One image an [`Upscaler`] reads or writes: the Vulkan handles plus where its content
+/// One image an `Upscaler` reads or writes: the Vulkan handles plus where its content
 /// is. All images live in the `GENERAL` layout, content in the top-left `size` pixels.
 #[derive(Debug, Clone, Copy)]
 pub struct UpscaleImage {

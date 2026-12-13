@@ -272,6 +272,10 @@ TAA/upscaler (DLSS/FSR/TSR) on the final color. The G-buffer interface and motio
 vectors of this milestone are exactly the inputs a TAA or upscaling pass needs; that is
 why they were designed as their own module.
 
+That came next: `15-anti-aliasing-and-upscaling.md`. One refinement on the way: the
+motion vectors are stored *unjittered* (the scene's motion only), so the jitter never
+makes this denoiser resample its history (section 3 there).
+
 ## Further reading
 
 - Schied et al., "Spatiotemporal Variance-Guided Filtering: Real-Time Reconstruction for

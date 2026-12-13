@@ -292,11 +292,78 @@ No SDK is integrated: that needs the vendors' binaries and licenses.
 
 ## 9. Measurements
 
-See the table in section 10 (`GPU ms:` from the client's once-a-second log line).
+Release build, **1920x1080 output**, mailbox (uncapped), RTX 4060 Laptop, GPU ms per frame
+from the labeled timestamp scopes (`GPU ms:` in the client's log line), averaged over ~7 s
+after a 3 s warm-up, no sharpening unless noted. "denoise" = temporal + variance +
+à-trous + composite. The matrix was run twice; for each row the run with the higher
+frame rate is kept, because KWin sometimes paces the window at ~90-100 FPS and the GPU
+then clocks down, which inflates *every* pass time (rows marked * stayed paced in both
+runs: read their trace/denoise numbers as upper bounds).
 
-## 10. Performance
+| scene, AA, scale (render size) | trace | denoise | AA / upscale passes | post total | GPU total |
+|---|---|---|---|---|---|
+| default, Off, 1.0 | 1.39 | 2.86 | - | 0.00 | 4.25 |
+| default, FXAA, 1.0 | 1.14 | 2.29 | fxaa 0.19 | 0.19 | 3.63 |
+| default, SMAA, 1.0 | 1.37 | 2.48 | edges 0.08, weights 0.14, blend 0.10 | 0.32 | 4.17 |
+| default, TAA, 1.0 | 1.37 | 2.52 | taa 0.50 | 0.50 | 4.39 |
+| default, Off, 0.67 (1286x724) * | 0.70 | 1.59 | upscale 0.26 | 0.26 | 2.55 |
+| default, FXAA, 0.67 | 0.54 | 0.99 | fxaa 0.10, upscale 0.17 | 0.27 | 1.81 |
+| default, SMAA, 0.67 | 0.48 | 1.04 | smaa 0.16, upscale 0.18 | 0.34 | 1.86 |
+| default, TAAU, 0.67 | 0.49 | 1.19 | taa 0.51 | 0.51 | 2.19 |
+| default, TAAU, 0.67 + CAS 0.5 (Performance) | 0.50 | 1.19 | taa 0.44, cas 0.15 | 0.59 | 2.27 |
+| default, Off, 0.5 (960x540) * | 0.41 | 1.02 | upscale 0.28 | 0.28 | 1.72 |
+| default, FXAA, 0.5 | 0.25 | 0.47 | fxaa 0.05, upscale 0.16 | 0.21 | 0.93 |
+| default, SMAA, 0.5 | 0.25 | 0.48 | smaa 0.09, upscale 0.16 | 0.25 | 0.98 |
+| default, TAAU, 0.5 | 0.29 | 0.53 | taa 0.41 | 0.41 | 1.23 |
+| lights_demo, Off, 1.0 | 2.34 | 2.40 | - | 0.00 | 4.74 |
+| lights_demo, FXAA, 1.0 | 2.19 | 2.38 | fxaa 0.15 | 0.15 | 4.73 |
+| lights_demo, SMAA, 1.0 | 2.26 | 2.34 | smaa 0.23 | 0.23 | 4.83 |
+| lights_demo, TAA, 1.0 | 2.39 | 2.45 | taa 0.49 | 0.49 | 5.33 |
+| lights_demo, Off, 0.67 | 0.87 | 1.00 | upscale 0.18 | 0.18 | 2.05 |
+| lights_demo, FXAA, 0.67 | 0.88 | 1.06 | fxaa 0.07, upscale 0.17 | 0.25 | 2.19 |
+| lights_demo, SMAA, 0.67 | 0.90 | 1.06 | smaa 0.11, upscale 0.18 | 0.29 | 2.24 |
+| lights_demo, TAAU, 0.67 | 0.91 | 1.13 | taa 0.42 | 0.42 | 2.46 |
+| lights_demo, Off, 0.5 | 0.47 | 0.46 | upscale 0.17 | 0.17 | 1.10 |
+| lights_demo, FXAA, 0.5 | 0.46 | 0.47 | fxaa 0.04, upscale 0.16 | 0.20 | 1.14 |
+| lights_demo, SMAA, 0.5 * | 0.86 | 0.93 | smaa 0.11, upscale 0.26 | 0.36 | 2.16 |
+| lights_demo, TAAU, 0.5 | 0.52 | 0.53 | taa 0.40 | 0.40 | 1.46 |
 
-(Filled in from the measurement runs; see below.)
+What it says:
+
+- At 1080p the trace and the denoiser dominate (3.5-4.8 ms); AA is 0.15 (FXAA), ~0.25-0.3
+  (SMAA, three passes) or ~0.5 ms (TAA). The trace and the denoiser scale with the pixel
+  count: 0.67 costs ~40% of native, 0.5 ~20-25%.
+- The **Performance preset** (TAAU 0.67 + CAS) costs 2.3 ms against 4.4 ms for native TAA:
+  roughly half the GPU time, for an image close to native (screenshots below).
+- TAA's cost depends on the *output* size, not the render size (0.40-0.51 ms at every
+  scale): 9 color loads, 9 depth loads and 9 bilinear history fetches per output pixel. It
+  is the most expensive post pass; a gather of the depth (or a half-resolution depth) and
+  the 5-tap Catmull-Rom approximation are the obvious savings if it ever matters.
+- CAS costs ~0.15 ms at 1080p; the bicubic upscale ~0.17 ms.
+
+Screenshots (`target/screenshots/aa/`, `LIGHTGO_SCREENSHOT`; crops 4x nearest-neighbor):
+`compare_stairs_off_fxaa_smaa_taa.png` (the four modes on the stair edges and the brick
+wall), `compare_stairs_taa_native_067_050_vs_bicubic050.png` (TAAU against a bicubic
+upscale at half resolution), `crop_strafe_off_vs_taa.png` and `crop_bots_off_vs_taa.png`
+(motion), `compare_cas_off_vs_060.png`, `compare_pillar_sky_off_fxaa_smaa_taa.png` (a
+slanted pillar silhouette in the editor), `editor_viewport_taau050.png` (the editor
+viewport at render scale 0.5).
+
+## 10. Limitations and next steps
+
+- **TAAU at 0.5** is visibly softer than native and leaves small dotted artifacts on
+  thin high-contrast edges (the top stair edge): each output pixel gets a sample near
+  its center only every ~4 frames, and the 3x3 render neighborhood (6x6 output pixels)
+  makes the clip box loose. 0.67 holds up much better.
+- **Shadows moving over static surfaces** lag (the denoiser's limit, see 14); TAA does not
+  make that worse, but it cannot fix it either.
+- No **reactive mask**: particles, rocket trails and other unkeyed moving things rely on
+  the clip box alone (they have no motion vectors).
+- Every post image is allocated at swapchain size (~48 bytes/pixel on top of the
+  denoiser's 140), even at render scale 0.5: simplicity over memory.
+- Non-TAA modes at scale < 1 use FXAA/SMAA at render resolution, then bicubic: edges stay
+  visibly stair-stepped at 0.5; that combination is mainly for comparison.
+- DLSS / FSR are not integrated (section 8).
 
 ## Further reading
 
