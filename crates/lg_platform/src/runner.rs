@@ -49,7 +49,23 @@ pub trait App {
     /// Called once per frame (as fast as the renderer's present mode allows).
     /// `input` holds the state accumulated since the previous frame.
     fn frame(&mut self, window: &Window, input: &InputState) -> anyhow::Result<AppControl>;
+
+    /// Every OS window event, before the platform layer turns it into [`InputState`].
+    ///
+    /// Games ignore this (the default does nothing). A GUI toolkit needs more than
+    /// `InputState` has: typed *text* (with the keyboard layout and dead keys applied),
+    /// the cursor position in pixels, scroll wheels, IME composition, scale factor
+    /// changes. The editor hands these to egui through `EguiInput` (feature `egui`). The
+    /// event is opaque on purpose ([`RawWindowEvent`]), so winit types still stay inside
+    /// this crate.
+    fn raw_window_event(&mut self, _window: &Window, _event: &RawWindowEvent<'_>) {}
 }
+
+/// One OS window event, passed through untouched (see [`App::raw_window_event`]). Only
+/// code inside `lg_platform` (such as `EguiInput`) can look inside.
+pub struct RawWindowEvent<'a>(
+    #[cfg_attr(not(feature = "egui"), allow(dead_code))] pub(crate) &'a WindowEvent,
+);
 
 /// Open a window and run `app` until it exits or the window is closed.
 ///
@@ -130,6 +146,10 @@ impl<A: App> ApplicationHandler for Runner<A> {
         let (Some(app), Some(window)) = (self.app.as_mut(), self.window.as_ref()) else {
             return;
         };
+        // Redraws are our own frame tick, not input: no need to show them to the app.
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            app.raw_window_event(window, &RawWindowEvent(&event));
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -157,6 +177,10 @@ impl<A: App> ApplicationHandler for Runner<A> {
             WindowEvent::RedrawRequested => {
                 let result = app.frame(window, &self.input);
                 self.input.end_frame();
+                if let Some((width, height)) = window.take_pending_resize() {
+                    log::debug!("window resized to {width}x{height} (applied on request)");
+                    app.resized(width, height);
+                }
                 match result {
                     Ok(AppControl::Continue) => {}
                     Ok(AppControl::Exit) => event_loop.exit(),

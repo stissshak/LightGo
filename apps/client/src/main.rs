@@ -393,6 +393,7 @@ impl App for Client {
             time,
             instances: &self.instances,
             overlay: Some(&overlay),
+            ..FrameParams::new(view.camera, view.fov_y)
         })?;
         Ok(AppControl::Continue)
     }

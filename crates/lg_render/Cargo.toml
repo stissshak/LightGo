@@ -19,6 +19,12 @@ anyhow.workspace = true
 thiserror.workspace = true
 gpu-allocator.workspace = true
 image.workspace = true
+egui = { workspace = true, optional = true }
+
+[features]
+# The egui painter (`Renderer::set_egui`), used by apps/editor. Needs Rust 1.92+ (egui's
+# minimum); the client and server build without it.
+egui = ["dep:egui"]
 
 [lints]
 workspace = true

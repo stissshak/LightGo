@@ -46,6 +46,7 @@ const GROUP_SIZE: u32 = 8;
 /// | 144    | sun_color |
 /// | 160    | time      |
 /// | 164    | exposure  |
+/// | 168    | render_size (uvec2: the traced rectangle, top-left of the image) |
 pub struct TracePushConstants {
     pub inv_view: Mat4,
     pub inv_proj: Mat4,
@@ -55,11 +56,15 @@ pub struct TracePushConstants {
     pub sun_color: Vec4,
     pub time: f32,
     pub exposure: f32,
+    /// Width and height in pixels of the region to trace, starting at the image's top-left
+    /// corner. Normally the whole image; smaller when the frame is shown in a sub-rectangle
+    /// of the window (the editor viewport), so we trace only the pixels that are shown.
+    pub render_size: [u32; 2],
 }
 
 impl TracePushConstants {
     /// Size in bytes: two 4x4 float matrices, two vec4, two floats.
-    const SIZE: u32 = 2 * 64 + 2 * 16 + 2 * 4;
+    const SIZE: u32 = 2 * 64 + 2 * 16 + 2 * 4 + 2 * 4;
 
     /// Serialize in the shader's layout. Built field by field rather than by casting the
     /// struct to bytes, so no `unsafe` (and no padding surprises) are involved.
@@ -72,6 +77,7 @@ impl TracePushConstants {
             .chain(self.sun_color.to_array().iter())
             .chain([self.time, self.exposure].iter())
             .flat_map(|f| f.to_ne_bytes())
+            .chain(self.render_size.iter().flat_map(|u| u.to_ne_bytes()))
             .collect()
     }
 }
@@ -352,6 +358,7 @@ mod tests {
             sun_color: Vec4::new(3.0, 2.0, 1.0, 0.0),
             time: 1.5,
             exposure: 0.75,
+            render_size: [640, 360],
         };
         let bytes = push.to_bytes();
         assert_eq!(bytes.len(), TracePushConstants::SIZE as usize);
@@ -363,5 +370,8 @@ mod tests {
         assert_eq!(float_at(148), 2.0); // sun_color.g
         assert_eq!(float_at(160), 1.5); // time
         assert_eq!(float_at(164), 0.75); // exposure
+        let u32_at =
+            |offset: usize| u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        assert_eq!((u32_at(168), u32_at(172)), (640, 360)); // render_size
     }
 }

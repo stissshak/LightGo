@@ -1,0 +1,419 @@
+//! The edited document: the World being edited, its one undo history, the play session,
+//! and the scene file it came from.
+//!
+//! Everything that changes the World goes through [`Doc::execute`] /
+//! [`Doc::execute_merge`]: inspector edits, hierarchy actions, gizmo drags, menu commands.
+//! Remote (MCP) commands run through the *same* `History` (`main.rs` hands it to
+//! `RemoteEndpoint::pump_with_history`), so there is exactly one undo stack, whoever made
+//! the change. Every mutation is also checked against the mesh library (a `StaticMesh`
+//! must name an uploaded mesh) and rolled back if it fails, exactly like remote commands.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use lg_command::{
+    ChangeEvent, Command, CommandError, EntityFilter, EntityRef, History, Response, Scene,
+    ScenePaths, save_scene,
+};
+use lg_ecs::World;
+use lg_engine::Aabb;
+use lg_game::MeshLibrary;
+
+use crate::play::PlaySession;
+
+pub struct Doc {
+    /// The world being edited. Untouched while playing (see `play.rs`).
+    edit_world: World,
+    /// `Some` while in play mode: the world shown and edited is the play copy.
+    play: Option<PlaySession>,
+    /// The active undo history (the play session gets a fresh one).
+    history: History,
+    /// The edit world's history, set aside during play.
+    stashed_history: Option<History>,
+    /// Meshes the renderer uploaded, by name (`StaticMesh` must name one).
+    pub library: MeshLibrary,
+    /// Local bounds of every mesh, by name (picking meshes without a collider, spawning
+    /// new entities with a fitting `BoxCollider`).
+    pub mesh_bounds: HashMap<String, Aabb>,
+    /// Where scene files may be read and written (the same rules as the MCP tools).
+    pub paths: ScenePaths,
+    /// The scene file this document was opened from / saved to (project-relative), if any.
+    pub scene_path: Option<String>,
+    /// What was loaded at startup (for status and the window title).
+    pub source: String,
+    /// Changed since the last open/save.
+    pub dirty: bool,
+}
+
+impl Doc {
+    #[must_use]
+    pub fn new(
+        edit_world: World,
+        library: MeshLibrary,
+        mesh_bounds: HashMap<String, Aabb>,
+        paths: ScenePaths,
+        source: String,
+    ) -> Self {
+        Self {
+            edit_world,
+            play: None,
+            history: History::new(),
+            stashed_history: None,
+            library,
+            mesh_bounds,
+            paths,
+            scene_path: None,
+            source,
+            dirty: false,
+        }
+    }
+
+    /// The world shown and edited right now (the play copy while playing).
+    #[must_use]
+    pub fn world(&self) -> &World {
+        match &self.play {
+            Some(p) => p.world(),
+            None => &self.edit_world,
+        }
+    }
+
+    /// The active world and history together (for the remote endpoint), plus the mesh
+    /// library for its validation hook.
+    pub fn split(&mut self) -> (&mut World, &mut History, &MeshLibrary) {
+        let world = match &mut self.play {
+            Some(p) => p.world_mut(),
+            None => &mut self.edit_world,
+        };
+        (world, &mut self.history, &self.library)
+    }
+
+    /// Give every entity of the active world an id, if any lacks one. The hierarchy and
+    /// all commands address entities by id; entities created outside commands (the play
+    /// session's player, anything a running game spawns) get theirs here, once a frame.
+    pub fn ensure_ids(&mut self) {
+        let world = self.split().0;
+        if world.query_ref::<&lg_command::EntityId>().count() != world.len() {
+            lg_command::identity::ensure_ids(world);
+        }
+    }
+
+    #[must_use]
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    /// Run a command (one undo step if it mutates), validated against the mesh library.
+    ///
+    /// # Errors
+    /// The command's error (nothing changed).
+    pub fn execute(&mut self, cmd: &Command) -> Result<Response, CommandError> {
+        let (world, history, library) = self.split();
+        history.execute_checked(world, cmd, &mut |w| library.validate_world(w))
+    }
+
+    /// A continuous edit (drag): merged into the open undo step of the same field. Call
+    /// [`Doc::end_merge`] when the gesture ends.
+    ///
+    /// # Errors
+    /// The command's error (nothing changed).
+    pub fn execute_merge(&mut self, cmd: &Command) -> Result<Response, CommandError> {
+        let (world, history, library) = self.split();
+        history.execute_merge(world, cmd, &mut |w| library.validate_world(w))
+    }
+
+    pub fn end_merge(&mut self) {
+        self.history.end_merge();
+    }
+
+    /// # Errors
+    /// `nothing_to_undo`, or the revert failed.
+    pub fn undo(&mut self) -> Result<Response, CommandError> {
+        let (world, history, _) = self.split();
+        history.undo(world)
+    }
+
+    /// # Errors
+    /// `nothing_to_redo`, or the step failed.
+    pub fn redo(&mut self) -> Result<Response, CommandError> {
+        let (world, history, _) = self.split();
+        history.redo(world)
+    }
+
+    /// Change events since the last call (local and remote edits alike). Marks the
+    /// document dirty if anything changed outside play mode.
+    pub fn drain_events(&mut self) -> Vec<ChangeEvent> {
+        let events = self.history.drain_events();
+        if !events.is_empty() && self.play.is_none() {
+            self.dirty = true;
+        }
+        events
+    }
+
+    // ---- play mode -------------------------------------------------------------------
+
+    #[must_use]
+    pub fn is_playing(&self) -> bool {
+        self.play.is_some()
+    }
+
+    #[must_use]
+    pub fn play(&self) -> Option<&PlaySession> {
+        self.play.as_ref()
+    }
+
+    pub fn play_mut(&mut self) -> Option<&mut PlaySession> {
+        self.play.as_mut()
+    }
+
+    /// Enter play mode (see `play.rs`). The edit history is set aside.
+    ///
+    /// # Errors
+    /// If the play world cannot be built.
+    pub fn start_play(&mut self) -> Result<()> {
+        if self.play.is_some() {
+            return Ok(());
+        }
+        self.history.end_merge();
+        let session = PlaySession::start(&mut self.edit_world)?;
+        self.stashed_history = Some(std::mem::take(&mut self.history));
+        self.play = Some(session);
+        Ok(())
+    }
+
+    /// Leave play mode: drop the play world (and everything done to it), restore the
+    /// edit history.
+    pub fn stop_play(&mut self) {
+        if self.play.take().is_some() {
+            // Events of play-time edits describe the discarded world: drop them.
+            self.history.drain_events();
+            self.history = self.stashed_history.take().unwrap_or_default();
+            log::info!("Play mode stopped; the edit world is as it was before Play");
+        }
+    }
+
+    // ---- files -----------------------------------------------------------------------
+
+    /// The edit world as a scene document (everything except play-mode players).
+    ///
+    /// # Errors
+    /// If export fails (no registry).
+    pub fn export(&mut self) -> Result<Scene, CommandError> {
+        let mut scene = save_scene(&mut self.edit_world, &EntityFilter::default())?;
+        scene
+            .entities
+            .retain(|e| !e.components.contains_key("Player"));
+        Ok(scene)
+    }
+
+    /// Save the edit world to `path` (project-relative, checked by [`ScenePaths`]).
+    ///
+    /// # Errors
+    /// Path not allowed, I/O, or export errors; refused in play mode (Unity does the same:
+    /// what would be saved, the play world or the edit world, is ambiguous).
+    pub fn save_as(&mut self, path: &str) -> Result<PathBuf> {
+        anyhow::ensure!(!self.is_playing(), "stop play mode before saving");
+        let file = self.paths.resolve(path, true)?;
+        let scene = self.export()?;
+        std::fs::write(&file, scene.to_json() + "\n")
+            .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+        self.scene_path = Some(path.trim().to_owned());
+        self.dirty = false;
+        log::info!(
+            "Saved {} entit(y/ies) to {}",
+            scene.entities.len(),
+            file.display()
+        );
+        Ok(file)
+    }
+
+    /// Replace the edit world's entities with the scene at `path`, as **one undo step**
+    /// (a batch: despawn everything, import the scene with its ids).
+    ///
+    /// # Errors
+    /// Path not allowed, unreadable or invalid scene, unknown meshes (nothing changes).
+    pub fn open(&mut self, path: &str) -> Result<usize> {
+        anyhow::ensure!(!self.is_playing(), "stop play mode before opening a scene");
+        let file = self.paths.resolve(path, false)?;
+        let text = std::fs::read_to_string(&file)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+        let scene = Scene::from_json(&text)?;
+        let count = scene.entities.len();
+        let mut commands = self.despawn_all_commands();
+        commands.push(Command::ImportScene {
+            scene,
+            keep_ids: true,
+        });
+        self.execute(&Command::Batch { commands })?;
+        self.scene_path = Some(path.trim().to_owned());
+        self.drain_events();
+        self.dirty = false;
+        log::info!("Opened {} ({count} entit(y/ies))", file.display());
+        Ok(count)
+    }
+
+    /// Empty the scene (undoable).
+    ///
+    /// # Errors
+    /// Refused in play mode.
+    pub fn new_scene(&mut self) -> Result<()> {
+        anyhow::ensure!(!self.is_playing(), "stop play mode first");
+        let commands = self.despawn_all_commands();
+        if !commands.is_empty() {
+            self.execute(&Command::Batch { commands })?;
+        }
+        self.scene_path = None;
+        Ok(())
+    }
+
+    fn despawn_all_commands(&mut self) -> Vec<Command> {
+        lg_command::identity::ensure_ids(&mut self.edit_world);
+        let mut ids: Vec<u64> = self
+            .edit_world
+            .query_ref::<&lg_command::EntityId>()
+            .map(|id| id.0)
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .map(|id| Command::Despawn {
+                entity: EntityRef::Id(id),
+            })
+            .collect()
+    }
+
+    /// Scene files the Open dialog offers: every `.json` under the allowed folders,
+    /// project-relative, sorted.
+    #[must_use]
+    pub fn list_scene_files(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for folder in self.paths.allowed() {
+            collect_json(
+                self.paths.root(),
+                &self.paths.root().join(folder),
+                &mut out,
+                0,
+            );
+        }
+        out.sort();
+        out
+    }
+}
+
+fn collect_json(root: &Path, dir: &Path, out: &mut Vec<String>, depth: u32) {
+    // A shallow walk is plenty for scenes/ and assets/; the cap guards against loops.
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_json(root, &path, out, depth + 1);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("json")
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lg_engine::reflect::register_world_types;
+
+    fn doc(root: &Path) -> Doc {
+        let mut w = World::new();
+        register_world_types(&mut w);
+        let mut scene = lg_assets::SceneAsset {
+            meshes: Vec::new(),
+            materials: Vec::new(),
+            nodes: Vec::new(),
+        };
+        scene.meshes.push(lg_assets::MeshAsset {
+            name: "cube".into(),
+            positions: vec![],
+            normals: vec![],
+            indices: vec![],
+            material: None,
+            local_aabb: lg_assets::Aabb::EMPTY,
+        });
+        Doc::new(
+            w,
+            MeshLibrary::from_scene(&scene),
+            HashMap::new(),
+            ScenePaths::new(root),
+            "test".into(),
+        )
+    }
+
+    fn spawn(d: &mut Doc, name: &str) {
+        let cmd = Command::from_json(&format!(
+            r#"{{"op": "spawn", "name": "{name}", "components": {{"Transform": {{}}, "StaticMesh": {{"mesh": "cube"}}}}}}"#
+        ))
+        .unwrap();
+        d.execute(&cmd).unwrap();
+    }
+
+    #[test]
+    fn save_open_new_with_undo() {
+        let root = std::env::temp_dir().join(format!("lg_editor_doc_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("scenes")).unwrap();
+        let mut d = doc(&root);
+        spawn(&mut d, "a");
+        spawn(&mut d, "b");
+        d.drain_events();
+        assert!(d.dirty);
+        d.save_as("scenes/t.json").unwrap();
+        assert!(!d.dirty);
+        assert_eq!(d.list_scene_files(), ["scenes/t.json"]);
+        // Outside the allowlist: refused.
+        assert!(d.save_as("../evil.json").is_err());
+
+        d.new_scene().unwrap();
+        assert_eq!(d.world().len(), 0);
+        d.open("scenes/t.json").unwrap();
+        assert_eq!(d.world().len(), 2);
+        // Opening was one undo step: back to the empty scene, then to a and b.
+        d.undo().unwrap();
+        assert_eq!(d.world().len(), 0);
+        d.undo().unwrap();
+        assert_eq!(d.world().len(), 2);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn unknown_meshes_are_rolled_back() {
+        let mut d = doc(Path::new("."));
+        let bad = Command::from_json(
+            r#"{"op": "spawn", "components": {"StaticMesh": {"mesh": "teapot"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(d.execute(&bad).unwrap_err().kind(), "rejected");
+        assert_eq!(d.world().len(), 0);
+    }
+
+    /// Play gets its own history; Stop brings the edit history back.
+    #[test]
+    fn play_mode_swaps_the_history() {
+        let mut d = doc(Path::new("."));
+        spawn(&mut d, "a");
+        d.start_play().unwrap();
+        assert!(!d.history().can_undo(), "fresh history in play mode");
+        d.ensure_ids();
+        let rows = crate::hierarchy::rows(d.world(), "");
+        assert!(
+            rows.iter().any(|r| r.name.as_deref() == Some("Player")),
+            "player listed"
+        );
+        spawn(&mut d, "b");
+        assert!(lg_command::identity::find_by_name(d.world(), "b").len() == 1);
+        d.stop_play();
+        assert!(d.history().can_undo());
+        assert!(lg_command::identity::find_by_name(d.world(), "b").is_empty());
+        d.undo().unwrap();
+        assert!(lg_command::identity::find_by_name(d.world(), "a").is_empty());
+    }
+}

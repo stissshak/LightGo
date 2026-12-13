@@ -116,6 +116,37 @@ pub struct FrameParams<'a> {
     /// none. Drawn after tonemapping, straight into the swapchain image, so its colors
     /// are exactly the sRGB values asked for.
     pub overlay: Option<&'a Overlay>,
+    /// Draw the 3D scene only into this rectangle of the window (pixels), e.g. the
+    /// central viewport of the editor, between its panels. The camera's aspect ratio is
+    /// the rectangle's, and only its pixels are traced. The rest of the window is cleared
+    /// to dark grey (GUI panels are drawn over it). `None` = the whole window.
+    pub viewport: Option<Viewport>,
+}
+
+/// A rectangle of the window in physical pixels, top-left origin. See
+/// [`FrameParams::viewport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Viewport {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Viewport {
+    /// This rectangle clipped to an image of `extent`, at least 1x1 so there is always
+    /// something to trace (a zero-size dispatch or blit is invalid).
+    #[must_use]
+    pub fn clamped(self, width: u32, height: u32) -> Self {
+        let x = self.x.min(width.saturating_sub(1));
+        let y = self.y.min(height.saturating_sub(1));
+        Self {
+            x,
+            y,
+            width: self.width.clamp(1, (width - x).max(1)),
+            height: self.height.clamp(1, (height - y).max(1)),
+        }
+    }
 }
 
 impl<'a> FrameParams<'a> {
@@ -129,6 +160,7 @@ impl<'a> FrameParams<'a> {
             time: 0.0,
             instances: &[],
             overlay: None,
+            viewport: None,
         }
     }
 }
@@ -158,6 +190,9 @@ pub struct Renderer {
     trace_pass: TracePass,
     /// The 2D overlay's raster pipeline, font atlas and per-frame vertex buffers.
     overlay_pass: OverlayPass,
+    /// The egui painter: textures, pipeline, per-frame geometry (feature `egui`).
+    #[cfg(feature = "egui")]
+    egui_pass: crate::egui_pass::EguiPass,
     /// Ray traced output, same size as the swapchain. `None` until the first swapchain.
     ///
     /// One image (not one per frame in flight) is enough: all GPU work runs in order on one
@@ -238,10 +273,19 @@ impl Renderer {
             FRAMES_IN_FLIGHT,
             vk::Format::B8G8R8A8_SRGB,
         )?;
+        #[cfg(feature = "egui")]
+        let egui_pass = crate::egui_pass::EguiPass::new(
+            &device,
+            &allocator,
+            FRAMES_IN_FLIGHT,
+            vk::Format::B8G8R8A8_SRGB,
+        )?;
 
         let mut renderer = Self {
             trace_pass,
             overlay_pass,
+            #[cfg(feature = "egui")]
+            egui_pass,
             storage_image: None,
             frame_instances,
             tables,
@@ -369,6 +413,28 @@ impl Renderer {
         Ok(())
     }
 
+    /// Hand over an egui frame (from `egui::Context::run_ui` + `tessellate`): drawn by the
+    /// next [`Renderer::render_frame`], last, on top of everything (feature `egui`).
+    ///
+    /// Call it once per frame before `render_frame`. Texture changes are never lost: if no
+    /// frame is rendered (minimized window), they accumulate until one is.
+    #[cfg(feature = "egui")]
+    pub fn set_egui(
+        &mut self,
+        textures: egui::TexturesDelta,
+        primitives: Vec<egui::ClippedPrimitive>,
+        pixels_per_point: f32,
+    ) {
+        self.egui_pass
+            .set_frame(textures, primitives, pixels_per_point);
+    }
+
+    /// The largest texture side this GPU supports (tell egui, so its font atlas fits).
+    #[must_use]
+    pub fn max_texture_side(&self) -> usize {
+        self.device.limits.max_image_dimension2_d as usize
+    }
+
     /// Return how long rendering was blocked (and on what) since the previous call, and
     /// start a new period. Call it about once per second next to an FPS counter.
     pub fn take_wait_stats(&mut self) -> WaitStats {
@@ -480,6 +546,15 @@ impl Renderer {
             self.frame_index,
             overlay_vertices,
         )?;
+        #[cfg(feature = "egui")]
+        if let Some(swapchain) = &self.swapchain {
+            self.egui_pass.prepare(
+                &self.device,
+                &self.allocator,
+                self.frame_index,
+                swapchain.extent,
+            )?;
+        }
 
         let (Some(swapchain), Some(storage)) = (&self.swapchain, &self.storage_image) else {
             return Ok(()); // checked above
@@ -571,6 +646,10 @@ impl Renderer {
             )?;
         }
 
+        // egui texture uploads (transfers; ordered before the GUI draw by their barriers).
+        #[cfg(feature = "egui")]
+        self.egui_pass.record_uploads(cmd, self.frame_index);
+
         // 3a. Rebuild this frame's TLAS from scratch: level instances + this frame's dynamic
         // instances (gathered above), and upload the matching per-instance data. A full
         // build of a few hundred instances takes microseconds on the GPU (see
@@ -582,13 +661,34 @@ impl Renderer {
             &self.instance_data,
         )?;
 
-        // 3b. Trace.
+        // 3b. Trace (only the viewport's pixels, into the storage image's top-left corner).
+        let full = Viewport {
+            x: 0,
+            y: 0,
+            width: extent.width,
+            height: extent.height,
+        };
+        let view_rect = params
+            .viewport
+            .unwrap_or(full)
+            .clamped(extent.width, extent.height);
+        let traced = vk::Extent2D {
+            width: view_rect.width,
+            height: view_rect.height,
+        };
         record_to_general(device, cmd, storage.image);
-        let push = frame_push_constants(extent, params);
-        self.trace_pass.record(cmd, self.frame_index, &push, extent);
+        let push = frame_push_constants(traced, params);
+        self.trace_pass.record(cmd, self.frame_index, &push, traced);
 
-        // 3c. Copy to the swapchain image.
-        let mut swap_state = record_blit_to_swapchain(device, cmd, storage, swap_image);
+        // 3c. Copy to the swapchain image (into the viewport rectangle).
+        let mut swap_state = record_blit_to_swapchain(
+            device,
+            cmd,
+            storage,
+            swap_image,
+            view_rect,
+            view_rect != full,
+        );
 
         // 3d. Draw the overlay on top, with the raster pipeline. The blit's writes must be
         // finished and visible before the blending *reads* them (read-after-write), and
@@ -603,6 +703,23 @@ impl Renderer {
             );
             self.overlay_pass
                 .record(cmd, self.frame_index, swap_view, extent);
+        }
+
+        // 3d'. The egui GUI, last: on top of the scene and the overlay. Same attachment
+        // state as the overlay (a transition only if the overlay did not draw).
+        #[cfg(feature = "egui")]
+        if self.egui_pass.has_draws() {
+            if !self.overlay_pass.has_vertices(self.frame_index) {
+                swap_state = record_transition(
+                    device,
+                    cmd,
+                    swap_image,
+                    swap_state,
+                    ImageState::COLOR_ATTACHMENT,
+                );
+            }
+            self.egui_pass
+                .record_draw(cmd, self.frame_index, swap_view, extent);
         }
 
         // 3e. Screenshot copy, then hand the image to the presentation engine.
@@ -724,6 +841,8 @@ impl Renderer {
             self.write_descriptor_sets();
             // The overlay pipeline is built for one attachment format (normally unchanged).
             self.overlay_pass.set_color_format(swapchain.format)?;
+            #[cfg(feature = "egui")]
+            self.egui_pass.set_color_format(swapchain.format)?;
         }
         // Assigning drops the old swapchain (after the new one was created from it).
         self.swapchain = new;
@@ -872,6 +991,7 @@ fn frame_push_constants(extent: vk::Extent2D, params: &FrameParams) -> TracePush
         sun_color: SUN_COLOR.extend(0.0),
         time: params.time,
         exposure: EXPOSURE,
+        render_size: [extent.width, extent.height],
     }
 }
 
@@ -1045,15 +1165,26 @@ fn record_transition(
     to
 }
 
-/// Blit the finished storage image into the swapchain image. Leaves the storage image in
-/// TRANSFER_SRC and returns the swapchain image's state ([`ImageState::BLITTED`]).
+/// Blit the traced region of the storage image (`rect`'s size, at its top-left) into
+/// `rect` of the swapchain image. With `clear_first`, the whole swapchain image is cleared
+/// to dark grey before (the viewport does not cover it; GUI panels go on top). Leaves the
+/// storage image in TRANSFER_SRC and returns the swapchain image's state
+/// ([`ImageState::BLITTED`]).
 fn record_blit_to_swapchain(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
     storage: &Image,
     swap_image: vk::Image,
+    rect: Viewport,
+    clear_first: bool,
 ) -> ImageState {
-    let extent = storage.extent;
+    // The swapchain image is written by a clear (if any) and the blit. Both are
+    // "transfer" operations, in different stages: CLEAR and BLIT.
+    let swap_dst_stage = if clear_first {
+        vk::PipelineStageFlags2::CLEAR | vk::PipelineStageFlags2::BLIT
+    } else {
+        vk::PipelineStageFlags2::BLIT
+    };
     let to_transfer = [
         // Storage image: compute shader writes must be finished and visible to the
         // transfer reads (read-after-write). ALL_TRANSFER covers both the blit and a
@@ -1073,7 +1204,7 @@ fn record_blit_to_swapchain(
         vk::ImageMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::BLIT)
             .src_access_mask(vk::AccessFlags2::NONE)
-            .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
+            .dst_stage_mask(swap_dst_stage)
             .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
             .old_layout(vk::ImageLayout::UNDEFINED)
             .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -1081,27 +1212,66 @@ fn record_blit_to_swapchain(
             .subresource_range(color_subresource_range()),
     ];
 
-    let corner = vk::Offset3D {
-        x: i32::try_from(extent.width).unwrap_or(i32::MAX),
-        y: i32::try_from(extent.height).unwrap_or(i32::MAX),
+    let offset = |x: u32, y: u32| vk::Offset3D {
+        x: i32::try_from(x).unwrap_or(i32::MAX),
+        y: i32::try_from(y).unwrap_or(i32::MAX),
+        z: 0,
+    };
+    let corner = |x: u32, y: u32| vk::Offset3D {
         z: 1,
+        ..offset(x, y)
     };
     // A blit (unlike a plain copy) converts between formats: RGBA16F linear in, the
     // swapchain's 8-bit sRGB out (the hardware applies the sRGB encoding). Same size on
-    // both sides, so no scaling happens and NEAREST filtering is exact.
+    // both sides (we traced exactly `rect`'s pixel count), so no scaling happens and
+    // NEAREST filtering is exact.
     let blit = [vk::ImageBlit::default()
         .src_subresource(color_layers())
-        .src_offsets([vk::Offset3D::default(), corner])
+        .src_offsets([offset(0, 0), corner(rect.width, rect.height)])
         .dst_subresource(color_layers())
-        .dst_offsets([vk::Offset3D::default(), corner])];
+        .dst_offsets([
+            offset(rect.x, rect.y),
+            corner(rect.x + rect.width, rect.y + rect.height),
+        ])];
+    debug_assert!(rect.width <= storage.extent.width && rect.height <= storage.extent.height);
 
     // SAFETY: `cmd` is recording; both images stay alive until the submission completes;
-    // layouts match the barriers recorded just before.
+    // layouts match the barriers recorded just before; the regions lie inside both images
+    // (`rect` was clamped to the swapchain extent, which the storage image matches).
     unsafe {
         device.cmd_pipeline_barrier2(
             cmd,
             &vk::DependencyInfo::default().image_memory_barriers(&to_transfer),
         );
+        if clear_first {
+            // Dark grey, the egui panel color: no flash of another color at a panel edge
+            // while the window is being resized. (Values are linear; ~0.01 is sRGB ~27.)
+            let color = vk::ClearColorValue {
+                float32: [0.01, 0.01, 0.01, 1.0],
+            };
+            device.cmd_clear_color_image(
+                cmd,
+                swap_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &color,
+                &[color_subresource_range()],
+            );
+            // Write-after-write on the same image (the clear, then the blit): the blit
+            // must not start before the clear is done, or the clear could overwrite it.
+            let after_clear = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(swap_image)
+                .subresource_range(color_subresource_range())];
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&after_clear),
+            );
+        }
         device.cmd_blit_image(
             cmd,
             storage.image,
@@ -1183,4 +1353,27 @@ fn color_layers() -> vk::ImageSubresourceLayers {
         .mip_level(0)
         .base_array_layer(0)
         .layer_count(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Viewport;
+
+    #[test]
+    fn viewport_is_clamped_to_the_image() {
+        let v = |x, y, width, height| Viewport {
+            x,
+            y,
+            width,
+            height,
+        };
+        assert_eq!(v(10, 20, 100, 50).clamped(800, 600), v(10, 20, 100, 50));
+        // Sticks out: cut at the image edge.
+        assert_eq!(
+            v(700, 500, 300, 300).clamped(800, 600),
+            v(700, 500, 100, 100)
+        );
+        // Empty or outside: still at least one pixel inside the image.
+        assert_eq!(v(900, 0, 0, 10).clamped(800, 600), v(799, 0, 1, 10));
+    }
 }

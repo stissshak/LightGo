@@ -8,6 +8,29 @@
 //!
 //! A new edit clears `redo` because the redo steps were computed against a world state
 //! that no longer exists after the new edit (that is what every editor does).
+//!
+//! ## Merging continuous edits (one drag = one undo step)
+//!
+//! Dragging a number in the editor's inspector, or a gizmo handle, changes the value every
+//! frame: 60 `set_field`s per second. Undo should revert the whole drag at once, not one
+//! frame of it. [`History::execute_merge`] does that: if the newest undo step is an *open*
+//! edit of the same thing (same entity, component and field path), the new command is
+//! applied but no new step is pushed. The open step keeps its original revert command,
+//! which holds the value from *before the drag* (the inverse of the first frame), so one
+//! undo jumps all the way back. [`History::end_merge`] closes the open step (the editor
+//! calls it when the mouse button is released); the next edit starts a fresh step.
+//!
+//! ```text
+//! drag frame 1: set x=1.1  -> push step {revert: x=1.0, open}
+//! drag frame 2: set x=1.4  -> same field, step open: keep {revert: x=1.0}
+//! drag frame 3: set x=2.0  -> same field, step open: keep {revert: x=1.0}
+//! mouse up:     end_merge  -> step closed
+//! undo                      -> x=1.0
+//! ```
+//!
+//! Anything else that pushes a step (any `execute`, an MCP command arriving between two
+//! drag frames) and undo/redo close the open step first, so a merge can never swallow an
+//! unrelated change.
 
 use lg_ecs::World;
 use lg_reflect::{ReflectWorldExt, path, rotation};
@@ -23,6 +46,66 @@ use crate::exec::apply;
 struct Step {
     op: &'static str,
     revert: Command,
+    /// Still accepting merges from [`History::execute_merge`] (see the module docs).
+    open: bool,
+}
+
+impl Step {
+    fn closed(op: &'static str, revert: Command) -> Self {
+        Self {
+            op,
+            revert,
+            open: false,
+        }
+    }
+}
+
+/// Do two revert commands restore the same thing? Only then may the second edit be merged
+/// into the first's undo step: keeping the first revert must undo the second edit too.
+fn same_target(a: &Command, b: &Command) -> bool {
+    match (a, b) {
+        (
+            Command::SetField {
+                entity: e1,
+                component: c1,
+                path: p1,
+                ..
+            },
+            Command::SetField {
+                entity: e2,
+                component: c2,
+                path: p2,
+                ..
+            },
+        ) => e1 == e2 && c1 == c2 && p1 == p2,
+        // A set_component revert holds the *whole* old component, so it restores any
+        // sequence of patches of that component.
+        (
+            Command::SetComponent {
+                entity: e1,
+                component: c1,
+                ..
+            },
+            Command::SetComponent {
+                entity: e2,
+                component: c2,
+                ..
+            },
+        ) => e1 == e2 && c1 == c2,
+        (
+            Command::SetResource {
+                resource: r1,
+                path: p1,
+                ..
+            },
+            Command::SetResource {
+                resource: r2,
+                path: p2,
+                ..
+            },
+        ) => r1 == r2 && p1 == p2,
+        _ => false,
+    }
 }
 
 /// Undo/redo history plus pending change events. Owned by whoever drives the world
@@ -70,6 +153,49 @@ impl History {
         cmd: &Command,
         check: &mut dyn FnMut(&World) -> Result<(), String>,
     ) -> Result<Response, CommandError> {
+        self.run(world, cmd, check, false)
+    }
+
+    /// Like [`History::execute_checked`], but a continuous edit: if the newest undo step is
+    /// an open edit of the same field (or component, or resource field), this command
+    /// joins it instead of pushing a new step. See "Merging continuous edits" in the
+    /// module docs. Call [`History::end_merge`] when the gesture ends.
+    ///
+    /// Only `set_field`, `set_component` and `set_resource` merge; any other command
+    /// behaves exactly like `execute_checked`.
+    ///
+    /// # Errors
+    /// See [`History::execute_checked`].
+    pub fn execute_merge(
+        &mut self,
+        world: &mut World,
+        cmd: &Command,
+        check: &mut dyn FnMut(&World) -> Result<(), String>,
+    ) -> Result<Response, CommandError> {
+        self.run(world, cmd, check, true)
+    }
+
+    /// Close the open merge step (if any): the next [`History::execute_merge`] starts a new
+    /// undo step. Cheap; the editor calls it whenever no drag is in progress.
+    pub fn end_merge(&mut self) {
+        if let Some(top) = self.undo.last_mut() {
+            top.open = false;
+        }
+    }
+
+    /// Is the newest undo step still open for merging (a drag in progress)?
+    #[must_use]
+    pub fn is_merging(&self) -> bool {
+        self.undo.last().is_some_and(|s| s.open)
+    }
+
+    fn run(
+        &mut self,
+        world: &mut World,
+        cmd: &Command,
+        check: &mut dyn FnMut(&World) -> Result<(), String>,
+        merge: bool,
+    ) -> Result<Response, CommandError> {
         match cmd {
             Command::Undo => self.undo(world),
             Command::Redo => self.redo(world),
@@ -93,10 +219,29 @@ impl History {
                     }
                 }
                 if let Some(revert) = applied.inverse {
-                    self.undo.push(Step {
-                        op: cmd.op(),
+                    let mergeable = matches!(
                         revert,
-                    });
+                        Command::SetField { .. }
+                            | Command::SetComponent { .. }
+                            | Command::SetResource { .. }
+                    );
+                    let joins_open_step = merge
+                        && mergeable
+                        && self
+                            .undo
+                            .last()
+                            .is_some_and(|top| top.open && same_target(&top.revert, &revert));
+                    if !joins_open_step {
+                        // A new step: whatever was open is finished now.
+                        self.end_merge();
+                        self.undo.push(Step {
+                            op: cmd.op(),
+                            revert,
+                            open: merge && mergeable,
+                        });
+                    }
+                    // Joining: the open step keeps its first revert (the value from before
+                    // the gesture); this command's inverse is dropped on purpose.
                     self.redo.clear();
                 }
                 self.events.extend(applied.events);
@@ -168,14 +313,12 @@ impl History {
     /// # Errors
     /// `NothingToUndo`, or the revert's own error.
     pub fn undo(&mut self, world: &mut World) -> Result<Response, CommandError> {
+        self.end_merge();
         let step = self.undo.pop().ok_or(CommandError::NothingToUndo)?;
         let applied = apply(world, &step.revert)?;
         self.events.extend(applied.events);
         if let Some(revert) = applied.inverse {
-            self.redo.push(Step {
-                op: step.op,
-                revert,
-            });
+            self.redo.push(Step::closed(step.op, revert));
         }
         Ok(Response::Undone {
             op: step.op.to_owned(),
@@ -187,14 +330,12 @@ impl History {
     /// # Errors
     /// `NothingToRedo`, or the step's own error (the step is then dropped).
     pub fn redo(&mut self, world: &mut World) -> Result<Response, CommandError> {
+        self.end_merge();
         let step = self.redo.pop().ok_or(CommandError::NothingToRedo)?;
         let applied = apply(world, &step.revert)?;
         self.events.extend(applied.events);
         if let Some(revert) = applied.inverse {
-            self.undo.push(Step {
-                op: step.op,
-                revert,
-            });
+            self.undo.push(Step::closed(step.op, revert));
         }
         Ok(Response::Redone {
             op: step.op.to_owned(),

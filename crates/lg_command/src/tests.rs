@@ -1013,3 +1013,136 @@ fn changes_world_covers_undo_and_redo() {
     assert!(!cmd(r#"{"op": "list_entities"}"#).changes_world());
     assert!(!cmd(r#"{"op": "export_scene"}"#).changes_world());
 }
+
+fn merge(h: &mut History, w: &mut World, json: &str) {
+    h.execute_merge(w, &cmd(json), &mut |_| Ok(()))
+        .unwrap_or_else(|e| panic!("{e}\n  for {json}"));
+}
+
+fn set_x(x: f32) -> String {
+    format!(
+        r#"{{"op": "set_field", "entity": "Crate", "component": "Transform", "path": "translation.x", "value": {x}}}"#
+    )
+}
+
+fn crate_x(w: &World) -> f32 {
+    let e = find_by_name(w, "Crate")[0];
+    w.get::<Transform>(e).unwrap().translation.x
+}
+
+/// A drag (many set_fields on one field) is one undo step back to the value from before
+/// the drag; redo goes to the value at the end of the drag.
+#[test]
+fn merged_drag_is_one_undo_step() {
+    let (mut w, mut h) = (world(), History::new());
+    run(&mut h, &mut w, CRATE);
+    let steps_before = h.undo_labels().count();
+    for x in [1.5, 2.0, 2.5, 7.25] {
+        merge(&mut h, &mut w, &set_x(x));
+        assert!(h.is_merging());
+    }
+    h.end_merge();
+    assert!(!h.is_merging());
+    assert_eq!(
+        h.undo_labels().count(),
+        steps_before + 1,
+        "one step for the drag"
+    );
+    assert_eq!(crate_x(&w), 7.25);
+    h.undo(&mut w).unwrap();
+    assert_eq!(crate_x(&w), 1.0, "back to the value before the drag");
+    h.redo(&mut w).unwrap();
+    assert_eq!(crate_x(&w), 7.25, "redo restores the end of the drag");
+
+    // A second drag after end_merge is a separate step.
+    merge(&mut h, &mut w, &set_x(3.0));
+    merge(&mut h, &mut w, &set_x(4.0));
+    h.end_merge();
+    assert_eq!(h.undo_labels().count(), steps_before + 2);
+    h.undo(&mut w).unwrap();
+    assert_eq!(crate_x(&w), 7.25);
+}
+
+/// Merging never swallows a different field, entity or an unrelated command (e.g. an MCP
+/// edit arriving between two drag frames): those close the open step.
+#[test]
+fn merge_only_joins_the_same_field_and_is_closed_by_other_steps() {
+    let (mut w, mut h) = (world(), History::new());
+    run(&mut h, &mut w, CRATE);
+    let base = h.undo_labels().count();
+    merge(&mut h, &mut w, &set_x(2.0));
+    // Another field: new step (the x step is closed).
+    merge(
+        &mut h,
+        &mut w,
+        r#"{"op": "set_field", "entity": "Crate", "component": "Transform", "path": "translation.y", "value": 9}"#,
+    );
+    assert_eq!(h.undo_labels().count(), base + 2);
+    // An unrelated (non-merge) command in between, then the drag continues on y.
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "set_field", "entity": "Crate", "component": "Enemy", "path": "hp", "value": 10}"#,
+    );
+    merge(
+        &mut h,
+        &mut w,
+        r#"{"op": "set_field", "entity": "Crate", "component": "Transform", "path": "translation.y", "value": 11}"#,
+    );
+    assert_eq!(
+        h.undo_labels().count(),
+        base + 4,
+        "the MCP-like edit closed the drag step"
+    );
+    // Undo walks back exactly: y 11 -> 9, hp 10 -> 50, y 9 -> 2, x 2 -> 1.
+    h.undo(&mut w).unwrap();
+    let e = find_by_name(&w, "Crate")[0];
+    assert_eq!(w.get::<Transform>(e).unwrap().translation.y, 9.0);
+    h.undo(&mut w).unwrap();
+    h.undo(&mut w).unwrap();
+    assert_eq!(w.get::<Transform>(e).unwrap().translation.y, 2.0);
+    h.undo(&mut w).unwrap();
+    assert_eq!(crate_x(&w), 1.0);
+
+    // Undo closes an open step: after it, a merge on the same field is a new step.
+    merge(&mut h, &mut w, &set_x(5.0));
+    let n = h.undo_labels().count();
+    h.undo(&mut w).unwrap();
+    merge(&mut h, &mut w, &set_x(6.0));
+    assert_eq!(h.undo_labels().count(), n);
+    assert!(!h.can_redo(), "a new edit clears redo, merged or not");
+
+    // Non-mergeable commands through execute_merge behave like execute.
+    h.execute_merge(
+        &mut w,
+        &cmd(r#"{"op": "despawn", "entity": "Crate"}"#),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    assert!(!h.is_merging());
+    h.undo(&mut w).unwrap();
+    assert_eq!(crate_x(&w), 6.0);
+}
+
+/// A rejected merge (the app's check fails) leaves the open step and world untouched.
+#[test]
+fn rejected_merge_changes_nothing() {
+    let (mut w, mut h) = (world(), History::new());
+    run(&mut h, &mut w, CRATE);
+    merge(&mut h, &mut w, &set_x(2.0));
+    let err = h
+        .execute_merge(&mut w, &cmd(&set_x(100.0)), &mut |w| {
+            if crate_x(w) > 50.0 {
+                Err("too far".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), "rejected");
+    assert_eq!(crate_x(&w), 2.0);
+    merge(&mut h, &mut w, &set_x(3.0));
+    h.end_merge();
+    h.undo(&mut w).unwrap();
+    assert_eq!(crate_x(&w), 1.0);
+}

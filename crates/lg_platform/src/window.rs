@@ -1,7 +1,7 @@
 //! The OS window.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use winit::window::CursorGrabMode;
 
@@ -21,6 +21,11 @@ pub struct Window {
     /// rather than a `Cell` because `Window` must stay `Send + Sync` (the renderer may hold
     /// a clone on another thread later); `Relaxed` is enough, it guards no other data.
     cursor_captured: Arc<AtomicBool>,
+    /// A resize the OS applied immediately in [`Window::request_inner_size`] (Wayland
+    /// does this: the client picks its own surface size). winit sends *no* `Resized`
+    /// event in that case, so the runner reports it to the app after the frame. A mutex
+    /// for the same `Send + Sync` reason as above.
+    pending_resize: Arc<Mutex<Option<(u32, u32)>>>,
 }
 
 impl Window {
@@ -28,6 +33,7 @@ impl Window {
         Self {
             inner: Arc::new(inner),
             cursor_captured: Arc::new(AtomicBool::new(false)),
+            pending_resize: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -98,11 +104,41 @@ impl Window {
     }
 
     /// Ask the OS to resize the drawable area. The OS may ignore or adjust the request;
-    /// the real new size arrives later through [`crate::App::resized`].
+    /// the real new size arrives through [`crate::App::resized`] (later, or right after
+    /// this frame when the OS applied it on the spot, as Wayland does).
     pub fn request_inner_size(&self, width: u32, height: u32) {
-        let _ = self
+        let applied = self
             .inner
             .request_inner_size(winit::dpi::PhysicalSize::new(width, height));
+        if let Some(size) = applied {
+            *self
+                .pending_resize
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((size.width, size.height));
+        }
+    }
+
+    /// The size applied immediately by [`Window::request_inner_size`], once.
+    pub(crate) fn take_pending_resize(&self) -> Option<(u32, u32)> {
+        self.pending_resize
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Physical pixels per logical pixel (1.0 on a standard display, 2.0 on a "Retina" /
+    /// 200% display). GUIs lay out in logical units so text has the same physical size
+    /// everywhere.
+    #[must_use]
+    pub fn scale_factor(&self) -> f64 {
+        self.inner.scale_factor()
+    }
+
+    /// The winit window, for in-crate integrations (`EguiInput`).
+    #[cfg(feature = "egui")]
+    pub(crate) fn winit(&self) -> &winit::window::Window {
+        &self.inner
     }
 
     /// Change the window title.

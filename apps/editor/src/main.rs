@@ -1,0 +1,715 @@
+//! LightGo editor: edit levels visually, live, together with an LLM.
+//!
+//! ```sh
+//! cargo run -p editor                              # the default test level
+//! cargo run -p editor -- scenes/my_level.json      # a scene file (or another .glb)
+//! cargo run -p editor -- --port 27017              # remote endpoint on another port
+//! cargo run -p editor -- --no-remote               # no remote endpoint
+//! ```
+//!
+//! A separate binary from the game client (which stays lean), sharing every engine crate:
+//! the same renderer draws the level from the same ECS entities, the same Command API
+//! (`lg_command`) makes every change, and the same remote endpoint (`lg_remote`, on by
+//! default here, port 27016) lets `lightgo-mcp` drive it. The editor and the LLM share one
+//! undo history: whoever edits, Ctrl+Z (or the MCP `undo` tool) reverts the last change.
+//! See `docs/learn/11-editor.md`.
+//!
+//! Files: `ui.rs` (layout and panels), `inspector.rs` (schema-driven widgets),
+//! `hierarchy.rs`, `console.rs`, `camera.rs` (fly camera, rays, projection), `picking.rs`
+//! (CPU raycast), `gizmo.rs` (translate gizmo math), `doc.rs` (world + history + files),
+//! `play.rs` (play mode), `remote.rs` (endpoint hooks).
+//!
+//! One frame (`Editor::frame`):
+//!
+//! ```text
+//! camera / play     fly camera from raw input, or run the play session's ticks
+//! egui              build the UI (reads the World, runs commands), tessellate
+//! remote pump       MCP commands, through the same History
+//! events            drop a deleted selection, mark the scene dirty
+//! render            level instances from the World, ray trace into the viewport rect,
+//!                   egui on top
+//! ```
+//!
+//! Environment variables (for automated runs and screenshots):
+//! - `LIGHTGO_SMOKE_TEST_SECS=6`: run that long (resizing the window halfway), then exit.
+//! - `LIGHTGO_SCREENSHOT=out.png`: save one frame, after `LIGHTGO_SCREENSHOT_DELAY_SECS`
+//!   (default 1.5 s; egui needs a few frames to lay out).
+//! - `LIGHTGO_EDITOR_SELECT=crate_a`: select that entity at startup and focus the camera.
+//! - `LIGHTGO_EDITOR_PLAY=1`: enter play mode right after startup.
+//! - `LIGHTGO_REMOTE=0` disables the endpoint; `LIGHTGO_REMOTE_PORT` / `LIGHTGO_REMOTE_TOKEN`
+//!   as for the client. `LIGHTGO_PROJECT_ROOT`: where `scenes/` and `assets/` are;
+//!   `LIGHTGO_MCP_ALLOW`: which folders File > Open/Save may use (same as lightgo-mcp).
+
+mod camera;
+mod console;
+mod doc;
+mod gizmo;
+mod hierarchy;
+mod inspector;
+mod picking;
+mod play;
+mod remote;
+mod ui;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use lg_command::{ChangeEvent, ScenePaths};
+use lg_ecs::World;
+use lg_engine::{FrameInput, MaterialOverride, MoveConfig, StaticMesh};
+use lg_math::{Transform, Vec2};
+use lg_platform::{
+    App, AppControl, EguiInput, InputState, KeyCode, MouseButton, RawWindowEvent, Window,
+    WindowConfig,
+};
+use lg_remote::{RemoteConfig, RemoteEndpoint, RemoteError};
+use lg_render::{FrameParams, LevelInstance, Renderer, RendererOptions, Viewport};
+
+use crate::camera::{FlyInput, ViewCamera};
+use crate::doc::Doc;
+use crate::remote::{EditorHooks, SimRequest};
+use crate::ui::{EditorUi, FrameInfo, RemoteStatus};
+
+/// Mouse-look sensitivity of the fly camera, radians per raw mouse count.
+const LOOK_SENSITIVITY: f32 = 0.0025;
+
+struct Args {
+    /// Level (`.glb`) or scene (`.json`) to load; `None` = the default test level.
+    level: Option<PathBuf>,
+    remote: bool,
+    port: Option<u16>,
+}
+
+struct SmokeTest {
+    duration: Duration,
+    resized: bool,
+}
+
+struct Editor {
+    args: Args,
+    renderer: Option<Renderer>,
+    egui_ctx: egui::Context,
+    egui_input: Option<EguiInput>,
+    doc: Option<Doc>,
+    ui: EditorUi,
+    endpoint: Option<RemoteEndpoint>,
+    remote_error: Option<String>,
+    hooks: EditorHooks,
+    level_instances: Vec<LevelInstance>,
+    warned_meshes: HashSet<String>,
+    /// The play session's camera this frame (`None` while editing).
+    play_camera: Option<lg_engine::CameraSnapshot>,
+    /// The play session holds the mouse.
+    play_captured: bool,
+    /// The fly camera holds (locks) the mouse.
+    fly_captured: bool,
+    title: String,
+    start: Instant,
+    last_frame: Instant,
+    stats_since: Instant,
+    frames_since: u32,
+    fps: f32,
+    smoke: Option<SmokeTest>,
+    screenshot: Option<(PathBuf, Duration)>,
+    preselect: Option<String>,
+    auto_play: bool,
+}
+
+impl Editor {
+    fn new(args: Args) -> Self {
+        let now = Instant::now();
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Self {
+            args,
+            renderer: None,
+            egui_ctx: egui::Context::default(),
+            egui_input: None,
+            doc: None,
+            ui: EditorUi::default(),
+            endpoint: None,
+            remote_error: None,
+            hooks: EditorHooks::default(),
+            level_instances: Vec::new(),
+            warned_meshes: HashSet::new(),
+            play_camera: None,
+            play_captured: false,
+            fly_captured: false,
+            title: String::new(),
+            start: now,
+            last_frame: now,
+            stats_since: now,
+            frames_since: 0,
+            fps: 0.0,
+            smoke: env("LIGHTGO_SMOKE_TEST_SECS")
+                .and_then(|v| v.parse::<f32>().ok())
+                .map(|s| SmokeTest {
+                    duration: Duration::from_secs_f32(s),
+                    resized: false,
+                }),
+            screenshot: env("LIGHTGO_SCREENSHOT").map(|p| {
+                let delay = env("LIGHTGO_SCREENSHOT_DELAY_SECS")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(1.5);
+                (PathBuf::from(p), Duration::from_secs_f32(delay))
+            }),
+            preselect: env("LIGHTGO_EDITOR_SELECT"),
+            auto_play: env("LIGHTGO_EDITOR_PLAY").is_some_and(|v| v != "0"),
+        }
+    }
+
+    fn start_remote(&mut self) {
+        let mut config = RemoteConfig::from_env("editor");
+        if let Some(port) = self.args.port {
+            config.port = port;
+        }
+        match RemoteEndpoint::start(config.clone()) {
+            Ok(endpoint) => self.endpoint = Some(endpoint),
+            Err(e) => {
+                // Not fatal: the editor works without it (e.g. a client with --remote
+                // already has the port).
+                let msg = format!(
+                    "remote endpoint not started on port {}: {e} (another LightGo app running? \
+                     use --port or LIGHTGO_REMOTE_PORT)",
+                    config.port
+                );
+                log::warn!("{msg}");
+                self.remote_error = Some(msg);
+            }
+        }
+    }
+
+    /// Enter or leave play mode.
+    fn toggle_play(&mut self, window: &Window) {
+        let Some(doc) = &mut self.doc else { return };
+        if doc.is_playing() {
+            doc.stop_play();
+            self.play_camera = None;
+            if self.play_captured {
+                window.set_cursor_captured(false);
+                self.play_captured = false;
+            }
+            self.ui
+                .message("Stopped: back to the scene as it was before Play", false);
+        } else {
+            match doc.start_play() {
+                Ok(()) => self
+                    .ui
+                    .message("Playing: click the view to control the player", false),
+                Err(e) => self.ui.message(format!("Play failed: {e:#}"), true),
+            }
+        }
+        // Selections refer to ids that exist in both worlds; keep it.
+        self.ui.drag = None;
+    }
+
+    /// Fly camera (editing) or player input (playing), before the UI is built.
+    fn update_camera_and_play(&mut self, window: &Window, input: &InputState, dt: Duration) {
+        let Some(doc) = &mut self.doc else { return };
+        let wants_keyboard = self.egui_ctx.egui_wants_keyboard_input();
+        if let Some(play) = doc.play_mut() {
+            // Like the game client: a click into the view captures the mouse (that click
+            // must not shoot), Escape releases it.
+            let mut just_captured = false;
+            if self.play_captured && input.was_key_pressed(KeyCode::Escape) {
+                window.set_cursor_captured(false);
+                self.play_captured = false;
+                play.clear_input();
+            } else if !self.play_captured && self.ui.viewport.clicked {
+                just_captured = window.set_cursor_captured(true);
+                self.play_captured = just_captured;
+            }
+            if self.play_captured && !window.is_cursor_captured() {
+                // Lost focus: the platform layer released the mouse.
+                self.play_captured = false;
+                play.clear_input();
+            }
+            let frame_input = if self.play_captured && !just_captured {
+                frame_input(input)
+            } else {
+                FrameInput::default()
+            };
+            self.play_camera = Some(play.frame(&frame_input, dt));
+            return;
+        }
+
+        // Editing: fly while the right button is held (started in the viewport, see ui.rs).
+        if self.ui.flying != self.fly_captured {
+            // Lock the cursor while flying: raw mouse motion keeps coming, and the pointer
+            // does not wander off the window (or onto a panel) mid-turn.
+            self.fly_captured = self.ui.flying && window.set_cursor_captured(true);
+            if !self.ui.flying {
+                window.set_cursor_captured(false);
+            }
+        }
+        if self.ui.flying {
+            let (dx, dy) = input.mouse_delta();
+            self.ui
+                .camera
+                .look(Vec2::new(dx as f32, dy as f32), LOOK_SENSITIVITY);
+        }
+        if self.ui.flying && !wants_keyboard {
+            let axis = |pos: KeyCode, neg: KeyCode| {
+                f32::from(u8::from(input.is_key_down(pos)))
+                    - f32::from(u8::from(input.is_key_down(neg)))
+            };
+            let fly = FlyInput {
+                forward: axis(KeyCode::KeyW, KeyCode::KeyS),
+                right: axis(KeyCode::KeyD, KeyCode::KeyA),
+                up: axis(KeyCode::KeyE, KeyCode::KeyQ),
+                fast: input.is_key_down(KeyCode::ShiftLeft)
+                    || input.is_key_down(KeyCode::ShiftRight),
+            };
+            // Tool camera: wall-clock time is fine (this is not simulation).
+            self.ui.camera.fly(fly, dt.as_secs_f32().min(0.1));
+        }
+    }
+
+    /// Startup conveniences driven by environment variables.
+    fn startup_actions(&mut self, window: &Window) {
+        let running = self.start.elapsed();
+        if let (Some(name), Some(doc)) = (self.preselect.take(), &self.doc) {
+            match lg_command::identity::find_by_name(doc.world(), &name).first() {
+                Some(&e) => {
+                    let id = lg_command::identity::id_of(doc.world(), e);
+                    self.ui.select(id);
+                    if let Some(id) = id {
+                        self.ui.focus(doc, id);
+                    }
+                }
+                None => log::warn!("LIGHTGO_EDITOR_SELECT: no entity named {name:?}"),
+            }
+        }
+        if self.auto_play && running > Duration::from_millis(300) {
+            self.auto_play = false;
+            self.toggle_play(window);
+        }
+    }
+
+    /// Run queued remote requests against the active world (same history as the UI).
+    fn pump_remote(&mut self) {
+        let (Some(endpoint), Some(doc)) = (&mut self.endpoint, &mut self.doc) else {
+            return;
+        };
+        let hooks = &mut self.hooks;
+        hooks.fps = self.fps;
+        hooks.playing = doc.is_playing();
+        hooks.paused = doc.play().is_some_and(|p| p.paused);
+        hooks.tick = doc.play().map(play::PlaySession::tick);
+        hooks.scene = doc.scene_path.clone();
+        hooks.source = doc.source.clone();
+        hooks.dirty = doc.dirty;
+        hooks.selected = self.ui.selected.and_then(|id| {
+            lg_command::identity::find_by_id(doc.world(), id)
+                .and_then(|e| lg_command::identity::name_of(doc.world(), e))
+                .or_else(|| Some(id.to_string()))
+        });
+        let (world, history, _) = doc.split();
+        endpoint.pump_with_history(world, history, hooks);
+    }
+
+    fn apply_sim_requests(&mut self, window: &Window) {
+        for req in std::mem::take(&mut self.hooks.sim_requests) {
+            let playing = self.doc.as_ref().is_some_and(Doc::is_playing);
+            match req {
+                SimRequest::StartPlay if !playing => self.toggle_play(window),
+                SimRequest::StartPlay => {}
+                SimRequest::Resume | SimRequest::Pause | SimRequest::Step(_) => {
+                    if let Some(p) = self.doc.as_mut().and_then(Doc::play_mut) {
+                        match req {
+                            SimRequest::Resume => {
+                                p.paused = false;
+                                p.pending_steps = 0;
+                            }
+                            SimRequest::Pause => p.paused = true,
+                            SimRequest::Step(n) => {
+                                p.pending_steps = p.pending_steps.saturating_add(n)
+                            }
+                            SimRequest::StartPlay => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// React to what changed (from the UI, undo, or a remote tool).
+    fn handle_events(&mut self, events: &[ChangeEvent]) {
+        for event in events {
+            if let ChangeEvent::EntityDespawned { id } = event
+                && self.ui.selected == Some(*id)
+            {
+                // Undo may bring it back: then the user can click it again.
+                self.ui.select(None);
+            }
+        }
+    }
+}
+
+impl App for Editor {
+    fn init(&mut self, window: &Window) -> Result<()> {
+        let mut renderer = Renderer::with_options(window, RendererOptions::default())?;
+        log::info!("Rendering on {}", renderer.gpu_name());
+        let level_path = match &self.args.level {
+            Some(p) => p.clone(),
+            None => lg_game::level_path(),
+        };
+        let level = lg_game::load_level(&level_path)?;
+        renderer.load_scene(&level.meshes)?;
+        let mesh_bounds: HashMap<String, lg_engine::Aabb> = level
+            .meshes
+            .meshes
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.local_aabb.is_empty())
+            .filter_map(|(i, m)| {
+                let name = level.library.name_of(i)?.to_owned();
+                Some((
+                    name,
+                    lg_engine::Aabb::new(m.local_aabb.min, m.local_aabb.max),
+                ))
+            })
+            .collect();
+
+        let mut world = World::new();
+        lg_engine::reflect::register_world_types(&mut world);
+        // Movement tuning is editable in the editor too (as a resource; play mode copies
+        // it into the game).
+        world.insert_resource(MoveConfig::default());
+        let spawned = lg_game::spawn_level(&mut world, &level)?;
+        lg_command::identity::ensure_ids(&mut world);
+        log::info!("Loaded {}: {spawned} entit(y/ies)", level_path.display());
+
+        let root = project_root();
+        let paths = match std::env::var("LIGHTGO_MCP_ALLOW") {
+            Ok(list) if !list.trim().is_empty() => {
+                ScenePaths::with_allowed(&root, list.split(',').map(str::to_owned))
+            }
+            _ => ScenePaths::new(&root),
+        };
+        let mut doc = Doc::new(
+            world,
+            level.library.clone(),
+            mesh_bounds,
+            paths,
+            level_path.display().to_string(),
+        );
+        // A scene file inside the project becomes the "current file" (Ctrl+S saves it).
+        if level.is_scene_file() {
+            let rel = level_path.canonicalize().ok().and_then(|abs| {
+                let root = root.canonicalize().ok()?;
+                abs.strip_prefix(root)
+                    .ok()
+                    .map(|r| r.to_string_lossy().into_owned())
+            });
+            if let Some(rel) = rel.filter(|r| doc.paths.resolve(r, false).is_ok()) {
+                doc.scene_path = Some(rel);
+            }
+        }
+        self.hooks.library = level.library.clone();
+        self.doc = Some(doc);
+
+        self.egui_input = Some(EguiInput::new(
+            self.egui_ctx.clone(),
+            window,
+            Some(renderer.max_texture_side()),
+        ));
+        self.renderer = Some(renderer);
+        if self.args.remote {
+            self.start_remote();
+        }
+        let now = Instant::now();
+        self.last_frame = now;
+        self.stats_since = now;
+        Ok(())
+    }
+
+    fn resized(&mut self, width: u32, height: u32) {
+        if let Some(r) = &mut self.renderer {
+            r.resize(width, height);
+        }
+    }
+
+    fn raw_window_event(&mut self, window: &Window, event: &RawWindowEvent<'_>) {
+        if let Some(egui_input) = &mut self.egui_input {
+            egui_input.on_event(window, event);
+        }
+    }
+
+    fn frame(&mut self, window: &Window, input: &InputState) -> Result<AppControl> {
+        let now = Instant::now();
+        let dt = now - self.last_frame;
+        self.last_frame = now;
+        let running = now - self.start;
+        if let Some(smoke) = &mut self.smoke {
+            if running >= smoke.duration {
+                log::info!("Smoke test finished, exiting");
+                return Ok(AppControl::Exit);
+            }
+            if !smoke.resized && running >= smoke.duration / 2 {
+                smoke.resized = true;
+                log::info!("Smoke test: requesting a window resize to 1280x760");
+                window.request_inner_size(1280, 760);
+            }
+        }
+        self.startup_actions(window);
+        self.update_camera_and_play(window, input, dt);
+        if let Some(doc) = &mut self.doc {
+            doc.ensure_ids();
+        }
+
+        // ---- UI ----------------------------------------------------------------------
+        let (Some(egui_input), Some(doc)) = (&mut self.egui_input, &mut self.doc) else {
+            return Ok(AppControl::Continue);
+        };
+        let ppp = self.egui_ctx.pixels_per_point();
+        let viewport_px = viewport_pixels(self.ui.viewport.rect, ppp);
+        let aspect = viewport_px.map_or(16.0 / 9.0, |v| v.width as f32 / v.height.max(1) as f32);
+        let view = match self.play_camera {
+            Some(cam) if doc.is_playing() => ViewCamera {
+                transform: cam.transform,
+                fov_y: cam.fov_y,
+                aspect,
+            },
+            _ => self.ui.camera.view(aspect),
+        };
+        let info = FrameInfo {
+            fps: self.fps,
+            remote: remote_status_of(self.endpoint.as_ref(), self.remote_error.as_ref()),
+            view,
+            play_captured: self.play_captured,
+        };
+        let raw = egui_input.take_input(window);
+        let ui_state = &mut self.ui;
+        let mut requests = ui::UiRequests::default();
+        let output = self.egui_ctx.run_ui(raw, |ui| {
+            requests = ui_state.show(ui, doc, &info);
+        });
+        egui_input.handle_output(window, output.platform_output);
+        let primitives = self
+            .egui_ctx
+            .tessellate(output.shapes, output.pixels_per_point);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_egui(output.textures_delta, primitives, output.pixels_per_point);
+        }
+        // A drag gesture (inspector value, gizmo, color picker) ends when the mouse is up.
+        if !self.egui_ctx.input(|i| i.pointer.any_down()) {
+            doc.end_merge();
+        }
+        if requests.toggle_play {
+            self.toggle_play(window);
+        }
+        if requests.toggle_pause
+            && let Some(p) = self.doc.as_mut().and_then(Doc::play_mut)
+        {
+            p.paused = !p.paused;
+        }
+        if requests.exit {
+            return Ok(AppControl::Exit);
+        }
+
+        // ---- remote tools, then events -------------------------------------------------
+        self.pump_remote();
+        self.apply_sim_requests(window);
+        let screenshot_requests = std::mem::take(&mut self.hooks.screenshots);
+        let events = self.doc.as_mut().map(Doc::drain_events).unwrap_or_default();
+        self.handle_events(&events);
+
+        // ---- render ------------------------------------------------------------------
+        let (Some(renderer), Some(doc)) = (&mut self.renderer, &self.doc) else {
+            return Ok(AppControl::Continue);
+        };
+        for reply in screenshot_requests {
+            renderer.request_screenshot_png(move |shot| match shot {
+                Ok(shot) => reply.png(&shot.png, shot.width, shot.height),
+                Err(e) => reply.err(RemoteError::new("screenshot_failed", e)),
+            });
+        }
+        gather_level_instances(
+            doc.world(),
+            &doc.library,
+            &mut self.level_instances,
+            &mut self.warned_meshes,
+        );
+        renderer.set_level_instances(&self.level_instances)?;
+
+        self.frames_since += 1;
+        let elapsed = now - self.stats_since;
+        if elapsed >= Duration::from_secs(1) {
+            self.fps = (f64::from(self.frames_since) / elapsed.as_secs_f64()) as f32;
+            self.frames_since = 0;
+            self.stats_since = now;
+        }
+        if let Some((path, _)) = self.screenshot.take_if(|(_, delay)| running >= *delay) {
+            renderer.request_screenshot(path);
+        }
+        let title = format!(
+            "LightGo Editor - {}{}{}",
+            doc.scene_path.as_deref().unwrap_or(&doc.source),
+            if doc.dirty { " *" } else { "" },
+            if doc.is_playing() { " [PLAYING]" } else { "" }
+        );
+        if title != self.title {
+            window.set_title(&title);
+            self.title = title;
+        }
+        let ppp = self.egui_ctx.pixels_per_point();
+        renderer.render_frame(&FrameParams {
+            time: running.as_secs_f32(),
+            viewport: viewport_pixels(self.ui.viewport.rect, ppp),
+            ..FrameParams::new(view.transform, view.fov_y)
+        })?;
+        Ok(AppControl::Continue)
+    }
+}
+
+fn remote_status_of(endpoint: Option<&RemoteEndpoint>, error: Option<&String>) -> RemoteStatus {
+    match (endpoint, error) {
+        (Some(ep), _) => {
+            let n = ep.client_count();
+            RemoteStatus {
+                text: format!(
+                    "MCP endpoint {} · {n} client{}",
+                    ep.local_addr(),
+                    if n == 1 { "" } else { "s" }
+                ),
+                ok: true,
+            }
+        }
+        (None, Some(_)) => RemoteStatus {
+            text: "MCP endpoint: failed to start (see console)".into(),
+            ok: false,
+        },
+        (None, None) => RemoteStatus {
+            text: "MCP endpoint off".into(),
+            ok: false,
+        },
+    }
+}
+
+/// The viewport rectangle (egui points) in physical pixels, `None` before the first UI
+/// frame (then the renderer uses the whole window).
+fn viewport_pixels(rect: egui::Rect, pixels_per_point: f32) -> Option<Viewport> {
+    if !rect.is_positive() {
+        return None;
+    }
+    let px = |v: f32| (v * pixels_per_point).round().max(0.0) as u32;
+    let (x0, y0, x1, y1) = (
+        px(rect.min.x),
+        px(rect.min.y),
+        px(rect.max.x),
+        px(rect.max.y),
+    );
+    Some(Viewport {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(1),
+        height: (y1 - y0).max(1),
+    })
+}
+
+/// Keyboard + mouse as the game's per-frame input (same mapping as the client).
+fn frame_input(input: &InputState) -> FrameInput {
+    let key = |k: KeyCode| input.is_key_down(k) || input.was_key_pressed(k);
+    let button = |b: MouseButton| input.is_button_down(b) || input.was_button_pressed(b);
+    let (dx, dy) = input.mouse_delta();
+    FrameInput {
+        mouse_delta_px: Vec2::new(dx as f32, dy as f32),
+        forward: key(KeyCode::KeyW),
+        back: key(KeyCode::KeyS),
+        left: key(KeyCode::KeyA),
+        right: key(KeyCode::KeyD),
+        jump: key(KeyCode::Space),
+        crouch: key(KeyCode::ControlLeft) || key(KeyCode::KeyC),
+        fire: button(MouseButton::Left),
+        alt_fire: button(MouseButton::Right),
+        reload: key(KeyCode::KeyR),
+        weapon_slot: 0,
+    }
+}
+
+/// One `LevelInstance` per entity with `Transform` + `StaticMesh` (see the client).
+fn gather_level_instances(
+    world: &World,
+    library: &lg_game::MeshLibrary,
+    out: &mut Vec<LevelInstance>,
+    warned: &mut HashSet<String>,
+) {
+    out.clear();
+    for (transform, mesh, color) in
+        world.query_ref::<(&Transform, &StaticMesh, Option<&MaterialOverride>)>()
+    {
+        match library.index_of(&mesh.mesh) {
+            Some(index) => out.push(LevelInstance {
+                mesh: index,
+                transform: *transform,
+                color_override: color.map(|c| c.base_color),
+            }),
+            None => {
+                if warned.insert(mesh.mesh.clone()) {
+                    log::warn!("unknown mesh {:?} (entity not drawn)", mesh.mesh);
+                }
+            }
+        }
+    }
+}
+
+/// Where `scenes/` and `assets/` live: `LIGHTGO_PROJECT_ROOT`, else the current directory
+/// if it has `assets/`, else the workspace root this binary was built from.
+fn project_root() -> PathBuf {
+    if let Some(root) = std::env::var_os("LIGHTGO_PROJECT_ROOT") {
+        return PathBuf::from(root);
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    if cwd.join("assets").is_dir() {
+        return cwd;
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn parse_args() -> Result<Args> {
+    let remote_env = std::env::var("LIGHTGO_REMOTE")
+        .map(|v| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
+        .unwrap_or(true);
+    let mut args = Args {
+        level: None,
+        remote: remote_env,
+        port: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--no-remote" => args.remote = false,
+            "--port" => {
+                let p = it.next().context("--port needs a number")?;
+                args.port = Some(p.parse().with_context(|| format!("bad port {p:?}"))?);
+            }
+            "--help" | "-h" => {
+                println!(
+                    "usage: editor [LEVEL.glb | SCENE.json] [--port N] [--no-remote]   (see the docs at the top of main.rs)"
+                );
+                std::process::exit(0);
+            }
+            other if other.starts_with('-') => bail!("unknown option '{other}' (try --help)"),
+            path => args.level = Some(PathBuf::from(path)),
+        }
+    }
+    Ok(args)
+}
+
+fn main() -> Result<()> {
+    lg_core::log_init::init();
+    let args = parse_args()?;
+    let config = WindowConfig {
+        title: "LightGo Editor".to_owned(),
+        width: 1600,
+        height: 900,
+    };
+    lg_platform::run(config, Editor::new(args))
+}
