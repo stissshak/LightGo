@@ -141,6 +141,10 @@ layout(push_constant) uniform PushConstants {
     vec2 jitter;          // sub-pixel offset of the primary rays (TAA), render pixels
     vec2 gradient_offset; // gradient pass: last frame's jitter - this frame's (pixels)
     uint gradient_mode;   // 1: the A-SVGF temporal gradient pass (see gradient_pass())
+    // Ray traced reflections (docs/learn/19): surfaces smoother than this roughness trace
+    // one reflection ray; 0 = reflections off (every pixel uses the sky-only specular
+    // ambient). Sits in what used to be the padding before `instances_address`.
+    float reflection_cutoff;
     // Raster path only: GPU address of this frame's TLAS instance array
     // (VkAccelerationStructureInstanceKHR[]): the transform and mesh of each instance id
     // the visibility buffer names. The ray traced path gets those from the ray query.
@@ -451,6 +455,9 @@ vec3 env_brdf_approx(vec3 f0, float roughness, float n_dot_v) {
     return f0 * ab.x + ab.y;
 }
 
+// True while shading a reflection ray's hit (direct_light then traces 1 shadow ray).
+bool g_reflection_hit = false;
+
 struct Surface {
     vec3 n;           // shading normal (normal mapped)
     vec3 base_color;
@@ -471,7 +478,9 @@ void direct_light(vec3 hit, vec3 g, vec3 v, Surface s, float cone_width, ivec2 p
     // Shadow rays start slightly off the surface (see SHADOW_BIAS).
     vec3 origin = hit + g * SHADOW_BIAS;
     uint count = light_info.x;
-    uint max_samples = clamp(light_info.w, 1u, 8u);
+    // Reflection hits take one shadow ray per light (see shade_reflection_hit): the
+    // reflection is already noisy and blurred by the denoiser, extra rays buy nothing.
+    uint max_samples = g_reflection_hit ? 1u : clamp(light_info.w, 1u, 8u);
     float alpha = s.roughness * s.roughness;
     for (uint i = 0u; i < count; ++i) {
         Light light = lights[i];
@@ -720,6 +729,154 @@ bool raster_primary(ivec2 pixel, vec3 origin, vec3 dir, out int mesh, out int in
 }
 #endif
 
+// --- Ray traced reflections (docs/learn/19-rt-reflections.md) ---
+//
+// The specular ambient above (sky gradient in the mirror direction) knows nothing about
+// geometry: a metal sphere indoors reflects the *sky*, and the glossy floor shows no
+// walls. For smooth-enough surfaces we instead trace one reflection ray per pixel and
+// shade what it hits. One ray estimates an integral over the whole GGX lobe, so the
+// result is noisy (more so the wider the lobe, i.e. at mid roughness); the denoiser's
+// specular history averages it over frames (docs/learn/14, 19).
+
+// How much of the specular ambient comes from the traced reflection (1) rather than the
+// sky-only approximation (0): 1 below `cutoff - REFLECTION_FADE`, falling linearly to 0
+// at the cutoff, so there is no visible seam between traced and approximated surfaces.
+// CPU copy and tests: pbr.rs `reflection_blend`.
+const float REFLECTION_FADE = 0.1;
+float reflection_blend(float roughness, float cutoff) {
+    if (cutoff <= 0.0) {
+        return 0.0;  // reflections off
+    }
+    return clamp((cutoff - roughness) / REFLECTION_FADE, 0.0, 1.0);
+}
+
+// Sample a GGX microfacet normal from the distribution of *visible* normals (VNDF; Heitz
+// 2018, "Sampling the GGX Distribution of Visible Normals"). Everything is in the
+// surface's tangent frame (z = normal); `ve` = the view direction there, `alpha` =
+// roughness², `u` = two numbers in [0, 1). Why VNDF rather than sampling D(h) directly:
+// D(h) happily proposes microfacets that face away from the viewer (wasted samples, or
+// huge weights at grazing angles); the VNDF only picks normals the viewer can see, in
+// proportion to how much of the pixel they cover, so the weight of every sample is
+// F * G2/G1, close to F, and the noise is much lower. CPU copy and tests: pbr.rs
+// `sample_ggx_vndf`.
+vec3 sample_ggx_vndf(vec3 ve, float alpha, vec2 u) {
+    // 1. Stretch the view direction: GGX with roughness alpha is a unit hemisphere
+    //    squashed by alpha in x and y; in the stretched space it *is* the hemisphere.
+    vec3 vh = normalize(vec3(alpha * ve.x, alpha * ve.y, ve.z));
+    // 2. An orthonormal frame around vh.
+    float lensq = vh.x * vh.x + vh.y * vh.y;
+    vec3 t1 = lensq > 0.0 ? vec3(-vh.y, vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+    vec3 t2 = cross(vh, t1);
+    // 3. A point on the projected (visible) half disk: uniform disk, then the half that
+    //    the viewer cannot see is folded onto the visible part.
+    float r = sqrt(u.x);
+    float phi = 2.0 * PI * u.y;
+    float p1 = r * cos(phi);
+    float p2 = r * sin(phi);
+    float s = 0.5 * (1.0 + vh.z);
+    p2 = (1.0 - s) * sqrt(max(1.0 - p1 * p1, 0.0)) + s * p2;
+    // 4. Lift it onto the hemisphere, and 5. unstretch back to the real microfacet normal.
+    vec3 nh = p1 * t1 + p2 * t2 + sqrt(max(1.0 - p1 * p1 - p2 * p2, 0.0)) * vh;
+    return normalize(vec3(alpha * nh.x, alpha * nh.y, max(nh.z, 1e-6)));
+}
+
+// The radiance a reflection ray brings back: the sky if it misses, else its hit shaded
+// with a simplified material (base color/emissive textures at a coarse LOD, interpolated
+// normal without normal map, metallic/roughness factors without their texture), direct
+// light with one shadow ray per light, and the hemisphere ambient. No second bounce: a
+// mirror seen in a mirror shows the sky approximation.
+// `cone_width`: the footprint (meters) of the ray cone where the reflection starts;
+// `cone_spread`: how fast it widens along the reflected ray (radians).
+vec3 trace_reflection(vec3 origin, vec3 rdir, float cone_width, float cone_spread,
+                      ivec2 pixel) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, u_tlas, gl_RayFlagsNoneEXT, 0xFF, origin, 0.0, rdir, FAR);
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q, false) ==
+                gl_RayQueryCandidateIntersectionTriangleEXT &&
+            alpha_test(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false),
+                       rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
+                       rayQueryGetIntersectionBarycentricsEXT(q, false),
+                       rayQueryGetIntersectionObjectToWorldEXT(q, false), rdir,
+                       cone_width + cone_spread * rayQueryGetIntersectionTEXT(q, false))) {
+            rayQueryConfirmIntersectionEXT(q);
+        }
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        // Miss: the sky (the same blurred-by-nothing sky a mirror shows). This is also the
+        // fallback outside the cutoff, so the two agree where they blend.
+        return sky_background(rdir) * env_horizon.w;
+    }
+    int mesh = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+    int instance = rayQueryGetIntersectionInstanceIdEXT(q, true);
+    int prim = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    float t = rayQueryGetIntersectionTEXT(q, true);
+    mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(q, true);
+    mat3 w2o = mat3(rayQueryGetIntersectionWorldToObjectEXT(q, true));
+
+    MeshInfo info = mesh_infos[mesh];
+    Material mat = MaterialRef(info.material_address).m;
+    InstanceData idata = instance_data[instance];
+    uvec3 idx = load_indices(info, prim);
+    vec3 p0 = load_position(info, idx.x);
+    vec3 p1 = load_position(info, idx.y);
+    vec3 p2 = load_position(info, idx.z);
+    Attributes ab = Attributes(info.attribute_address);
+    vec3 w = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+    vec3 n_obj = load_normal(ab, idx.x) * w.x + load_normal(ab, idx.y) * w.y
+               + load_normal(ab, idx.z) * w.z;
+    vec2 uv0, uv1, uv2;
+    corner_uvs(info, mat, idx, p0, p1, p2, o2w, uv0, uv1, uv2);
+    vec2 uv = uv0 * w.x + uv1 * w.y + uv2 * w.z;
+    mat3 m = mat3(o2w);
+    vec3 n = normalize(n_obj * w2o);
+    vec3 e1 = m * (p1 - p0);
+    vec3 e2 = m * (p2 - p0);
+    vec3 g = normalize(cross(e1, e2));
+    if (dot(g, rdir) > 0.0) {
+        g = -g;
+    }
+    if (dot(n, g) < 0.0) {
+        n = -n;
+    }
+    // Coarse texture LOD: the cone has widened over the reflected path, and a reflection
+    // is blurred anyway (and denoised): a small mip is cheaper to fetch and less noisy.
+    float lod = cone_lod_base(uv0, uv1, uv2, e1, e2, cone_width + cone_spread * t,
+                              dot(g, rdir)) + 1.0;
+    vec3 factor = mix(mat.base_color.rgb, idata.color_override.rgb, idata.color_override.a);
+    vec3 base_color = factor * sample_texture(mat.textures.x, uv, lod).rgb * idata.tint.rgb;
+    float metallic = idata.surface_override.y >= 0.0 ? idata.surface_override.y : mat.params.x;
+    float roughness = idata.surface_override.x >= 0.0 ? idata.surface_override.x : mat.params.y;
+    vec3 emissive = mat.emissive.rgb * sample_texture(mat.textures2.x, uv, lod).rgb;
+    if (idata.emissive_override.w > 0.5) {
+        emissive = idata.emissive_override.rgb;
+    }
+    Surface s;
+    s.n = n;
+    s.base_color = base_color;
+    s.metallic = clamp(metallic, 0.0, 1.0);
+    // At least 0.3: a hit point is seen through a blurry lobe, and a sharp highlight
+    // there would only add fireflies the denoiser has to fight.
+    s.roughness = clamp(roughness, 0.3, 1.0);
+
+    vec3 hit = origin + t * rdir;
+    vec3 v = -rdir;
+    vec3 diffuse, specular;
+    g_reflection_hit = true;
+    direct_light(hit, g, v, s, cone_width + cone_spread * t, pixel, diffuse, specular);
+    g_reflection_hit = false;
+    vec3 albedo = s.base_color * (1.0 - s.metallic);
+    float n_dot_v = max(dot(n, v), 1e-4);
+    vec3 f0 = mix(vec3(DIELECTRIC_F0), s.base_color, s.metallic);
+    vec3 spec_weight = env_brdf_approx(f0, s.roughness, n_dot_v);
+    // The same cheap ambient as the primary shading, minus the sky term for metals seen
+    // in reflections (a sky-reflecting metal indoors would leak blue): the hemisphere
+    // ambient for both lobes.
+    vec3 ambient = hemisphere_ambient(n) * (albedo * (1.0 - spec_weight) + spec_weight);
+    return diffuse * albedo + specular + ambient + emissive;
+}
+
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     // Not imageSize(): the editor shows the scene in a smaller viewport rectangle, and we
@@ -926,11 +1083,47 @@ void main() {
         vec3 env = mix(sky_background(r) * env_horizon.w, hemisphere_ambient(r), s.roughness);
         vec3 diffuse_ambient = hemisphere_ambient(s.n) * s.base_color * (1.0 - s.metallic)
                              * (1.0 - spec_weight);
-        vec3 ambient = (diffuse_ambient + env * spec_weight) * occlusion;
+
+        // Ray traced reflection (docs/learn/19) for smooth surfaces, blended with the sky
+        // approximation near the cutoff. The traced part is *noisy* (one ray per pixel),
+        // so it goes into lit_specular, which the denoiser accumulates over frames; the
+        // noise-free sky part stays in lit_base.
+        float blend = reflection_blend(s.roughness, pc.reflection_cutoff);
+        vec3 reflection = vec3(0.0);
+        if (blend > 0.0) {
+            // Tangent frame around the shading normal; the view direction in it.
+            vec3 rt, rb;
+            orthonormal_basis(s.n, rt, rb);
+            vec3 ve = vec3(dot(v, rt), dot(v, rb), dot(v, s.n));
+            // Blue-noise-like random numbers per pixel and frame (the shadow rays' IGN +
+            // golden-ratio sequence, at a "light index" no light uses).
+            vec2 u = shadow_base_sample(pixel, 1031u);
+            vec3 h_local = sample_ggx_vndf(ve, s.roughness * s.roughness, u);
+            vec3 h = rt * h_local.x + rb * h_local.y + s.n * h_local.z;
+            vec3 rdir = reflect(dir, h);
+            // A microfacet can reflect below the surface (grazing view, rough surface):
+            // fall back to the mirror direction rather than tracing into the floor.
+            if (dot(rdir, g) <= 0.0) {
+                rdir = reflect(dir, s.n);
+            }
+            // The cone keeps its footprint at the hit and widens with the pixel spread
+            // plus the lobe's width (alpha, in radians roughly): rougher = blurrier
+            // texture fetches at the reflected hit.
+            vec3 incoming = trace_reflection(hit + g * SHADOW_BIAS, rdir, cone_width,
+                                             pc.pixel_spread + s.roughness * s.roughness, pixel);
+            // Firefly clamp: one sample hitting the sun's reflection or an emitter can be
+            // 1000x its neighbors; the temporal average would smear it for many frames.
+            float l = luminance(incoming);
+            incoming *= min(1.0, 16.0 / max(l, 1e-4));
+            // Same split-sum weight as the sky approximation (pre-integrated F * G over
+            // the lobe): the ray only replaces *what* is reflected, not how much.
+            reflection = incoming * spec_weight * occlusion * blend;
+        }
+        vec3 ambient = (diffuse_ambient + env * spec_weight * (1.0 - blend)) * occlusion;
 
         // --- Outputs: split lighting + G-buffer (gbuffer.glsl) ---
         imageStore(lit_diffuse, pixel, vec4(direct_diffuse, 1.0));
-        imageStore(lit_specular, pixel, vec4(direct_specular, 1.0));
+        imageStore(lit_specular, pixel, vec4(direct_specular + reflection, 1.0));
         imageStore(lit_base, pixel, vec4(ambient + emissive, 1.0));
         imageStore(gb_albedo, pixel, vec4(s.base_color * (1.0 - s.metallic), s.roughness));
         // Linear view depth (distance along the camera's forward axis, not along the ray):

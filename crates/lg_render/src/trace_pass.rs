@@ -53,6 +53,8 @@ const GROUP_SIZE: u32 = 8;
 /// | 216    | jitter (vec2: TAA sub-pixel offset of the primary rays, render pixels) |
 /// | 224    | gradient_offset (vec2: last frame's jitter - this frame's, gradient pass only) |
 /// | 232    | gradient_mode (1: the A-SVGF temporal gradient pass, one invocation per 3x3) |
+/// | 236    | reflection_cutoff (ray traced reflections below this roughness; 0 = off) |
+/// | 240    | instances_address (uvec2: raster path's TLAS instance array) |
 ///
 /// Lighting (sun, lights, sky, exposure) used to live here too; it moved into the
 /// lighting buffer (binding 5, see `lights.rs`), which has room for hundreds of lights.
@@ -87,6 +89,10 @@ pub struct TracePushConstants {
     /// invocation per 3x3 stratum, re-shading one pixel with last frame's random numbers
     /// (docs/learn/14, "Temporal gradients"). 0: the normal trace.
     pub gradient_mode: u32,
+    /// Ray traced reflections (docs/learn/19): surfaces with a roughness below this trace
+    /// one reflection ray per pixel (blended to the sky approximation over the last 0.1
+    /// below it, `pbr::reflection_blend`). 0 = reflections off.
+    pub reflection_cutoff: f32,
     /// Raster primary path only (`hybrid_shade.comp`): GPU address of this frame's TLAS
     /// instance array, where the shading pass finds the transform and mesh of the
     /// instance id the visibility buffer names (0 in the ray traced path).
@@ -96,7 +102,8 @@ pub struct TracePushConstants {
 impl TracePushConstants {
     /// Size in bytes: three 4x4 float matrices, a uvec2, two floats, a uint, a float and
     /// a vec2 (8-byte aligned: it lands at 216 right after `lod_bias`), a vec2, a uint,
-    /// 4 bytes of padding (a uvec2 is 8-byte aligned), a uvec2 (the address, at 240).
+    /// a float (the reflection cutoff, in what was the padding before the 8-byte aligned
+    /// uvec2), a uvec2 (the address, at 240).
     pub(crate) const SIZE: u32 = 3 * 64 + 2 * 4 + 2 * 4 + 4 + 4 + 2 * 4 + 2 * 4 + 4 + 4 + 8;
 
     /// Serialize in the shader's layout. Built field by field rather than by casting the
@@ -116,7 +123,7 @@ impl TracePushConstants {
             .chain(self.jitter.iter().flat_map(|f| f.to_ne_bytes()))
             .chain(self.gradient_offset.iter().flat_map(|f| f.to_ne_bytes()))
             .chain(self.gradient_mode.to_ne_bytes())
-            .chain(0u32.to_ne_bytes()) // padding before the 8-byte aligned uvec2
+            .chain(self.reflection_cutoff.to_ne_bytes())
             // uvec2 (low, high) = a little-endian u64 on every GPU we run on.
             .chain((self.instances_address as u32).to_ne_bytes())
             .chain(((self.instances_address >> 32) as u32).to_ne_bytes())
@@ -438,6 +445,7 @@ mod tests {
             jitter: [0.125, -0.375],
             gradient_offset: [0.25, 0.5],
             gradient_mode: 1,
+            reflection_cutoff: 0.6,
             instances_address: 0x1234_5678_9abc_def0,
         };
         let bytes = push.to_bytes();
@@ -457,6 +465,7 @@ mod tests {
         assert_eq!((float_at(216), float_at(220)), (0.125, -0.375)); // jitter
         assert_eq!((float_at(224), float_at(228)), (0.25, 0.5)); // gradient_offset
         assert_eq!(u32_at(232), 1); // gradient_mode
+        assert_eq!(float_at(236), 0.6); // reflection_cutoff
         // instances_address: uvec2 at 240 (8-byte aligned), low half first.
         assert_eq!((u32_at(240), u32_at(244)), (0x9abc_def0, 0x1234_5678));
     }

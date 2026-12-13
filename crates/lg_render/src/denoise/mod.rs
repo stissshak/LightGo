@@ -106,11 +106,14 @@ pub enum DebugView {
     Depth,
     /// A-SVGF temporal gradient: black = lighting unchanged, red/yellow = changed.
     Gradient,
+    /// The specular signal alone (temporally accumulated when denoising): direct
+    /// highlights plus the ray traced reflections (docs/learn/19).
+    Reflections,
 }
 
 impl DebugView {
     /// Every view, in menu order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Final,
         Self::Noisy,
         Self::Lighting,
@@ -120,6 +123,7 @@ impl DebugView {
         Self::Normals,
         Self::Depth,
         Self::Gradient,
+        Self::Reflections,
     ];
 
     /// The number the composite shader switches on (`VIEW_*` there).
@@ -141,6 +145,7 @@ impl DebugView {
             Self::Normals => "normals",
             Self::Depth => "depth",
             Self::Gradient => "gradient",
+            Self::Reflections => "reflections",
         }
     }
 
@@ -172,6 +177,7 @@ mod tests {
         assert_eq!(DebugView::Final.index(), 0);
         assert_eq!(DebugView::Depth.index(), 7);
         assert_eq!(DebugView::Gradient.index(), 8);
+        assert_eq!(DebugView::Reflections.index(), 9); // VIEW_REFLECTIONS
     }
 
     #[test]

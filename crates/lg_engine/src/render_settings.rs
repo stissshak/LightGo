@@ -48,7 +48,18 @@ pub struct RenderSettings {
     /// or Raster (the hybrid renderer: a raster pass, then ray traced shadows). The
     /// image is the same; only the cost differs (docs/learn/18-hybrid-rendering.md).
     pub primary: PrimaryVisibility,
+    /// Ray traced reflections on smooth surfaces (metals, glossy floors reflect the level
+    /// instead of only the sky). Off by default. See docs/learn/19-rt-reflections.md.
+    pub reflections: bool,
+    /// Surfaces with a roughness below this trace a reflection ray (0.05..1; fades to the
+    /// sky approximation over the last 0.1 below it). Lower = cheaper, fewer surfaces.
+    #[reflect(range(0.05, 1.0))]
+    pub reflection_cutoff: f32,
 }
+
+/// The default [`RenderSettings::reflection_cutoff`] (same as
+/// `lg_render::DEFAULT_REFLECTION_CUTOFF`).
+pub const DEFAULT_REFLECTION_CUTOFF: f32 = 0.6;
 
 /// How the renderer finds the surface each pixel sees (same variants as
 /// `lg_render::PrimaryVisibility`). See `docs/learn/18-hybrid-rendering.md`.
@@ -123,6 +134,8 @@ impl RenderSettings {
             render_scale,
             sharpen,
             primary: PrimaryVisibility::Raster,
+            reflections: false,
+            reflection_cutoff: DEFAULT_REFLECTION_CUTOFF,
         }
     }
 
@@ -274,11 +287,14 @@ pub enum DebugView {
     Depth,
     /// A-SVGF temporal gradient (black = lighting unchanged, red/yellow = changed).
     Gradient,
+    /// The (temporally accumulated) specular signal alone: direct highlights plus the ray
+    /// traced reflections.
+    Reflections,
 }
 
 impl DebugView {
     /// Every view, in menu order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Final,
         Self::Noisy,
         Self::Lighting,
@@ -288,6 +304,7 @@ impl DebugView {
         Self::Normals,
         Self::Depth,
         Self::Gradient,
+        Self::Reflections,
     ];
 
     /// Menu label.
@@ -303,6 +320,7 @@ impl DebugView {
             Self::Normals => "Normals",
             Self::Depth => "Depth",
             Self::Gradient => "Temporal gradient",
+            Self::Reflections => "Reflections",
         }
     }
 
@@ -320,6 +338,7 @@ impl DebugView {
             Self::Normals => "normals",
             Self::Depth => "depth",
             Self::Gradient => "gradient",
+            Self::Reflections => "reflections",
         }
     }
 

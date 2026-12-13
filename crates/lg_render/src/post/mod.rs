@@ -101,7 +101,16 @@ pub struct PostSettings {
     /// How primary visibility is found (docs/learn/18). Lives here with the other
     /// per-frame renderer knobs; it changes nothing after the composite.
     pub primary: PrimaryVisibility,
+    /// Ray traced reflections (docs/learn/19) on smooth surfaces. Off = every surface
+    /// reflects the sky approximation only (docs/learn/13).
+    pub reflections: bool,
+    /// Surfaces with a roughness below this trace a reflection ray (0.05..=1; blended
+    /// to the sky approximation over the last 0.1 below it).
+    pub reflection_cutoff: f32,
 }
+
+/// The default [`PostSettings::reflection_cutoff`].
+pub const DEFAULT_REFLECTION_CUTOFF: f32 = 0.6;
 
 /// How the renderer finds the surface each pixel sees (docs/learn/18-hybrid-rendering.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -142,11 +151,24 @@ impl Default for PostSettings {
             render_scale: 1.0,
             sharpen: 0.0,
             primary: PrimaryVisibility::Raster,
+            reflections: false,
+            reflection_cutoff: DEFAULT_REFLECTION_CUTOFF,
         }
     }
 }
 
 impl PostSettings {
+    /// The cutoff the shading pass gets (`TracePushConstants::reflection_cutoff`):
+    /// 0 when reflections are off.
+    #[must_use]
+    pub fn reflection_cutoff(&self) -> f32 {
+        if self.reflections {
+            self.reflection_cutoff
+        } else {
+            0.0
+        }
+    }
+
     /// The settings with every number clamped into its valid range.
     #[must_use]
     pub fn sanitized(self) -> Self {
@@ -156,6 +178,11 @@ impl PostSettings {
                 self.sharpen.clamp(0.0, 1.0)
             } else {
                 0.0
+            },
+            reflection_cutoff: if self.reflection_cutoff.is_finite() {
+                self.reflection_cutoff.clamp(0.05, 1.0)
+            } else {
+                DEFAULT_REFLECTION_CUTOFF
             },
             ..self
         }
@@ -242,6 +269,8 @@ mod tests {
             render_scale: 0.1,
             sharpen: 7.0,
             primary: PrimaryVisibility::Raster,
+            reflections: true,
+            reflection_cutoff: 3.0,
         }
         .sanitized();
         assert_eq!(
@@ -251,6 +280,8 @@ mod tests {
                 render_scale: 0.5,
                 sharpen: 1.0,
                 primary: PrimaryVisibility::Raster,
+                reflections: true,
+                reflection_cutoff: 1.0,
             }
         );
         let nan = PostSettings {

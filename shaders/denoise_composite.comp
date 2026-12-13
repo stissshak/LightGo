@@ -26,6 +26,7 @@ const uint VIEW_VARIANCE = 5u;
 const uint VIEW_NORMALS = 6u;
 const uint VIEW_DEPTH = 7u;
 const uint VIEW_GRADIENT = 8u;
+const uint VIEW_REFLECTIONS = 9u;
 
 // Narkowicz's fit of the ACES filmic curve (see docs/learn/12): [0, inf) -> [0, 1).
 vec3 tonemap_aces(vec3 x) {
@@ -106,6 +107,11 @@ void main() {
                                     : display(vec3(0.15));
         break;
     }
+    case VIEW_REFLECTIONS:
+        // The specular signal alone: direct highlights + ray traced reflections
+        // (docs/learn/19), accumulated when denoising, raw otherwise. Sky: black.
+        color = z > 0.0 ? tonemap_aces(specular * pc.exposure) : vec3(0.0);
+        break;
     default:  // VIEW_FINAL
         color = tonemap_aces((diffuse * albedo.rgb + specular + base) * pc.exposure);
         break;

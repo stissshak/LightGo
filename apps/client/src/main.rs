@@ -740,6 +740,22 @@ fn init_render_settings(world: &mut World) -> settings::Graphics {
             None => log::warn!("LIGHTGO_PRIMARY={name:?} unknown; one of: rt, raster"),
         }
     }
+    // LIGHTGO_REFLECTIONS: on/off (1/0), or a number = on with that roughness cutoff.
+    if let Some(v) = env("LIGHTGO_REFLECTIONS") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" => settings.reflections = true,
+            "off" | "0" | "false" => settings.reflections = false,
+            other => match other.parse::<f32>() {
+                Ok(c) if c.is_finite() => {
+                    settings.reflections = true;
+                    settings.reflection_cutoff = c.clamp(0.05, 1.0);
+                }
+                _ => log::warn!(
+                    "LIGHTGO_REFLECTIONS={v:?} unknown; on, off, or a roughness cutoff (0.6)"
+                ),
+            },
+        }
+    }
     if let Some(name) = env("LIGHTGO_AA") {
         match lg_engine::AntiAliasing::from_name(&name) {
             Some(aa) => settings.aa = aa,
@@ -826,6 +842,8 @@ fn post_settings(world: &World) -> lg_render::PostSettings {
             lg_engine::PrimaryVisibility::RayTraced => lg_render::PrimaryVisibility::RayTraced,
             lg_engine::PrimaryVisibility::Raster => lg_render::PrimaryVisibility::Raster,
         },
+        reflections: s.reflections,
+        reflection_cutoff: s.reflection_cutoff,
     }
 }
 
