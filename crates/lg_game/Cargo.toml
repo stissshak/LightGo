@@ -14,6 +14,11 @@ lg_math.workspace = true
 lg_assets.workspace = true
 lg_engine.workspace = true
 lg_net.workspace = true
+# Level entities: `Name`s and scene files (the level as editable entities, see level.rs).
+lg_command.workspace = true
+lg_ecs.workspace = true
+lg_reflect.workspace = true
+anyhow.workspace = true
 log.workspace = true
 
 [lints]

@@ -428,3 +428,115 @@ fn fuzz_wire_never_panics() {
     }
     assert!(c.call("status", json!({}), T).is_ok());
 }
+
+/// A host with the two command gates: `read_only` refuses everything that changes the
+/// world (like the client in online play); otherwise no entity may be named "Forbidden"
+/// (a stand-in for app rules such as "StaticMesh must name a loaded mesh").
+struct GateHost {
+    read_only: bool,
+}
+
+impl lg_remote::RemoteHost for GateHost {
+    fn check_command(
+        &mut self,
+        command: &lg_command::Command,
+    ) -> Result<(), lg_remote::RemoteError> {
+        if self.read_only && command.changes_world() {
+            return Err(lg_remote::RemoteError::new(
+                "read_only",
+                format!(
+                    "{} refused: world is server-authoritative in online mode",
+                    command.op()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_world(&mut self, world: &World) -> Result<(), String> {
+        if lg_command::identity::find_by_name(world, "Forbidden").is_empty() {
+            Ok(())
+        } else {
+            Err("the name Forbidden is reserved".into())
+        }
+    }
+}
+
+/// Run `host` against a fresh registered world on a pump thread; returns a connected
+/// client and a guard that stops the thread.
+fn gate_host(read_only: bool) -> (RemoteClient, Arc<AtomicBool>, JoinHandle<()>) {
+    let mut config = RemoteConfig::new("gate");
+    config.port = 0;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let thread = std::thread::spawn(move || {
+        let mut endpoint = RemoteEndpoint::start(config).unwrap();
+        tx.send(endpoint.local_addr()).unwrap();
+        let mut world = World::new();
+        lg_engine::reflect::register_world_types(&mut world);
+        world.spawn((
+            lg_command::Name("Crate".into()),
+            lg_math::Transform::IDENTITY,
+        ));
+        let mut host = GateHost { read_only };
+        while !stop2.load(Ordering::Relaxed) {
+            endpoint.pump(&mut world, &mut host);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+    let addr = rx.recv().unwrap();
+    (RemoteClient::connect(addr, None, T).unwrap(), stop, thread)
+}
+
+#[test]
+fn read_only_host_refuses_mutations_but_answers_queries() {
+    let (mut c, stop, thread) = gate_host(true);
+    let listed = exec(&mut c, json!({"op": "list_entities"})).unwrap();
+    assert_eq!(listed["count"], 1);
+    for cmd in [
+        json!({"op": "set_field", "entity": "Crate", "component": "Transform", "path": "translation.y", "value": 2}),
+        json!({"op": "spawn", "name": "X"}),
+        json!({"op": "undo"}),
+    ] {
+        match exec(&mut c, cmd.clone()) {
+            Err(ClientError::Remote(e)) => {
+                assert_eq!(e.kind, "read_only", "{cmd}");
+                assert!(e.message.contains("server-authoritative"), "{}", e.message);
+            }
+            other => panic!("expected read_only for {cmd}, got {other:?}"),
+        }
+    }
+    // Nothing changed.
+    let crate_ = exec(&mut c, json!({"op": "get_field", "entity": "Crate", "component": "Transform", "path": "translation.y"})).unwrap();
+    assert_eq!(crate_["value"], 0.0);
+    stop.store(true, Ordering::Relaxed);
+    thread.join().unwrap();
+}
+
+#[test]
+fn validate_world_rolls_back_rejected_edits() {
+    let (mut c, stop, thread) = gate_host(false);
+    match exec(
+        &mut c,
+        json!({"op": "rename", "entity": "Crate", "name": "Forbidden"}),
+    ) {
+        Err(ClientError::Remote(e)) => {
+            assert_eq!(e.kind, "rejected");
+            assert!(e.message.contains("reserved"), "{}", e.message);
+        }
+        other => panic!("expected rejected, got {other:?}"),
+    }
+    // Rolled back, and not on the undo stack.
+    exec(&mut c, json!({"op": "get_entity", "entity": "Crate"})).unwrap();
+    let status = c.call("status", json!({}), T).unwrap();
+    assert_eq!(status["can_undo"], false);
+    // Allowed edits still work.
+    exec(
+        &mut c,
+        json!({"op": "rename", "entity": "Crate", "name": "Box"}),
+    )
+    .unwrap();
+    stop.store(true, Ordering::Relaxed);
+    thread.join().unwrap();
+}

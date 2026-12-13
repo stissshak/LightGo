@@ -24,5 +24,8 @@ mod vulkan;
 
 pub use dynamic::{DynamicInstance, MaterialDesc, MeshHandle};
 pub use overlay::{Anchor, Color, Overlay, OverlayVertex, srgb_to_linear, text_size};
-pub use renderer::{FrameParams, PresentModePreference, Renderer, RendererOptions, WaitStats};
+pub use renderer::{
+    FrameParams, LevelInstance, PresentModePreference, Renderer, RendererOptions, Screenshot,
+    WaitStats,
+};
 pub use vulkan::device::NoSuitableGpuError;

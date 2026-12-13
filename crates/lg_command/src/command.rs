@@ -220,6 +220,16 @@ impl Command {
         )
     }
 
+    /// Can running this command change the world? [`Command::is_mutation`] plus `undo`
+    /// and `redo` (which change the world too, through the history).
+    ///
+    /// Used by hosts that only allow *inspection*: in online play the client's world is a
+    /// copy of the server's, so a remote tool may look but not touch.
+    #[must_use]
+    pub fn changes_world(&self) -> bool {
+        self.is_mutation() || matches!(self, Command::Undo | Command::Redo)
+    }
+
     /// Parse from JSON with an LLM-readable error.
     ///
     /// # Errors

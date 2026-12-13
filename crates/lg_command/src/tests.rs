@@ -495,11 +495,14 @@ fn queries() {
     assert_eq!(
         type_names,
         [
+            "BoxCollider",
             "Camera",
             "Enemy",
+            "MaterialOverride",
             "MoveState",
             "Player",
             "PreviousTransform",
+            "StaticMesh",
             "Transform"
         ]
     );
@@ -539,7 +542,7 @@ fn error_messages_guide_the_caller() {
             &mut w,
             r#"{"op": "get_field", "entity": "Crate", "component": "Transfrom"}"#
         ),
-        "unknown component type `Transfrom` (did you mean `Transform`?); registered types: Camera, Enemy, MoveState, Player, PreviousTransform, Transform"
+        "unknown component type `Transfrom` (did you mean `Transform`?); registered types: BoxCollider, Camera, Enemy, MaterialOverride, MoveState, Player, PreviousTransform, StaticMesh, Transform"
     );
     assert_eq!(
         msg(
@@ -951,4 +954,62 @@ fn scene_paths_allowlist() {
         assert!(e.to_string().contains("symlink"), "{e}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn execute_checked_rolls_back_rejected_results_and_keeps_history() {
+    let mut w = world();
+    let mut h = History::new();
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "spawn", "name": "Crate", "components": {"Transform": {}}}"#,
+    );
+    run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    // Redo is available now; a rejected edit must not clear it.
+    assert!(h.can_redo());
+    let before = snapshot(&mut w);
+    // The app's rule: nothing may be higher than y = 10.
+    let mut check = |w: &World| -> Result<(), String> {
+        for t in w.query_ref::<&Transform>() {
+            if t.translation.y > 10.0 {
+                return Err(format!("y = {} is above the ceiling", t.translation.y));
+            }
+        }
+        Ok(())
+    };
+    let spawn_high = cmd(
+        r#"{"op": "spawn", "name": "Lamp", "components": {"Transform": {"translation": [0, 20, 0]}}}"#,
+    );
+    let err = h
+        .execute_checked(&mut w, &spawn_high, &mut check)
+        .unwrap_err();
+    assert_eq!(err.kind(), "rejected");
+    assert!(
+        err.to_string().contains("spawn was rolled back: y = 20"),
+        "{err}"
+    );
+    // Nothing changed: world, undo stack (none to undo but the original), redo stack.
+    assert_eq!(snapshot(&mut w), before);
+    assert!(h.can_redo());
+    assert!(!h.can_undo());
+    // A valid edit passes the same check and is undoable as usual.
+    let spawn_low = cmd(
+        r#"{"op": "spawn", "name": "Lamp", "components": {"Transform": {"translation": [0, 2, 0]}}}"#,
+    );
+    h.execute_checked(&mut w, &spawn_low, &mut check).unwrap();
+    assert!(h.can_undo());
+    // Queries never run the check.
+    let mut never = |_: &World| -> Result<(), String> { Err("no".into()) };
+    h.execute_checked(&mut w, &cmd(r#"{"op": "list_entities"}"#), &mut never)
+        .unwrap();
+}
+
+#[test]
+fn changes_world_covers_undo_and_redo() {
+    assert!(cmd(r#"{"op": "undo"}"#).changes_world());
+    assert!(cmd(r#"{"op": "redo"}"#).changes_world());
+    assert!(cmd(r#"{"op": "despawn", "entity": 1}"#).changes_world());
+    assert!(!cmd(r#"{"op": "list_entities"}"#).changes_world());
+    assert!(!cmd(r#"{"op": "export_scene"}"#).changes_world());
 }

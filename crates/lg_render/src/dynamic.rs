@@ -70,17 +70,35 @@ pub struct DynamicInstance {
 }
 
 /// Per-instance data as the shader reads it (`struct InstanceData` in `rt_scene.comp`,
-/// binding 4, std430: one vec4 = 16 bytes). One entry per TLAS instance, static ones
+/// binding 4, std430: two vec4 = 32 bytes). One entry per TLAS instance, static ones
 /// included, indexed by `rayQueryGetIntersectionInstanceIdEXT`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuInstanceData {
+    /// Multiplies the base color (players' team colors).
     pub tint: [f32; 4],
+    /// `w = 1`: `xyz` replaces the material's base color (a level entity's
+    /// `MaterialOverride`); `w = 0`: no override. A separate field rather than a tint,
+    /// because "make it red" cannot be expressed as a multiplication of an arbitrary
+    /// material color (a black material times anything stays black).
+    pub color_override: [f32; 4],
 }
 
 impl GpuInstanceData {
-    /// Multiply by 1: the material's own color.
-    pub const UNTINTED: Self = Self { tint: [1.0; 4] };
+    /// Multiply by 1, no override: the material's own color.
+    pub const UNTINTED: Self = Self {
+        tint: [1.0; 4],
+        color_override: [0.0; 4],
+    };
+
+    /// The material color replaced by `rgb` (alpha ignored).
+    #[must_use]
+    pub fn with_override(rgb: Vec4) -> Self {
+        Self {
+            tint: [1.0; 4],
+            color_override: [rgb.x, rgb.y, rgb.z, 1.0],
+        }
+    }
 }
 
 /// The dynamic meshes registered so far. Index in these lists = `MeshHandle.0`.
@@ -208,8 +226,9 @@ mod tests {
 
     #[test]
     fn instance_data_matches_std430() {
-        // vec4 tint: 16 bytes, so `instance_data[id]` strides 16 bytes in the shader.
-        assert_eq!(size_of::<GpuInstanceData>(), 16);
+        // vec4 tint + vec4 override: 32 bytes, so `instance_data[id]` strides 32 bytes in
+        // the shader.
+        assert_eq!(size_of::<GpuInstanceData>(), 32);
     }
 
     #[test]

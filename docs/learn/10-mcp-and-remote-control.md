@@ -133,7 +133,8 @@ to the host, which answers a frame or two later when the GPU readback is done. D
 responder unanswered sends an error, so a client never hangs.
 
 **Hooks.** `RemoteHost` is a trait with default "unsupported" methods: `status`, `screenshot`,
-`play`, `pause`, `step`. A host implements what it can. Logs are not a hook: `lg_core` now
+`play`, `pause`, `step`, plus two command gates, `check_command` and `validate_world` (see
+section 7). A host implements what it can. Logs are not a hook: `lg_core` now
 copies every log line into a ring buffer (last 2000 lines), and the endpoint serves `logs`
 straight from it on the network thread, so logs still work when the main loop is stuck.
 
@@ -178,7 +179,123 @@ limits are enforced by code, never by trusting the model:
 - **Human in the loop**: the MCP client asks the user before running non-read-only tools
   (unless the user allows them), and everything an LLM changes is undoable.
 
-## 7. Try it
+## 7. Live editing the client
+
+The game client hosts the endpoint too, so an LLM can edit the level *while you walk
+around in it*:
+
+```sh
+cargo run --release -p client -- --remote      # or LIGHTGO_REMOTE=1; off by default
+```
+
+**The level is entities now.** Before, the level was the glTF file: the renderer got a
+frozen node list and collision was built once. Now `lg_game::spawn_level` turns every glTF
+node into an ordinary entity:
+
+| component | what | why |
+|---|---|---|
+| `Name` | node name (`crate_a`; `_2`, `_3` added if taken) | tools address it |
+| `Transform` | node matrix split into translation / rotation / scale | move it |
+| `StaticMesh { mesh }` | mesh **name**, e.g. `"crate_cube/0"` | what to draw |
+| `BoxCollider { center, half_extents }` | the mesh's bounds, in *local* space | what you bump into |
+| `MaterialOverride { base_color }` | optional, linear RGBA | recolor one piece |
+
+`StaticMesh` names its mesh instead of storing an index: an index silently points at a
+different mesh if the glTF file is re-exported in another order, a name keeps matching or
+fails with a clear list of valid names, and a person (or LLM) reading a scene file can tell
+what it is. The components live in `lg_engine::level` (shared by client and server, no
+`lg_assets` dependency); the glTF conversion is in `lg_game::level`.
+
+**Everything reads the World every frame**, which is what makes edits show up at once:
+
+- *Rendering*: the client builds one `LevelInstance` (mesh index, transform, color override)
+  per `(Transform, StaticMesh)` entity and calls `Renderer::set_level_instances`. The TLAS
+  is rebuilt every frame anyway (page 05), and the meshes' BLASes never change, so moving a
+  crate costs nothing extra. Despawned entities simply stop being in the list. Only meshes
+  uploaded at startup can be used: a *new* mesh would need a BLAS build.
+- *Color*: the per-instance shader data got a second vec4, `color_override`; `w = 1` means
+  "use this rgb instead of the material color". (A tint, which multiplies, can't turn a
+  black material red.)
+- *Collision*: `lg_engine::level_collision_system` runs first in every tick. It recomputes
+  the world-space box of every `(Transform, BoxCollider)`, compares the list with the
+  previous one and rebuilds the `AabbWorld` only if something differs. We could listen to
+  the command layer's change events instead, but those only see edits made *through
+  commands*; a full compare of a few dozen boxes costs microseconds and also catches undo,
+  scene loads and game code. So a crate moved by a tool blocks the player on the next tick.
+
+Limitation: the collision world only knows axis-aligned boxes. A rotated `BoxCollider`
+becomes the box *around* it (exact for 90° turns, too fat otherwise).
+
+**One frame of the client with `--remote`** (`apps/client/src/remote.rs`):
+
+```text
+session.frame()        simulate 0..N ticks (none while paused)
+remote.pump(world)     tool requests run here, on the main thread, between frames
+screenshots            reply handles move into renderer.request_screenshot_png(callback)
+set_level_instances    the level as it is now (this frame's edits included)
+render_frame           ... and at its end the callback gets the PNG and replies
+```
+
+**App rules the command layer can't know.** Commands check *types*: any string is a valid
+`StaticMesh.mesh` as far as `lg_command` knows. So `RemoteHost` got two optional gates:
+
+- `check_command(&cmd)` runs *before* a command; an error refuses it untouched.
+- `validate_world(&world)` runs *after* a mutating command; an error makes the endpoint
+  revert it with the command's own inverse (`History::execute_checked`), leaving world and
+  undo history exactly as before, and the tool gets an explanation:
+  ```text
+  error (rejected): spawn was rolled back: entity "Teapot": StaticMesh mesh "teapot" is not
+  a loaded mesh; only meshes uploaded at startup can be used: floor_cube/0, wall_cube/0, ...
+  ```
+  `status` lists the loaded mesh names, so the model can pick a valid one up front.
+
+**Pause.** `pause` freezes the simulation: no ticks, and input is dropped rather than
+buffered (or it would all apply at once on `play`). Rendering and tools keep running, so
+you can edit a frozen scene and take screenshots; `step {ticks}` advances exactly that
+many ticks. The camera stays frozen as well: it *is* the player's eyes, and turning it
+would change the player's facing, i.e. simulation state. A free inspection camera that
+isn't the player is a follow-up.
+
+**Screenshots** are real frames: the renderer copies the presented image (HUD included)
+into a CPU buffer at the end of the next `render_frame`, encodes a PNG in memory and calls
+the callback, which answers the stored `Responder`. While the window is minimized nothing
+is rendered, so the reply waits (the MCP server gives up after 20 s).
+
+**Online play is read-only.** With `--connect` the server is the authority: the client's
+world is a local copy of the level and its simulation is a prediction of the server's.
+Editing either would be meaningless (and would make prediction disagree with the server),
+so the client's `check_command` refuses everything for which `Command::changes_world()` is
+true (all mutations plus `undo`/`redo`) with "world is server-authoritative in online mode",
+and `pause`/`step`/`play` likewise. Queries, `screenshot`, `status` and logs work. Editing
+the level on the *server* (and replicating it) is a follow-up.
+
+**Saving and loading levels.** `save_scene {path: "scenes/my_level.json"}` writes the live
+world, and the client loads it back as a level:
+
+```sh
+LIGHTGO_LEVEL=scenes/my_level.json cargo run --release -p client
+```
+
+A scene file holds entities, not triangles; the meshes come from a *mesh library*, which
+for now is always the default level `assets/levels/test_level.glb` (the file every scene
+was edited from). The loader skips saved `Player` entities (the game spawns its own) and
+checks every mesh name before spawning anything. Scene-file levels are offline only: the
+dedicated server loads glTF levels, and online collision must match the server's box for box.
+
+A real session (`target/release/lightgo-mcp` driven over stdio, abbreviated):
+
+```text
+-> list_entities {filter: {name_contains: "crate"}}
+<- {"count": 5, "entities": [{"id": 8, "name": "crate_a", "components": ["BoxCollider", "StaticMesh", "Transform"]}, ...]}
+-> batch {commands: [{op: set_field, entity: crate_d, component: Transform, path: translation.y, value: 2.6},
+                     {op: add_component, entity: crate_d, component: MaterialOverride, value: {base_color: [1, 0.05, 0.05, 1]}}]}
+<- {"result": "batch", ...}           a red crate now floats 2 m higher, with its shadow below
+-> screenshot                          <- image/png 1280x720
+-> undo                                <- {"result": "undone", "op": "batch"}   back in place, brown again
+-> save_scene {path: "scenes/test.json"}
+```
+
+## 8. Try it
 
 ```sh
 cargo run -p lg_remote --example headless_host       # terminal 1: a live app

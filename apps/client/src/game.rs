@@ -4,8 +4,14 @@
 //! Everything here is plain engine code (no window, no Vulkan): `main.rs` feeds it one
 //! [`FrameInput`] per frame and reads back a [`RenderSnapshot`] to draw.
 //!
+//! The level is ECS entities (`lg_game::spawn_level`): one per placed mesh, with a
+//! `BoxCollider`. Tools may move, add or delete them at any time (`remote.rs`), so
+//! collision is derived from the entities, not from the file.
+//!
 //! Tick flow (FixedUpdate, in this order — lg_ecs has no system ordering, so order of
 //! registration is the order of execution):
+//! 0. [`lg_engine::level_collision_system`] rebuilds the collision world if any level box
+//!    changed since the last tick (cheap compare; see `lg_engine::level`).
 //! 1. [`local_input_system`] turns the buffered mouse/keyboard frames into exactly one
 //!    [`PlayerInput`](lg_engine::PlayerInput) for this tick and stores it in the local
 //!    player's [`CurrentInput`]. Later (milestone 5) this same input is also sent to the
@@ -14,16 +20,17 @@
 
 use std::time::Duration;
 
-use lg_assets::SceneAsset;
+use anyhow::Result;
 use lg_ecs::{Entity, World};
 use lg_engine::{
-    App, Camera, CurrentInput, CurrentTick, FrameInput, FrameTicks, InputMapper, MoveConfig,
-    MovementPlugin, Player, RenderSnapshot, SharedCollision, Stage, spawn_player,
+    App, Camera, CurrentInput, CurrentTick, FrameInput, FrameTicks, InputMapper, LevelCollision,
+    MoveConfig, MovementPlugin, Player, RenderSnapshot, Stage, level_collision_system,
+    reflect::register_world_types, spawn_player, sync_level_collision,
 };
-use lg_game::TICK_RATE_HZ;
+use lg_game::{LoadedLevel, TICK_RATE_HZ};
 use lg_math::Vec3;
 
-use crate::session::{Session, View};
+use crate::session::{Session, SimControl, View};
 
 /// The test level keeps its origin clear for spawning (see `apps/levelgen`).
 const SPAWN_POINT: Vec3 = Vec3::new(0.0, 0.0, 0.0);
@@ -43,18 +50,31 @@ pub struct Game {
 }
 
 impl Game {
-    /// Build the simulation for `level`: collision from the level's boxes, one player.
-    pub fn new(level: &SceneAsset) -> Self {
+    /// Build the simulation for `level`: its entities, collision from their boxes, one
+    /// player.
+    ///
+    /// # Errors
+    /// If a scene-file level does not fit the registered types or names unknown meshes.
+    pub fn new(level: &LoadedLevel) -> Result<Self> {
         let mut app = App::new(TICK_RATE_HZ);
+        // The type registry makes the world's components visible to the Command API
+        // (remote tools) and is needed to load scene-file levels.
+        register_world_types(app.world_mut());
 
-        // Collision comes from the same file that is rendered, so what you see is what you
-        // bump into. Built by the same function the dedicated server uses (see lg_game).
-        let collision = lg_game::collision_from_scene(level);
-        log::info!("Collision: {} box(es) from the level", level.nodes.len());
-        app.insert_resource(SharedCollision::new(collision));
+        // The level as entities. Collision comes from the same entities that are rendered,
+        // so what you see is what you bump into, also after a tool moved something.
+        let spawned = lg_game::spawn_level(app.world_mut(), level)?;
+        sync_level_collision(app.world_mut());
+        let boxes = app
+            .world()
+            .resource::<LevelCollision>()
+            .map_or(0, |c| c.boxes.len());
+        log::info!("Level: {spawned} entit(y/ies), {boxes} collision box(es)");
         app.insert_resource(LocalInput(InputMapper::default()));
 
-        // Input must be sampled before movement runs (registration order = run order).
+        // Registration order = run order: collision first (so this tick already sees a
+        // box moved since the last one), then input, then movement.
+        app.add_system(Stage::FixedUpdate, level_collision_system);
         app.add_system(Stage::FixedUpdate, local_input_system);
         app.add_plugin(MovementPlugin);
 
@@ -73,18 +93,47 @@ impl Game {
         );
         world.insert_resource(LocalPlayer(player));
 
-        Self { app }
+        Ok(Self { app })
     }
 
     /// Run one frame: buffer this frame's input, simulate 0..N ticks, extract the snapshot.
-    pub fn frame(&mut self, input: &FrameInput, frame_time: Duration) -> &RenderSnapshot {
-        self.app
+    ///
+    /// While `sim.paused`, time stands still: no ticks run (except `pending_steps`, at
+    /// most 8 per frame so a big step cannot freeze the window), and input is dropped,
+    /// not buffered, so it does not all apply at once on `play`. The frame is still
+    /// rendered and tools keep working. The camera stays put too: it *is* the player's
+    /// eyes, and turning it would change simulation state (the player's facing) while the
+    /// simulation is supposed to be frozen. (A free "inspection" camera is a follow-up.)
+    pub fn frame(
+        &mut self,
+        input: &FrameInput,
+        frame_time: Duration,
+        sim: &mut SimControl,
+    ) -> &RenderSnapshot {
+        let local = &mut self
+            .app
             .world_mut()
             .resource_mut::<LocalInput>()
             .expect("LocalInput resource")
-            .0
-            .push_frame(input);
-        self.app.update(frame_time);
+            .0;
+        if sim.paused {
+            local.clear();
+            // Exactly one tick's worth of time = exactly one tick: the accumulator is not
+            // fed while paused, so nothing is left over.
+            let steps = sim.pending_steps.min(8);
+            let tick = self.app.clock().tick_duration();
+            for _ in 0..steps {
+                self.app.update(tick);
+            }
+            sim.pending_steps -= steps;
+            if steps == 0 {
+                // No time passes, but Update and Extract still run (camera snapshot).
+                self.app.update(Duration::ZERO);
+            }
+        } else {
+            local.push_frame(input);
+            self.app.update(frame_time);
+        }
         self.app
             .world()
             .resource::<RenderSnapshot>()
@@ -113,8 +162,8 @@ impl Game {
 
 /// Offline play: the local simulation is the whole game, there are no other players.
 impl Session for Game {
-    fn frame(&mut self, input: &FrameInput, frame_time: Duration) -> View {
-        let camera = Game::frame(self, input, frame_time).camera;
+    fn frame(&mut self, input: &FrameInput, frame_time: Duration, sim: &mut SimControl) -> View {
+        let camera = Game::frame(self, input, frame_time, sim).camera;
         View {
             camera: camera.transform,
             fov_y: camera.fov_y,
@@ -137,6 +186,22 @@ impl Session for Game {
 
     fn title(&self) -> String {
         "LightGo".to_owned()
+    }
+
+    fn world(&self) -> &World {
+        self.app.world()
+    }
+
+    fn world_mut(&mut self) -> &mut World {
+        self.app.world_mut()
+    }
+
+    fn is_online(&self) -> bool {
+        false
+    }
+
+    fn current_tick(&self) -> Option<u32> {
+        Some(Game::current_tick(self))
     }
 }
 
@@ -163,16 +228,17 @@ fn local_input_system(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lg_assets::{Aabb, MaterialAsset, MeshAsset, SceneNode};
+    use lg_assets::{Aabb, MaterialAsset, MeshAsset, SceneAsset, SceneNode};
+    use lg_command::{Command, History};
     use lg_math::{Mat4, Vec4};
 
     /// A level that is just a big floor slab with its top at y = 0.
-    fn floor_level() -> SceneAsset {
+    fn floor_level() -> LoadedLevel {
         let aabb = Aabb {
             min: Vec3::new(-20.0, -0.5, -20.0),
             max: Vec3::new(20.0, 0.0, 20.0),
         };
-        SceneAsset {
+        let scene = SceneAsset {
             meshes: vec![MeshAsset {
                 name: "floor".into(),
                 positions: vec![],
@@ -191,22 +257,32 @@ mod tests {
                 transform: Mat4::IDENTITY,
                 aabb,
             }],
-        }
+        };
+        LoadedLevel::from_gltf("floor.glb".into(), scene)
     }
 
     const TICK: Duration = Duration::from_nanos(1_000_000_000 / TICK_RATE_HZ as u64);
 
-    #[test]
-    fn walking_forward_moves_the_camera_forward() {
-        let mut game = Game::new(&floor_level());
-        let start = game.frame(&FrameInput::default(), TICK).camera.transform;
-        let forward = FrameInput {
+    fn frame(game: &mut Game, input: &FrameInput) -> lg_math::Transform {
+        game.frame(input, TICK, &mut SimControl::default())
+            .camera
+            .transform
+    }
+
+    fn forward() -> FrameInput {
+        FrameInput {
             forward: true,
             ..FrameInput::default()
-        };
+        }
+    }
+
+    #[test]
+    fn walking_forward_moves_the_camera_forward() {
+        let mut game = Game::new(&floor_level()).unwrap();
+        let start = frame(&mut game, &FrameInput::default());
         let mut end = start;
         for _ in 0..64 {
-            end = game.frame(&forward, TICK).camera.transform;
+            end = frame(&mut game, &forward());
         }
         // Engine convention: yaw 0 looks down -Z, so walking forward decreases z.
         assert!(
@@ -220,18 +296,95 @@ mod tests {
 
     #[test]
     fn mouse_right_turns_right() {
-        let mut game = Game::new(&floor_level());
+        let mut game = Game::new(&floor_level()).unwrap();
         let turn = FrameInput {
             mouse_delta_px: lg_math::Vec2::new(500.0, 0.0),
             ..FrameInput::default()
         };
-        game.frame(&turn, TICK);
+        frame(&mut game, &turn);
         // Rendering lags up to one tick behind (interpolation), so look one frame later.
-        let cam = game.frame(&FrameInput::default(), TICK).camera.transform;
+        let cam = frame(&mut game, &FrameInput::default());
         let look = cam.rotation * Vec3::NEG_Z;
         assert!(
             look.x > 0.1,
             "mouse right should look toward +X, got {look}"
         );
+    }
+
+    fn run(game: &mut Game, json: &str) {
+        History::new()
+            .execute(game.world_mut(), &Command::from_json(json).unwrap())
+            .unwrap_or_else(|e| panic!("{e}: {json}"));
+    }
+
+    /// A wall spawned by a tool blocks the player on the next tick; moved away, it no
+    /// longer does. Collision follows the entities.
+    #[test]
+    fn collision_follows_level_entities() {
+        let mut game = Game::new(&floor_level()).unwrap();
+        run(
+            &mut game,
+            r#"{"op": "spawn", "name": "Wall", "components": {
+                "Transform": {"translation": [0, 1, -3], "scale": [10, 2, 1]},
+                "StaticMesh": {"mesh": "floor"}, "BoxCollider": {}}}"#,
+        );
+        for _ in 0..128 {
+            frame(&mut game, &forward());
+        }
+        let z = frame(&mut game, &forward()).translation.z;
+        // The wall's near face is at z = -2.5; the player stops just in front of it.
+        assert!(z > -2.5 && z < -2.0, "stopped at z = {z}");
+
+        run(
+            &mut game,
+            r#"{"op": "set_field", "entity": "Wall", "component": "Transform",
+                "path": "translation.z", "value": -15}"#,
+        );
+        for _ in 0..32 {
+            frame(&mut game, &forward());
+        }
+        let z = frame(&mut game, &forward()).translation.z;
+        assert!(z < -4.0, "walked on after the wall moved, z = {z}");
+    }
+
+    #[test]
+    fn paused_game_does_not_tick_but_steps() {
+        let mut game = Game::new(&floor_level()).unwrap();
+        frame(&mut game, &FrameInput::default());
+        let t0 = game.current_tick();
+        let mut sim = SimControl {
+            paused: true,
+            pending_steps: 0,
+        };
+        for _ in 0..10 {
+            game.frame(&forward(), TICK * 4, &mut sim);
+        }
+        assert_eq!(game.current_tick(), t0, "paused");
+        sim.pending_steps = 3;
+        game.frame(&FrameInput::default(), TICK, &mut sim);
+        assert_eq!(game.current_tick(), t0 + 3);
+        assert_eq!(sim.pending_steps, 0);
+        // 20 steps take 3 frames (8 + 8 + 4).
+        sim.pending_steps = 20;
+        game.frame(&FrameInput::default(), TICK, &mut sim);
+        assert_eq!(sim.pending_steps, 12);
+    }
+
+    #[test]
+    fn level_entities_are_named_and_reflected() {
+        let mut game = Game::new(&floor_level()).unwrap();
+        let reply = History::new()
+            .execute_value(
+                game.world_mut(),
+                &serde_json::json!({"op": "get_entity", "entity": "floor"}),
+            )
+            .unwrap();
+        let comps: Vec<&String> = reply["entity"]["values"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(comps, ["BoxCollider", "StaticMesh", "Transform"], "{reply}");
+        assert_eq!(reply["entity"]["values"]["StaticMesh"]["mesh"], "floor");
     }
 }

@@ -61,6 +61,21 @@ pub fn save_png(path: &Path, rgba8: &[u8], width: u32, height: u32) -> Result<()
         .with_context(|| format!("failed to write screenshot to {}", path.display()))
 }
 
+/// Encode `rgba8` (`width * height * 4` bytes) as PNG bytes in memory.
+pub fn encode_png(rgba8: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let mut png = Vec::new();
+    image::write_buffer_with_format(
+        &mut std::io::Cursor::new(&mut png),
+        rgba8,
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .context("failed to encode screenshot as PNG")?;
+    Ok(png)
+}
+
 /// Decode an IEEE 754 half-precision float (1 sign, 5 exponent, 10 mantissa bits).
 fn f16_to_f32(bits: u16) -> f32 {
     let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
@@ -128,6 +143,15 @@ mod tests {
             vec![10, 20, 30, 255, 1, 2, 3, 255]
         );
         assert!(swapchain_to_rgba8(&bgra, vk::Format::R16G16B16A16_SFLOAT).is_err());
+    }
+
+    #[test]
+    fn encodes_png_in_memory() {
+        let rgba = [255, 0, 0, 255, 0, 255, 0, 255];
+        let png = encode_png(&rgba, 2, 1).unwrap();
+        assert_eq!(&png[1..4], b"PNG");
+        let back = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(back.as_raw(), &rgba);
     }
 
     #[test]

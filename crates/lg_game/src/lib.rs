@@ -40,7 +40,10 @@ pub use client::{NetSession, NetStatus, OwnView};
 pub use client_combat::{ClientCombat, ClientCombatStats, ExplosionView, ProjectileView, Tracer};
 pub use combat::{Combat, CombatStats, Fighter};
 pub use hud::{CombatHud, DamageTaken, HitMarker, KillFeedEntry};
-pub use level::{collision_from_scene, level_path};
+pub use level::{
+    LoadedLevel, MeshLibrary, collision_from_scene, is_scene_path, level_path, load_level,
+    spawn_gltf_nodes, spawn_level,
+};
 pub use server::{GameServer, PlayerReport};
 pub use spawn::{respawn_point, spawn_point};
 

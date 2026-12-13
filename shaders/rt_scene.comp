@@ -48,7 +48,9 @@ layout(set = 0, binding = 3, std430) readonly buffer Materials { Material materi
 // dynamic.rs. The custom index says *what* was hit (which mesh, hence which material); the
 // instance id says *which copy* (two players sharing one mesh can be tinted differently).
 struct InstanceData {
-    vec4 tint;  // rgb multiplies the material's base color; (1,1,1,1) for the level
+    vec4 tint;            // rgb multiplies the base color; (1,1,1,1) = unchanged
+    vec4 color_override;  // a = 1: rgb *replaces* the material's base color (a level
+                          // entity's MaterialOverride); a = 0: use the material's
 };
 layout(set = 0, binding = 4, std430) readonly buffer Instances { InstanceData instance_data[]; };
 
@@ -191,7 +193,11 @@ void main() {
         }
 
         // --- Lighting ---
-        vec3 albedo = materials[info.material].base_color.rgb * instance_data[instance].tint.rgb;
+        InstanceData idata = instance_data[instance];
+        // mix(a, b, 0) = a, mix(a, b, 1) = b: picks material or override without a branch.
+        vec3 base_color = mix(materials[info.material].base_color.rgb, idata.color_override.rgb,
+                              idata.color_override.a);
+        vec3 albedo = base_color * idata.tint.rgb;
         vec3 hit = origin + t * dir;
         vec3 light = hemisphere_ambient(n);
         float n_dot_l = dot(n, pc.sun_dir.xyz);
