@@ -14,8 +14,9 @@
 //!
 //! - [`RemoteEndpoint`]: hosted by the app. Networking on helper threads; the World is
 //!   only touched in [`RemoteEndpoint::pump`], called once per frame by the app.
-//! - [`RemoteHost`]: hooks the app implements (status, screenshot, play/pause/step);
-//!   all optional.
+//! - [`RemoteHost`]: hooks the app implements (status, screenshot, play/pause/step, and
+//!   the command gates `check_command` / `validate_world`); all optional. The game
+//!   client's hooks (`apps/client/src/remote.rs`) are the full-size example.
 //! - [`RemoteClient`]: the blocking client tools use.
 //! - [`protocol`]: the wire format; [`base64`] for PNG bytes inside JSON.
 //! - [`demo`]: a headless reference host (tests, the `headless_host` example).

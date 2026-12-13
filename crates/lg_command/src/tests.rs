@@ -495,11 +495,14 @@ fn queries() {
     assert_eq!(
         type_names,
         [
+            "BoxCollider",
             "Camera",
             "Enemy",
+            "MaterialOverride",
             "MoveState",
             "Player",
             "PreviousTransform",
+            "StaticMesh",
             "Transform"
         ]
     );
@@ -539,7 +542,7 @@ fn error_messages_guide_the_caller() {
             &mut w,
             r#"{"op": "get_field", "entity": "Crate", "component": "Transfrom"}"#
         ),
-        "unknown component type `Transfrom` (did you mean `Transform`?); registered types: Camera, Enemy, MoveState, Player, PreviousTransform, Transform"
+        "unknown component type `Transfrom` (did you mean `Transform`?); registered types: BoxCollider, Camera, Enemy, MaterialOverride, MoveState, Player, PreviousTransform, StaticMesh, Transform"
     );
     assert_eq!(
         msg(

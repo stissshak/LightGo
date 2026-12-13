@@ -49,7 +49,10 @@ Call `status` first: it says whether you are connected to a live running app or 
 offline in-memory world (for scene files). Entities are addressed by stable id (number) or \
 unique name (string). Learn value shapes with list_component_types / describe_type. Every edit \
 is validated (types, ranges, read-only fields) and undoable with `undo`; errors explain how to \
-fix the call. Positions are meters, +Y up; rotations accept {\"yaw_pitch_roll_deg\": [y, p, r]}.";
+fix the call. Positions are meters, +Y up; rotations accept {\"yaw_pitch_roll_deg\": [y, p, r]}. \
+In the game client, level pieces are entities with Transform, StaticMesh {mesh: name} (`status` \
+lists the loaded mesh names), BoxCollider (local box; player collision follows it) and optional \
+MaterialOverride {base_color: [r, g, b, a] linear} to recolor one piece.";
 
 /// Default time to wait for a live reply.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);

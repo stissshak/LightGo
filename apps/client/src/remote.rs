@@ -131,7 +131,10 @@ impl RemoteHost for ClientHooks {
         );
         map.insert("read_only".into(), json!(self.online));
         map.insert("paused".into(), json!(self.sim.paused));
-        map.insert("fps".into(), json!((self.fps * 10.0).round() / 10.0));
+        map.insert(
+            "fps".into(),
+            json!((f64::from(self.fps) * 10.0).round() / 10.0),
+        );
         if let Some(tick) = self.tick {
             map.insert("tick".into(), json!(tick));
         }

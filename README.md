@@ -69,6 +69,17 @@ Claude Code picks it up from `.mcp.json` in the repository root (it runs
 compile: `cargo build --release -p mcp`. Other clients: run that command as a stdio server
 from the repository root.
 
+Edit the running game: start the client with `--remote` (or `LIGHTGO_REMOTE=1`; off by
+default), then ask the LLM to move, recolor, add or delete level pieces (they are entities
+with `StaticMesh`, `BoxCollider`, `MaterialOverride`), pause/step, take screenshots, and
+`save_scene` to `scenes/foo.json`. Play that file with
+`LIGHTGO_LEVEL=scenes/foo.json cargo run --release -p client` (offline only). With
+`--connect` the remote control is read-only (the server owns the world).
+
+```sh
+cargo run --release -p client -- --remote
+```
+
 Try the live mode without a GPU:
 
 ```sh
