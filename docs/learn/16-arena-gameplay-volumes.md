@@ -176,8 +176,9 @@ had them (without the counter: 1.2 m off, mid-air between entry and exit).
 - Remote players: the "extra" bytes after alive/weapon and `fire_seq` gain `teleport_seq`
   (full entries: always, +1 byte; delta entries: only with mask bit 7, which now also
   fires when the counter changes).
-- Worst-case full snapshot (16 players, rockets, events) grows by 16 bytes, still well
-  under the 1174-byte message limit (`lg_game` combat tests check it).
+- Worst-case full snapshot (16 players, 20 rockets, 32 events) grows by 18 bytes (15
+  remote entries + the 3 own bytes) to 869 B, well under the 1174-byte message limit
+  (`snapshot_fits_with_16_players_and_20_projectiles` in `lg_game`'s combat tests).
 
 The protocol id changed, so old and new builds ignore each other instead of misreading the
 bytes.
