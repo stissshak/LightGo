@@ -23,6 +23,9 @@ ash-window = "0.13"
 raw-window-handle = "0.6"
 winit = "0.30"
 glam = "0.34"
+# Pure-Rust port of musl libm: sin/cos/atan2/... give the same bits on every OS/CPU, unlike the
+# platform math library std calls. Used by simulation code (see lg_engine::sim_math).
+libm = "0.2"
 log = "0.4"
 env_logger = "0.11"
 thiserror = "2"

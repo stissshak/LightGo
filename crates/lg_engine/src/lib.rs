@@ -17,6 +17,7 @@ pub mod input;
 pub mod interp;
 pub mod movement;
 pub mod player;
+pub mod sim_math;
 
 pub use app::{App, AppExit, CurrentTick, FixedDt, FrameAlpha, FrameDt, Plugin, Stage};
 pub use input::{Buttons, InputDecodeError, PlayerInput};

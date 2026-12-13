@@ -13,6 +13,7 @@ lg_core.workspace = true
 lg_math.workspace = true
 lg_ecs.workspace = true
 log.workspace = true
+libm.workspace = true
 
 [lints]
 workspace = true
