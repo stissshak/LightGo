@@ -17,6 +17,10 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
 - `crates/lg_engine`: `App` + stages/plugins, input mapping, deterministic movement (libm
   only: see `clippy.toml` in that crate), player ECS glue. Never depends on render/platform.
 - `crates/lg_render`: Vulkan backend + render modes.
+- `crates/lg_reflect` (+ `lg_reflect_derive`): `#[derive(Reflect)]`, `Value` trees, schemas,
+  field paths, `TypeRegistry` (component name -> vtable). Headless.
+- `crates/lg_command`: Command API shared by the editor and the LLM/MCP front-end: stable
+  `EntityId`/`Name`, JSON commands, undo/redo `History`, change events, JSON scene files.
 - `crates/lg_game`: rules shared by client and server (level collision, spawns) + the
   `GameServer` tick and `NetSession` client frame. Headless.
 - `apps/client`: game client binary (`game.rs` = local simulation, `main.rs` = window glue).
