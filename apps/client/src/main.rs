@@ -31,9 +31,10 @@
 //! - `LIGHTGO_SCREENSHOT=out.png` saves one frame as a PNG about one second after start
 //!   (`LIGHTGO_SCREENSHOT_DELAY_SECS=3` waits longer, e.g. for the denoiser to converge).
 //! - `LIGHTGO_DEBUG_VIEW=motion` starts with a renderer debug view: `final`, `noisy`,
-//!   `lighting`, `motion`, `history`, `variance`, `normals`, `depth` (the
+//!   `lighting`, `motion`, `history`, `variance`, `normals`, `depth`, `gradient` (the
 //!   `RenderSettings` resource; tools can change it live with `set_resource`).
-//!   `LIGHTGO_DENOISE=0` starts with the denoiser off; `LIGHTGO_SHADOW_SAMPLES=1`
+//!   `LIGHTGO_DENOISE=0` starts with the denoiser off, `LIGHTGO_TEMPORAL_GRADIENTS=0`
+//!   without A-SVGF's temporal gradients; `LIGHTGO_SHADOW_SAMPLES=1`
 //!   overrides the level's `Environment.shadow_samples` (see `docs/learn/14-denoising.md`).
 //! - Graphics options (`docs/learn/15-anti-aliasing-and-upscaling.md`), for this run only
 //!   (not saved): `LIGHTGO_QUALITY=competitive|balanced|performance` (a preset), then
@@ -550,7 +551,8 @@ fn format_waits(waits: &WaitStats, passes: &[lg_render::GpuPassTime]) -> String 
 /// Put a [`RenderSettings`] resource into the session's world (tools read and change it
 /// with `get_resource` / `set_resource`): the saved graphics options (`settings.rs`),
 /// then the environment variables `LIGHTGO_QUALITY`, `LIGHTGO_AA`,
-/// `LIGHTGO_RENDER_SCALE`, `LIGHTGO_SHARPEN`, `LIGHTGO_DEBUG_VIEW` and `LIGHTGO_DENOISE`;
+/// `LIGHTGO_RENDER_SCALE`, `LIGHTGO_SHARPEN`, `LIGHTGO_DEBUG_VIEW`, `LIGHTGO_DENOISE` and
+/// `LIGHTGO_TEMPORAL_GRADIENTS`;
 /// apply `LIGHTGO_SHADOW_SAMPLES`. Returns the graphics options in effect (the baseline
 /// for "did the player change them?").
 fn init_render_settings(world: &mut World) -> settings::Graphics {
@@ -602,6 +604,9 @@ fn init_render_settings(world: &mut World) -> settings::Graphics {
     }
     if let Ok(v) = std::env::var("LIGHTGO_DENOISE") {
         settings.denoiser = !matches!(v.trim(), "0" | "false" | "off" | "no");
+    }
+    if let Ok(v) = std::env::var("LIGHTGO_TEMPORAL_GRADIENTS") {
+        settings.temporal_gradients = !matches!(v.trim(), "0" | "false" | "off" | "no");
     }
     world.insert_resource(settings);
     if let Some(n) = std::env::var("LIGHTGO_SHADOW_SAMPLES")

@@ -47,8 +47,8 @@ use crate::denoise::history::{
     FrameState, History, KeySpace, MotionTracker, ResetReason, affine_rows,
 };
 use crate::denoise::pass::{
-    DEPTH_NORMAL_FORMAT, DenoiseImages, DenoisePush, Denoiser, FLAG_GRADIENT, FLAG_RESET, MOTION_FORMAT, PING,
-    PONG, Pass, record_compute_barrier,
+    DEPTH_NORMAL_FORMAT, DenoiseImages, DenoisePush, Denoiser, FLAG_GRADIENT, FLAG_RESET,
+    MOTION_FORMAT, PING, PONG, Pass, record_compute_barrier,
 };
 use crate::denoise::{DenoiseSettings, MAX_HISTORY, MOMENTS_ALPHA, math as dmath};
 use crate::dynamic::{
