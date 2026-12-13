@@ -3,7 +3,7 @@
 //! ## The pieces
 //!
 //! - [`TriggerVolume`]: a box in the entity's local space (moved/rotated/scaled by its
-//!   `Transform`, exactly like [`BoxCollider`](crate::BoxCollider)) that players *overlap*
+//!   `Transform`, exactly like [`BoxCollider`]) that players *overlap*
 //!   instead of colliding with. On its own it does nothing yet (a hook for later rules:
 //!   capture zones, kill floors); the effect comes from a second component on the same
 //!   entity:
@@ -55,7 +55,7 @@ pub const TRIGGER_COOLDOWN_SECONDS: f32 = 0.25;
 
 /// A box players overlap (no collision), in the entity's **local** space.
 ///
-/// Same conventions as [`BoxCollider`](crate::BoxCollider): `center` and `half_extents`
+/// Same conventions as [`BoxCollider`]: `center` and `half_extents`
 /// are before the `Transform`'s scale; a rotated `Transform` gives the axis-aligned box
 /// around the rotated box.
 #[derive(Debug, Clone, Copy, PartialEq, lg_reflect::Reflect)]

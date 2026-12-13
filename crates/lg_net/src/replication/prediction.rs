@@ -31,7 +31,9 @@
 use std::collections::VecDeque;
 
 use lg_core::Tick;
-use lg_engine::{CollisionWorld, GameplayVolumes, MoveConfig, MoveState, PlayerInput, step_with_volumes};
+use lg_engine::{
+    CollisionWorld, GameplayVolumes, MoveConfig, MoveState, PlayerInput, step_with_volumes,
+};
 use lg_math::Vec3;
 
 use super::messages::move_state_bits_eq;
@@ -253,14 +255,8 @@ impl Prediction {
             let e = &mut self.ring[j];
             // Every entry after the front was predicted by us, so it has an input.
             if let Some(input) = e.input {
-                e.state = step_with_volumes(
-                    &prev,
-                    &input,
-                    &self.move_cfg,
-                    world,
-                    &self.volumes,
-                    self.dt,
-                );
+                e.state =
+                    step_with_volumes(&prev, &input, &self.move_cfg, world, &self.volumes, self.dt);
             }
         }
         self.corrections += 1;

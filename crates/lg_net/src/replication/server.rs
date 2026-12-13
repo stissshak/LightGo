@@ -40,7 +40,9 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use lg_core::Tick;
-use lg_engine::{CollisionWorld, GameplayVolumes, MoveConfig, MoveState, PlayerInput, step_with_volumes};
+use lg_engine::{
+    CollisionWorld, GameplayVolumes, MoveConfig, MoveState, PlayerInput, step_with_volumes,
+};
 use lg_math::Vec3;
 
 use super::DecodeError;

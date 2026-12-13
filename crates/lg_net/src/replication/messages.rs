@@ -1272,7 +1272,10 @@ mod tests {
         let back = Snapshot::decode(&bytes, Some(&base)).unwrap();
         assert_eq!(back, snap);
         assert!(move_state_bits_eq(&back.own.unwrap(), &own2));
-        assert!(!move_state_bits_eq(&own, &own2), "the counters are compared");
+        assert!(
+            !move_state_bits_eq(&own, &own2),
+            "the counters are compared"
+        );
     }
 
     #[test]

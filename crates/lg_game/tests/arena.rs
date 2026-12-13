@@ -326,8 +326,16 @@ fn arena_demo_scene_round_trips_and_its_pad_reaches_the_platform() {
     lg_command::load_scene(&mut world2, &reloaded).unwrap();
     let again = volumes_from_world(&world2);
     assert_eq!(
-        again.volumes.iter().map(|v| (v.aabb, v.effect)).collect::<Vec<_>>(),
-        volumes.volumes.iter().map(|v| (v.aabb, v.effect)).collect::<Vec<_>>()
+        again
+            .volumes
+            .iter()
+            .map(|v| (v.aabb, v.effect))
+            .collect::<Vec<_>>(),
+        volumes
+            .volumes
+            .iter()
+            .map(|v| (v.aabb, v.effect))
+            .collect::<Vec<_>>()
     );
     let tp = world2
         .query_ref::<&Teleporter>()
