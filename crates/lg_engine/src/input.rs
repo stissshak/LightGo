@@ -20,7 +20,8 @@
 //! **Quantization rule:** the client must simulate the *decoded* input (see
 //! [`PlayerInput::quantized`]), never the raw floats, otherwise its prediction drifts from
 //! the server by the rounding error every tick. Mouse movement smaller than one unit is lost
-//! by rounding; the input sampler should carry the remainder over to the next tick.
+//! by rounding; [`InputMapper`](crate::input_mapping::InputMapper) carries the remainder over
+//! to the next tick.
 
 use lg_core::Tick;
 use lg_math::Vec2;
@@ -126,8 +127,10 @@ impl std::fmt::Display for InputDecodeError {
 impl std::error::Error for InputDecodeError {}
 
 const AXIS_SCALE: f32 = 127.0;
-/// Radians per look unit: pi / 32768, so i16 covers -pi..pi.
-const LOOK_UNIT: f32 = std::f32::consts::PI / 32768.0;
+/// Radians per look unit on the wire: pi / 32768, so i16 covers -pi..pi. Look deltas are
+/// rounded to multiples of this (see [`InputMapper`](crate::input_mapping::InputMapper),
+/// which carries the rounding remainder over to the next tick).
+pub const LOOK_UNIT: f32 = std::f32::consts::PI / 32768.0;
 
 const FLAG_JUMP: u8 = 1 << 0;
 const FLAG_CROUCH: u8 = 1 << 1;

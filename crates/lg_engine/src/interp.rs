@@ -14,7 +14,7 @@
 //! *view angles* will later bypass it (applied from the newest mouse input every frame).
 
 use lg_ecs::{Entity, World};
-use lg_math::{Quat, Transform, Vec3};
+use lg_math::{Transform, Vec3};
 
 use crate::app::FrameAlpha;
 
@@ -131,7 +131,7 @@ pub(crate) fn extract_render_snapshot(world: &mut World) {
         snapshot.camera = CameraSnapshot {
             transform: Transform {
                 translation: body.translation + Vec3::Y * camera.eye_height,
-                rotation: body.rotation * Quat::from_rotation_x(camera.pitch),
+                rotation: body.rotation * crate::sim_math::quat_from_rotation_x(camera.pitch),
                 scale: Vec3::ONE,
             },
             fov_y: camera.fov_y,

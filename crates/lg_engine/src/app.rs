@@ -44,6 +44,29 @@ pub struct FrameAlpha(pub f32);
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FrameDt(pub Duration);
 
+/// Where we are among this frame's ticks, for FixedUpdate systems that need it.
+///
+/// Only *input sampling* should read this (see
+/// [`InputMapper::next_tick`](crate::input_mapping::InputMapper::next_tick)): the mouse
+/// movement of one frame is split evenly across that frame's ticks, so the sampler must know
+/// how many ticks are left. Simulation must not depend on it: the server ticks on its own
+/// schedule and never sees client frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FrameTicks {
+    /// 0-based index of the tick being simulated within this frame.
+    pub index: u32,
+    /// How many ticks this frame runs in total.
+    pub count: u32,
+}
+
+impl FrameTicks {
+    /// Ticks left in this frame *including* the current one (at least 1 inside FixedUpdate).
+    #[must_use]
+    pub fn remaining(&self) -> u32 {
+        self.count.saturating_sub(self.index).max(1)
+    }
+}
+
 /// Insert this resource from any system to make [`App::run_headless`] return.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AppExit;
@@ -183,7 +206,11 @@ impl App {
 
     fn frame(&mut self, frame_dt: Duration, extract: bool) -> u32 {
         let ticks = self.clock.accumulate(frame_dt);
-        for _ in 0..ticks {
+        for index in 0..ticks {
+            self.world.insert_resource(FrameTicks {
+                index,
+                count: ticks,
+            });
             self.run_fixed_tick();
             // Stop simulating as soon as someone asked to exit, so "exit at tick N" is exact.
             if self.world.resource::<AppExit>().is_some() {

@@ -99,9 +99,44 @@ The test `deterministic_bit_identical` runs 2000 pseudo-random inputs twice and 
 every field with `f32::to_bits`, and also checks that resuming from a mid-way state (what
 reconciliation does) reproduces the same trajectory.
 
-Caveat: `+ - * / sqrt` are bit-exact on every IEEE-754 machine, but `sin`/`cos` come from
-the platform's math library. Client and server must use the same one (or we switch to a
-software implementation).
+There is also a **golden-value test** (`demo::tests::golden_demo_final_position`): it runs
+the `sim_demo` scene and script for 320 ticks and compares the final position and yaw with
+hard-coded `f32` bit patterns. "Same result twice on my machine" can't catch a difference
+*between* machines; a constant recorded once can. If it fails after an intentional movement
+change, update the constants; if it fails without one, something broke determinism.
+
+### Determinism rules
+
+Simulation code (`movement`, collision, input quantization, `sim_math`) follows these:
+
+1. **`+ - * /` and `sqrt` are allowed.** IEEE-754 requires them to be *correctly rounded*
+   (exact answer, rounded to the nearest float), so every conforming CPU gives the same
+   bits. The same holds for operations whose exact result always fits: `abs`, `min`,
+   `max`, `clamp`, `floor`, `round`, `%`/`rem_euclid`. glam's `dot`, `cross`, `length`,
+   `normalize`, `lerp` are built from these and are fine.
+2. **Trig and other transcendental functions come from `lg_engine::sim_math`** (backed by
+   the `libm` crate), never from `std`. `f32::sin`, `cos`, `atan2`, `powf`, `exp`, `ln`, ...
+   call the OS's C math library (glibc on Linux, the MSVC CRT on Windows). Those are *not*
+   required to be correctly rounded and do differ in the last bit. `libm` is plain Rust
+   code, so it computes the same bits everywhere.
+3. **No `mul_add` (FMA).** A fused multiply-add rounds once instead of twice, so
+   `a.mul_add(b, c) != a * b + c` in the last bit. Rust never fuses on its own (there is
+   no fast-math), so just don't call it. (Checked: the golden test passes with
+   `RUSTFLAGS="-C target-cpu=native"` on an FMA-capable CPU.)
+4. **No glam helpers that hide trig**: `Quat::from_rotation_y/x`, `Quat::slerp`,
+   `Vec2::from_angle`, `Vec3::angle_between`, ... Use `sim_math::quat_from_rotation_y`
+   etc. instead.
+5. **Quantize first**: simulate with `input.quantized()`, the exact values the server
+   decodes.
+
+The guard is `crates/lg_engine/clippy.toml`: a `disallowed-methods` list with all of the
+above, so `cargo clippy -- -D warnings` fails if one sneaks into `lg_engine`. Clippy uses
+the `clippy.toml` nearest to the crate, so the renderer can still use `std` trig. (In a test
+that *compares* against `std` on purpose, allow it locally with
+`#[allow(clippy::disallowed_methods)]`.)
+
+Rendering-only code (interpolation's `Transform::lerp`, which uses `slerp`) doesn't need to
+be deterministic: it never feeds back into the simulation.
 
 ## 4. The movement model (Quake → Half-Life → CS/Source)
 
@@ -204,7 +239,43 @@ The player is an axis-aligned box. `CollisionWorld::sweep_aabb(center, half, del
 - **View**: yaw/pitch accumulate `look_delta`; yaw wraps to `[-π, π)` (big floats lose
   precision), pitch is clamped to ±89°.
 
-## 5. ECS glue
+## 5. From mouse and keyboard to one input per tick
+
+The OS delivers input per *frame* (144 Hz), the simulation wants one `PlayerInput` per
+*tick* (64 Hz). `lg_engine::input_mapping::InputMapper` bridges the two:
+
+```rust
+// once per frame, before app.update():
+mapper.push_frame(&FrameInput { mouse_delta_px, forward, jump, fire, .. });
+// once per tick, in a FixedUpdate system:
+let input = mapper.next_tick(tick, frame_ticks.remaining());
+```
+
+- **Mouse**: `pixels * sensitivity` radians, with screen-to-world signs: mouse right is
+  negative yaw (turn right), mouse up (negative screen y) is positive pitch. Frames that
+  run 0 ticks just accumulate; a frame that runs N ticks splits its movement into N equal
+  parts (the `FrameTicks` resource tells the system how many are left).
+- **Remainder carry**: on the wire a look delta is an `i16` count of `LOOK_UNIT`
+  (~0.0055°). We send whole units and keep the rest for the next tick, so slow, precise
+  aiming isn't rounded away to zero.
+- **Latching**: a button down at any point since the last tick counts as down for the next
+  tick, so a 10 ms tap of jump between two ticks is never lost.
+- The output is already quantized, so it can be fed to prediction and sent as is.
+
+On the platform side (`lg_platform`), aiming uses raw `DeviceEvent::MouseMotion` (no OS
+pointer acceleration, keeps working when the cursor can't move), and
+`window.set_cursor_captured(true)` locks + hides the cursor (falling back to "confined to
+the window" where locking isn't supported). Losing focus releases it automatically.
+
+## 6. Level collision
+
+`AabbWorld::from_aabbs(boxes)` builds collision from a list of world-space boxes, e.g. one
+per mesh node from the asset loader. It accepts `Aabb`s or plain `(min, max)` /
+`[min, max]` `Vec3` pairs, skips boxes with NaN/infinite corners, and keeps the order
+(ties between equally-near hits go to the earlier box, so client and server must build the
+list identically).
+
+## 7. ECS glue
 
 Player entity: `(Player, MoveState, CurrentInput, Transform, PreviousTransform)` (+ `Camera`
 for the local player). In FixedUpdate, an input system fills `CurrentInput`, then

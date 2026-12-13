@@ -189,7 +189,7 @@ fn slope_limit() {
         AabbWorld {
             boxes: vec![],
             half_spaces: vec![HalfSpace {
-                normal: Vec3::new(a.sin(), a.cos(), 0.0),
+                normal: Vec3::new(sim_math::sin(a), sim_math::cos(a), 0.0),
                 distance: 0.0,
             }],
         }
@@ -386,4 +386,52 @@ fn deterministic_bit_identical() {
         s2 = step(&s2, input, &cfg(), &world, DT);
         assert_eq!(bits(&s2), a[1000 + i]);
     }
+}
+
+#[test]
+fn holding_jump_does_not_rejump_on_landing() {
+    // Owner decision: no auto-bunnyhop. Each jump needs a fresh press, so holding the key
+    // through a landing must leave you on the ground; releasing for one tick and pressing
+    // again jumps.
+    assert!(!cfg().auto_bunnyhop, "default config must not auto-bhop");
+    let world = AabbWorld::with_ground(0.0);
+    let jump = PlayerInput {
+        jump: true,
+        ..PlayerInput::default()
+    };
+    let mut s = settled(&world);
+    // Hold jump for 2 s: exactly one take-off, then grounded for the rest.
+    let mut takeoffs = 0;
+    for _ in 0..128 {
+        let before = s.on_ground;
+        s = step(&s, &jump, &cfg(), &world, DT);
+        if before && !s.on_ground {
+            takeoffs += 1;
+        }
+    }
+    assert_eq!(takeoffs, 1, "held jump must not re-jump after landing");
+    assert!(s.on_ground && s.jump_held);
+    assert_eq!(s.velocity.y, 0.0);
+
+    // Release for one tick, press again: jumps.
+    s = step(&s, &PlayerInput::default(), &cfg(), &world, DT);
+    assert!(s.on_ground && !s.jump_held);
+    s = step(&s, &jump, &cfg(), &world, DT);
+    assert!(!s.on_ground && s.velocity.y > 0.0, "fresh press jumps");
+
+    // With auto_bunnyhop enabled (not our default), holding re-jumps.
+    let bhop = MoveConfig {
+        auto_bunnyhop: true,
+        ..cfg()
+    };
+    let mut s = settled(&world);
+    let mut takeoffs = 0;
+    for _ in 0..128 {
+        let before = s.on_ground;
+        s = step(&s, &jump, &bhop, &world, DT);
+        if before && !s.on_ground {
+            takeoffs += 1;
+        }
+    }
+    assert!(takeoffs >= 2, "auto-bhop re-jumps, got {takeoffs}");
 }

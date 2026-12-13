@@ -6,7 +6,7 @@
 
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::window::WindowId;
 
@@ -61,6 +61,10 @@ pub fn run<A: App>(config: WindowConfig, app: A) -> anyhow::Result<()> {
     // Poll: run the loop continuously instead of sleeping until the next OS event. A game
     // redraws every frame anyway; vsync (FIFO present mode) is what limits the frame rate.
     event_loop.set_control_flow(ControlFlow::Poll);
+    // Raw device events (mouse motion for aiming) only while our window has focus: an FPS
+    // camera must not spin while the user moves the mouse in another program. This is
+    // winit's default; we set it explicitly because the aiming code relies on it.
+    event_loop.listen_device_events(DeviceEvents::WhenFocused);
 
     let mut runner = Runner {
         config,
@@ -132,7 +136,14 @@ impl<A: App> ApplicationHandler for Runner<A> {
                 log::debug!("window resized to {}x{}", size.width, size.height);
                 app.resized(size.width, size.height);
             }
-            WindowEvent::Focused(false) => self.input.clear(),
+            WindowEvent::Focused(false) => {
+                // We won't see key-up events while unfocused, so forget held keys (no
+                // "stuck W" after alt-tab), and hand the mouse back to the OS.
+                self.input.clear();
+                if window.is_cursor_captured() {
+                    window.release_cursor();
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     self.input
@@ -156,6 +167,11 @@ impl<A: App> ApplicationHandler for Runner<A> {
         }
     }
 
+    // Device events come straight from the input device, not from the window. For aiming
+    // we want `MouseMotion` (raw, unaccelerated counts) rather than
+    // `WindowEvent::CursorMoved` (cursor position in pixels): the cursor position stops
+    // changing when it is locked or hits the window edge, and it has the OS pointer
+    // acceleration applied, which ruins muscle memory.
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
             self.input.mouse_motion(delta.0, delta.1);

@@ -1,6 +1,9 @@
 //! The OS window.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use winit::window::CursorGrabMode;
 
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
@@ -14,13 +17,71 @@ use raw_window_handle::{
 #[derive(Clone)]
 pub struct Window {
     inner: Arc<winit::window::Window>,
+    /// Is the cursor currently captured (grabbed + hidden)? Shared by all clones. An atomic
+    /// rather than a `Cell` because `Window` must stay `Send + Sync` (the renderer may hold
+    /// a clone on another thread later); `Relaxed` is enough, it guards no other data.
+    cursor_captured: Arc<AtomicBool>,
 }
 
 impl Window {
     pub(crate) fn new(inner: winit::window::Window) -> Self {
         Self {
             inner: Arc::new(inner),
+            cursor_captured: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Capture the mouse for FPS controls (`true`), or give it back (`false`).
+    ///
+    /// Capturing **grabs** the cursor and **hides** it:
+    /// - `CursorGrabMode::Locked` pins the cursor in place (Wayland, macOS). Ideal.
+    /// - Where locking isn't supported (Windows, X11) we fall back to `Confined`: the
+    ///   cursor can't leave the window but may still slide to its edge. That's fine because
+    ///   aiming reads *raw* mouse motion (`DeviceEvent::MouseMotion`, see
+    ///   [`InputState::mouse_delta`](crate::InputState::mouse_delta)), which keeps
+    ///   reporting movement even when the cursor is stuck against an edge.
+    ///
+    /// The platform layer releases the capture automatically when the window loses focus
+    /// (alt-tab must give the user their mouse back); check [`Window::is_cursor_captured`]
+    /// and re-capture e.g. on the next click into the window.
+    ///
+    /// Returns whether the cursor is captured afterwards: `false` if the OS refused (it can,
+    /// e.g. while the window isn't focused).
+    pub fn set_cursor_captured(&self, captured: bool) -> bool {
+        if captured {
+            let grab = self
+                .inner
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.inner.set_cursor_grab(CursorGrabMode::Confined));
+            match grab {
+                Ok(()) => {
+                    self.inner.set_cursor_visible(false);
+                    self.cursor_captured.store(true, Ordering::Relaxed);
+                    true
+                }
+                Err(err) => {
+                    log::warn!("could not capture the cursor: {err}");
+                    false
+                }
+            }
+        } else {
+            self.release_cursor();
+            false
+        }
+    }
+
+    /// Is the cursor captured right now (see [`Window::set_cursor_captured`])?
+    #[must_use]
+    pub fn is_cursor_captured(&self) -> bool {
+        self.cursor_captured.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn release_cursor(&self) {
+        if let Err(err) = self.inner.set_cursor_grab(CursorGrabMode::None) {
+            log::warn!("could not release the cursor: {err}");
+        }
+        self.inner.set_cursor_visible(true);
+        self.cursor_captured.store(false, Ordering::Relaxed);
     }
 
     /// Size of the drawable area in physical pixels, `(width, height)`.
