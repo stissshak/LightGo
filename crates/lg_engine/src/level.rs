@@ -103,20 +103,36 @@ impl BoxCollider {
     }
 }
 
-/// Replace the mesh material's base color for this one entity (other entities sharing
-/// the mesh keep theirs). Rendering only; no gameplay effect.
+/// Change the mesh material's look for this one entity (other entities sharing the mesh
+/// keep theirs). Rendering only; no gameplay effect.
+///
+/// Every field but `base_color` is optional (`null` = keep the material's value), so
+/// scene files written before they existed load unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, lg_reflect::Reflect)]
 #[reflect(default)]
 pub struct MaterialOverride {
-    /// Linear RGBA (glTF convention: `0.5` is half the light, not mid-grey on screen).
-    /// Alpha is ignored for now (everything is opaque).
+    /// Replaces the material's base color *factor*: linear RGBA (glTF convention: `0.5`
+    /// is half the light, not mid-grey on screen). A base color texture still multiplies
+    /// it, so a recolored tiled floor keeps its tiles. Alpha = how much it replaces the
+    /// material's color: 1 fully, 0 not at all (to override only roughness, say).
     pub base_color: Vec4,
+    /// Replaces the material's roughness (0 = mirror, 1 = matte; clamped to that range
+    /// when drawn), after its texture.
+    pub roughness: Option<f32>,
+    /// Replaces the material's metalness (0 = dielectric, 1 = metal; clamped).
+    pub metallic: Option<f32>,
+    /// Replaces the material's emission: linear RGB light the surface gives off (may
+    /// exceed 1 for a glow; does not light other objects).
+    pub emissive: Option<Vec3>,
 }
 
 impl Default for MaterialOverride {
     fn default() -> Self {
         Self {
             base_color: Vec4::ONE,
+            roughness: None,
+            metallic: None,
+            emissive: None,
         }
     }
 }

@@ -137,6 +137,12 @@ Details that bite:
 
 The material table (binding 3) is a plain storage buffer of `vec4 base_color`.
 
+> **Update (milestone 13, `13-pbr-materials.md`):** vertices are now two streams
+> (positions: 3 floats; normal + UV + tangent: 9 floats), `MeshInfo` holds four addresses
+> (positions, attributes, indices, material: 32 bytes), materials are 96-byte PBR records
+> reached *by address* (binding 3 is gone), and textures live in a bindless array (set 1).
+> The ideas above are unchanged.
+
 ## 4. How a shadow ray works
 
 For a pixel that hits a surface at point `P` with normal `N`:

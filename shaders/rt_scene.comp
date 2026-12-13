@@ -1,19 +1,26 @@
-// Ray traced scene: lights with ray traced (soft) shadows, sky, ambient, tonemap.
+// Ray traced scene: PBR materials, lights with ray traced (soft) shadows, sky, tonemap.
 //
 // One compute shader invocation per pixel:
-// 1. Primary ray from the camera into the TLAS (ray query, closest hit).
-// 2. On a hit: find the triangle's vertices through buffer references (GPU pointers),
-//    interpolate the normal, move it to world space, look up the material.
+// 1. Primary ray from the camera into the TLAS (ray query, closest hit). Alpha-tested
+//    (MASK) triangles come back as *candidates*; we sample their base color alpha and
+//    confirm or skip them (the ray-query version of an any-hit shader).
+// 2. On a hit: fetch the triangle's vertices through buffer references (GPU pointers),
+//    interpolate normal / UV / tangent with the barycentrics, find the material (by
+//    address) and sample its textures from the bindless array at a level of detail from
+//    a *ray cone* (compute shaders have no screen-space derivatives, see docs/learn/13).
 // 3. For every light (binding 5): skip it if the point is out of its range or cone, or
-//    faces away; otherwise one shadow ray toward a random point of the light's disk
-//    (soft shadows; terminate on first hit). Level geometry and dynamic objects (players)
-//    live in the same TLAS, so both cast and receive shadows with no special cases.
-// 4. Lambert (diffuse): albedo / pi * sum(light * cos), plus a hemisphere sky ambient term.
+//    faces away; otherwise evaluate the BRDF (Lambert diffuse + Cook-Torrance GGX
+//    specular, Smith height-correlated visibility, Schlick Fresnel) and trace
+//    `shadow_samples` shadow rays toward points of the light's disk (soft shadows,
+//    low-discrepancy sampling; alpha-tested occluders are tested too).
+// 4. Ambient: the hemisphere sky light for the diffuse part, the sky gradient in the
+//    reflection direction for the specular part (rough approximation, no rays), both
+//    scaled by the occlusion texture. Plus emission.
 // 5. On a miss: sky gradient with a sun disk (the first directional light).
 // 6. Exposure + ACES-style tonemap, write linear [0, 1] color. The blit to the sRGB
 //    swapchain image does the sRGB encoding, so we must NOT gamma-correct here.
 //
-// See docs/learn/05-scenes-and-shadows.md and docs/learn/12-lights.md for the why.
+// See docs/learn/05-scenes-and-shadows.md, 12-lights.md and 13-pbr-materials.md.
 #version 460
 #extension GL_EXT_ray_query : require
 // Buffer references: declare a buffer *type*, then turn a 64-bit device address into a
@@ -21,52 +28,38 @@
 // halves), so we do not need 64-bit integer support (shaderInt64) in the shader.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+// `nonuniformEXT`: index the texture array with a value that differs between pixels of
+// one GPU wave (bindless textures, see textures.rs).
+#extension GL_EXT_nonuniform_qualifier : require
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-// --- Descriptors (must match trace_pass.rs) ---
+// --- Descriptors, set 0 (must match trace_pass.rs) ---
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_output;
 
 // Per-mesh info, indexed by the instance's custom index (= index in this table: level
-// meshes first, then meshes registered with Renderer::add_mesh). Layout must match
-// `GpuMeshInfo` in scene.rs: std430 puts uvec2 on 8-byte boundaries, 24 bytes per entry.
+// meshes first, then meshes registered with Renderer::add_mesh). Must match
+// `GpuMeshInfo` in scene.rs (four uvec2 = 32 bytes).
 struct MeshInfo {
-    uvec2 vertex_address;  // -> Vertices
-    uvec2 index_address;   // -> Indices
-    uint material;         // index into u_materials
-    uint pad;
+    uvec2 position_address;   // -> Positions
+    uvec2 attribute_address;  // -> Attributes
+    uvec2 index_address;      // -> Indices
+    uvec2 material_address;   // -> MaterialRef
 };
 layout(set = 0, binding = 2, std430) readonly buffer MeshInfos { MeshInfo mesh_infos[]; };
 
-struct Material {
-    vec4 base_color;  // linear RGBA
-};
-layout(set = 0, binding = 3, std430) readonly buffer Materials { Material materials[]; };
-
 // Per-instance data, one entry per TLAS instance of *this frame*, indexed by the instance
-// id (the instance's position in the TLAS instance array). Must match `GpuInstanceData` in
-// dynamic.rs. The custom index says *what* was hit (which mesh, hence which material); the
-// instance id says *which copy* (two players sharing one mesh can be tinted differently).
+// id. Must match `GpuInstanceData` in dynamic.rs (64 bytes).
 struct InstanceData {
-    vec4 tint;            // rgb multiplies the base color; (1,1,1,1) = unchanged
-    vec4 color_override;  // a = 1: rgb *replaces* the material's base color (a level
-                          // entity's MaterialOverride); a = 0: use the material's
+    vec4 tint;               // rgb multiplies the base color; (1,1,1,1) = unchanged
+    vec4 color_override;     // rgb replaces the base color factor, blended by a
+    vec4 surface_override;   // x roughness, y metallic: replace when >= 0
+    vec4 emissive_override;  // w = 1: rgb replaces the emission
 };
 layout(set = 0, binding = 4, std430) readonly buffer Instances { InstanceData instance_data[]; };
 
-// Vertex data: 6 floats per vertex (position xyz, normal xyz). Declared as a float array,
-// not vec3, because std430 would pad each vec3 to 16 bytes and mismatch our 24-byte stride.
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Vertices {
-    float v[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Indices {
-    uint i[];
-};
-
-// Lights and environment, rewritten by the CPU every frame. Must match `lights.rs`
-// (header of six vec4s = 96 bytes, then 64 bytes per light; only vec4s, so std430 adds no
-// hidden padding).
+// Lights and environment, rewritten by the CPU every frame. Must match `lights.rs`.
 struct Light {
     vec4 position;   // xyz: world position (point/spot); w: kind (0 dir, 1 point, 2 spot)
     vec4 direction;  // xyz: unit vector the light travels along; w: range in meters
@@ -80,8 +73,38 @@ layout(set = 0, binding = 5, std430) readonly buffer Lighting {
     vec4 env_ground;          // rgb: background below the horizon
     vec4 env_ambient_sky;     // rgb: ambient light from above
     vec4 env_ambient_ground;  // rgb: ambient light from below
-    uvec4 light_info;         // x: light count, y: frame counter, z: sun index (~0: none)
+    uvec4 light_info;         // x: light count, y: frame counter, z: sun index (~0: none),
+                              // w: shadow samples per light (1..8)
     Light lights[];
+};
+
+// --- Set 1: the bindless texture array (textures.rs) ---
+layout(set = 1, binding = 0) uniform sampler u_sampler;
+layout(set = 1, binding = 1) uniform texture2D u_textures[];
+
+// One material (scene.rs `GpuMaterial`, 96 bytes), reached by address.
+struct Material {
+    vec4 base_color;  // linear RGBA factor
+    vec4 emissive;    // rgb: emission factor
+    vec4 params;      // x metallic, y roughness, z normal scale, w occlusion strength
+    vec4 params2;     // x alpha cutoff (0 = opaque), y world UV scale (0 = mesh UVs)
+    uvec4 textures;   // slots: base color, metallic-roughness, normal, occlusion
+    uvec4 textures2;  // x: emissive slot
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer MaterialRef {
+    Material m;
+};
+
+// Vertex streams (scene.rs): positions 3 floats per vertex; attributes 9 floats (normal
+// xyz, uv, tangent xyzw). Float arrays, not vec3: std430 would pad a vec3 to 16 bytes.
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Positions {
+    float p[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Attributes {
+    float a[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Indices {
+    uint i[];
 };
 
 const float KIND_DIRECTIONAL = 0.0;
@@ -89,10 +112,11 @@ const float KIND_SPOT = 2.0;
 
 // --- Push constants (must match TracePushConstants in trace_pass.rs) ---
 layout(push_constant) uniform PushConstants {
-    mat4 inv_view;   // camera space -> world space (the camera's own transform)
-    mat4 inv_proj;   // clip space -> camera space
-    uvec2 render_size; // pixels to trace, from the image's top-left (the shown viewport)
-    float time;      // seconds since start (unused for now; handy for debugging)
+    mat4 inv_view;       // camera space -> world space (the camera's own transform)
+    mat4 inv_proj;       // clip space -> camera space
+    uvec2 render_size;   // pixels to trace, from the image's top-left (the shown viewport)
+    float time;          // seconds since start (unused; handy for debugging)
+    float pixel_spread;  // radians one pixel spans: the ray cone's spread angle
 } pc;
 
 const float PI = 3.14159265358979;
@@ -103,15 +127,28 @@ const float PI = 3.14159265358979;
 const float SHADOW_BIAS = 0.002;
 const float FAR = 10000.0;
 
-vec3 sky(vec3 dir) {
-    // Zenith fading to the horizon color; below the horizon the ground tone.
+// Must match pbr.rs.
+const float MIN_ROUGHNESS = 0.03;
+const float DIELECTRIC_F0 = 0.04;
+const float MIN_CONE_COS = 0.15;
+
+// --- Sky ---
+
+// The sky gradient alone: zenith fading to the horizon color; below the horizon the
+// ground tone. Also what specular reflections see (the sun is handled as a light).
+vec3 sky_background(vec3 dir) {
     float up = clamp(dir.y, -1.0, 1.0);
-    vec3 color = up >= 0.0 ? mix(env_horizon.rgb, env_zenith.rgb, pow(up, 0.5))
-                           : mix(env_horizon.rgb, env_ground.rgb, min(-up * 4.0, 1.0));
-    // Sun disk (about 1 degree across) plus a soft glow around it, for the first
-    // directional light. radiance / pi = the brightness a white surface facing it gets.
+    return up >= 0.0 ? mix(env_horizon.rgb, env_zenith.rgb, pow(up, 0.5))
+                     : mix(env_horizon.rgb, env_ground.rgb, min(-up * 4.0, 1.0));
+}
+
+// What a camera ray that misses everything sees: the gradient plus a sun disk (about 1
+// degree across) and a soft glow, for the first directional light.
+vec3 sky(vec3 dir) {
+    vec3 color = sky_background(dir);
     uint sun = light_info.z;
     if (sun < light_info.x) {
+        // radiance / pi = the brightness a white surface facing the sun gets.
         vec3 to_sun = -lights[sun].direction.xyz;
         vec3 sun_color = lights[sun].radiance.rgb / PI;
         float cos_angle = dot(dir, to_sun);
@@ -128,26 +165,41 @@ vec3 hemisphere_ambient(vec3 n) {
     return mix(env_ambient_ground.rgb, env_ambient_sky.rgb, n.y * 0.5 + 0.5) * env_horizon.w;
 }
 
-// --- Random numbers for soft shadows ---
-// A hash turns (pixel, frame, light) into a pseudo-random number: no state, no textures.
-// PCG (O'Neill) as recommended by Jarzynski & Olano, "Hash Functions for GPU Rendering".
-uint pcg_hash(uint v) {
-    uint state = v * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
+// --- Sampling for soft shadows ---
+
+// Interleaved gradient noise (Jimenez 2014, "Next Generation Post Processing in Call of
+// Duty: Advanced Warfare"): one number in [0, 1) per pixel such that neighboring pixels
+// get well-spread, different values (close to blue noise, for one multiply-add). White
+// noise (an independent random number per pixel) clumps: some neighborhoods get many
+// similar values by chance, which reads as visible grain. IGN spreads the error evenly,
+// so it looks like a fine pattern instead, and it averages out with fewer samples.
+float ign(vec2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
 }
 
-// Uniform float in [0, 1) from the top 24 bits (a float has 24 bits of mantissa).
-float next_random(inout uint seed) {
-    seed = pcg_hash(seed);
-    return float(seed >> 8) * (1.0 / 16777216.0);
+// Two well-spread numbers for (pixel, light), shifted every frame by the golden ratio
+// (the most irrational number: successive frames' offsets fill [0, 1) evenly, so a later
+// temporal denoiser sees different, well-distributed samples each frame).
+vec2 shadow_base_sample(ivec2 pixel, uint light) {
+    float frame = float(light_info.y % 1024u);
+    vec2 p = vec2(pixel) + vec2(float(light) * 5.588238, float(light) * 3.1415);
+    vec2 u = vec2(ign(p), ign(p + vec2(47.0, 17.0)));
+    return fract(u + frame * vec2(0.61803399, 0.75487767));
 }
 
-// A uniformly distributed point in the unit disk. sqrt(u) for the radius: without it the
-// points would bunch up in the middle (a ring of radius r has circumference ~ r).
-vec2 sample_disk(inout uint seed) {
-    float r = sqrt(next_random(seed));
-    float phi = 2.0 * PI * next_random(seed);
+// Sample k of n: the base point moved along the R2 sequence (Roberts 2018, the 2D
+// generalization of the golden ratio). Its first n points cover the unit square evenly
+// ("stratified": no two samples bunch up, no big gaps), unlike n random points.
+vec2 shadow_sample(vec2 base, uint k) {
+    return fract(base + float(k) * vec2(0.75487766, 0.56984029));
+}
+
+// A point in the unit disk from a point in the unit square. sqrt(u) for the radius:
+// without it the points would bunch up in the middle (a ring of radius r has
+// circumference ~ r).
+vec2 square_to_disk(vec2 u) {
+    float r = sqrt(u.x);
+    float phi = 2.0 * PI * u.y;
     return r * vec2(cos(phi), sin(phi));
 }
 
@@ -168,107 +220,312 @@ vec3 tonemap_aces(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
-vec3 load_position(Vertices vb, uint index) {
-    return vec3(vb.v[6 * index + 0], vb.v[6 * index + 1], vb.v[6 * index + 2]);
+float luminance(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
-vec3 load_normal(Vertices vb, uint index) {
-    return vec3(vb.v[6 * index + 3], vb.v[6 * index + 4], vb.v[6 * index + 5]);
+// --- Geometry fetch ---
+
+uvec3 load_indices(MeshInfo info, int prim) {
+    Indices ib = Indices(info.index_address);
+    return uvec3(ib.i[3 * prim + 0], ib.i[3 * prim + 1], ib.i[3 * prim + 2]);
+}
+
+vec3 load_position(MeshInfo info, uint index) {
+    Positions pb = Positions(info.position_address);
+    return vec3(pb.p[3 * index + 0], pb.p[3 * index + 1], pb.p[3 * index + 2]);
+}
+
+vec3 load_normal(Attributes ab, uint index) {
+    return vec3(ab.a[9 * index + 0], ab.a[9 * index + 1], ab.a[9 * index + 2]);
+}
+
+vec2 load_uv(Attributes ab, uint index) {
+    return vec2(ab.a[9 * index + 3], ab.a[9 * index + 4]);
+}
+
+vec4 load_tangent(Attributes ab, uint index) {
+    return vec4(ab.a[9 * index + 5], ab.a[9 * index + 6], ab.a[9 * index + 7],
+                ab.a[9 * index + 8]);
+}
+
+// "World UVs" for box-built levels (material extra lightgo_world_uv, see lg_assets):
+// project the *scaled* object-space position onto the two axes of the triangle's
+// dominant face direction, so texel density is the same on a 40 m floor and a 1 m crate
+// built from the same unit cube. `v` runs down (-y) on walls so textures stand upright.
+vec2 world_uv(vec3 p_scaled, vec3 face, float scale) {
+    vec3 a = abs(face);
+    vec2 uv;
+    if (a.y >= a.x && a.y >= a.z) {
+        uv = p_scaled.xz;
+    } else if (a.x >= a.z) {
+        uv = vec2(p_scaled.z, -p_scaled.y);
+    } else {
+        uv = vec2(p_scaled.x, -p_scaled.y);
+    }
+    return uv * scale;
+}
+
+// The texture coordinates of a triangle's three corners: mesh UVs, or world UVs.
+void corner_uvs(MeshInfo info, Material mat, uvec3 idx, vec3 p0, vec3 p1, vec3 p2,
+                mat4x3 object_to_world, out vec2 uv0, out vec2 uv1, out vec2 uv2) {
+    if (mat.params2.y > 0.0) {
+        // Instance scale = length of each column of the object-to-world matrix (columns
+        // are the object's axes in world space: rotation times scale).
+        vec3 scale = vec3(length(object_to_world[0]), length(object_to_world[1]),
+                          length(object_to_world[2]));
+        vec3 face = cross(p1 - p0, p2 - p0) * vec3(scale.y * scale.z, scale.x * scale.z,
+                                                   scale.x * scale.y);
+        uv0 = world_uv(p0 * scale, face, mat.params2.y);
+        uv1 = world_uv(p1 * scale, face, mat.params2.y);
+        uv2 = world_uv(p2 * scale, face, mat.params2.y);
+    } else {
+        Attributes ab = Attributes(info.attribute_address);
+        uv0 = load_uv(ab, idx.x);
+        uv1 = load_uv(ab, idx.y);
+        uv2 = load_uv(ab, idx.z);
+    }
+}
+
+// --- Textures and ray cone LOD ---
+
+// The "base" mip level of a hit, without the texture's own size (ray cones,
+// Akenine-Möller et al. 2019; CPU copy and tests in pbr.rs `ray_cone_lod`):
+//   0.5 * log2(uv area / world area)  how many UV units one meter of this triangle covers,
+// + log2(cone width / |cos|)          how many meters the pixel's cone covers here (wider
+//                                     when the surface is seen at a grazing angle).
+// A texture then adds 0.5 * log2(width * height) to convert UV units into texels.
+//
+// Why compute it at all? Rasterizers get the LOD for free from screen-space derivatives
+// of the UVs between neighboring pixels of a 2x2 quad. A compute shader tracing rays has
+// no such quads (and secondary rays have no "neighbors" at all), so `texture()` cannot
+// pick a mip level: we must use `textureLod` with an explicit level. Sampling level 0
+// everywhere would alias (shimmering moiré in the distance) and thrash the texture cache.
+float cone_lod_base(vec2 uv0, vec2 uv1, vec2 uv2, vec3 world_e1, vec3 world_e2,
+                    float cone_width, float cos_angle) {
+    vec2 d1 = uv1 - uv0;
+    vec2 d2 = uv2 - uv0;
+    float uv_area = abs(d1.x * d2.y - d2.x * d1.y);
+    float world_area = length(cross(world_e1, world_e2));
+    float footprint = cone_width / max(abs(cos_angle), MIN_CONE_COS);
+    return 0.5 * log2(max(uv_area, 1e-12) / max(world_area, 1e-12)) + log2(max(footprint, 1e-12));
+}
+
+vec4 sample_texture(uint slot, vec2 uv, float lod_base) {
+    // textureLod, not texture(): see cone_lod_base. The sampler is shared (set 1,
+    // binding 0); the texture is picked per pixel from the bindless array.
+    ivec2 size = textureSize(sampler2D(u_textures[nonuniformEXT(slot)], u_sampler), 0);
+    float lod = lod_base + 0.5 * log2(float(size.x) * float(size.y));
+    return textureLod(sampler2D(u_textures[nonuniformEXT(slot)], u_sampler), uv, lod);
+}
+
+// Alpha test of a *candidate* hit on a non-opaque (MASK) triangle: should the ray stop
+// here? This is the ray-query equivalent of an any-hit shader.
+bool alpha_test(int mesh, int prim, vec2 bary, mat4x3 object_to_world, vec3 dir,
+                float cone_width) {
+    MeshInfo info = mesh_infos[mesh];
+    Material mat = MaterialRef(info.material_address).m;
+    if (mat.params2.x <= 0.0) {
+        return true;  // opaque material (only alpha-tested meshes report candidates)
+    }
+    uvec3 idx = load_indices(info, prim);
+    vec3 p0 = load_position(info, idx.x);
+    vec3 p1 = load_position(info, idx.y);
+    vec3 p2 = load_position(info, idx.z);
+    vec2 uv0, uv1, uv2;
+    corner_uvs(info, mat, idx, p0, p1, p2, object_to_world, uv0, uv1, uv2);
+    vec3 w = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+    vec2 uv = uv0 * w.x + uv1 * w.y + uv2 * w.z;
+    mat3 m = mat3(object_to_world);
+    vec3 e1 = m * (p1 - p0);
+    vec3 e2 = m * (p2 - p0);
+    float cos_angle = dot(normalize(cross(e1, e2)), dir);
+    float lod = cone_lod_base(uv0, uv1, uv2, e1, e2, cone_width, cos_angle);
+    float alpha = mat.base_color.a * sample_texture(mat.textures.x, uv, lod).a;
+    return alpha >= mat.params2.x;
 }
 
 // True if nothing blocks the segment from `origin` along unit `dir` for `t_max` meters.
-bool unoccluded(vec3 origin, vec3 dir, float t_max) {
+// `cone_width`: footprint for the alpha test's texture LOD (the shading point's).
+bool unoccluded(vec3 origin, vec3 dir, float t_max, float cone_width) {
     rayQueryEXT shadow;
     // TerminateOnFirstHit: we only need "is there anything?", not the closest hit, so the
-    // hardware may stop at the first triangle it finds. Much cheaper than a closest hit.
-    rayQueryInitializeEXT(
-        shadow, u_tlas,
-        gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-        0xFF, origin, 0.0, dir, t_max);
+    // hardware may stop at the first (confirmed) triangle it finds. Much cheaper than a
+    // closest hit. Not Opaque: alpha-tested leaves must let light through their holes.
+    rayQueryInitializeEXT(shadow, u_tlas, gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, origin,
+                          0.0, dir, t_max);
     while (rayQueryProceedEXT(shadow)) {
+        if (rayQueryGetIntersectionTypeEXT(shadow, false) ==
+                gl_RayQueryCandidateIntersectionTriangleEXT &&
+            alpha_test(rayQueryGetIntersectionInstanceCustomIndexEXT(shadow, false),
+                       rayQueryGetIntersectionPrimitiveIndexEXT(shadow, false),
+                       rayQueryGetIntersectionBarycentricsEXT(shadow, false),
+                       rayQueryGetIntersectionObjectToWorldEXT(shadow, false), dir,
+                       cone_width)) {
+            rayQueryConfirmIntersectionEXT(shadow);
+        }
     }
     return rayQueryGetIntersectionTypeEXT(shadow, true) == gl_RayQueryCommittedIntersectionNoneEXT;
 }
 
-// Direct light from all lights arriving at `hit` (normal n, geometric normal g), as
-// sum(radiance * attenuation * cos) *before* the albedo / pi of Lambert.
-vec3 direct_light(vec3 hit, vec3 n, vec3 g, inout uint seed) {
+// --- The BRDF (CPU copy and tests: pbr.rs) ---
+
+// Schlick: reflectance F0 head-on, rising to 1 at grazing angles.
+vec3 fresnel_schlick(vec3 f0, float v_dot_h) {
+    float m = pow(1.0 - clamp(v_dot_h, 0.0, 1.0), 5.0);
+    return f0 + (1.0 - f0) * m;
+}
+
+// GGX normal distribution: how many microfacets face along h.
+float ggx_d(float n_dot_h, float alpha) {
+    float a2 = alpha * alpha;
+    float d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+
+// Height-correlated Smith visibility G / (4 n.l n.v) (Heitz 2014): the share of
+// microfacets neither shadowed (from the light) nor masked (from the eye).
+float smith_v_height_correlated(float n_dot_v, float n_dot_l, float alpha) {
+    float a2 = alpha * alpha;
+    float gv = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
+    float gl = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
+    return 0.5 / max(gv + gl, 1e-7);
+}
+
+// f(v, l) without the n.l factor: Lambert diffuse for what Fresnel did not reflect, plus
+// Cook-Torrance specular D * V * F. `alpha` = roughness². The diffuse weight
+// (1 - F(n.l)) (1 - F(n.v)): light enters through the surface and leaves it again, losing
+// the Fresnel-reflected part both times; conservative (energy <= 1, tested in pbr.rs).
+vec3 brdf(vec3 n, vec3 v, vec3 l, vec3 base_color, float metallic, float alpha) {
+    float n_dot_l = max(dot(n, l), 0.0);
+    float n_dot_v = max(dot(n, v), 1e-4);
+    vec3 h = normalize(v + l);
+    float n_dot_h = max(dot(n, h), 0.0);
+    float v_dot_h = max(dot(v, h), 0.0);
+    vec3 f0 = mix(vec3(DIELECTRIC_F0), base_color, metallic);
+    vec3 f = fresnel_schlick(f0, v_dot_h);
+    vec3 specular = f * (ggx_d(n_dot_h, alpha) * smith_v_height_correlated(n_dot_v, n_dot_l, alpha));
+    vec3 diffuse = (1.0 - fresnel_schlick(f0, n_dot_l)) * (1.0 - fresnel_schlick(f0, n_dot_v))
+                 * (1.0 - metallic) * base_color / PI;
+    return diffuse + specular;
+}
+
+// Karis' analytic fit (2014, "Physically Based Shading on Mobile") of the pre-integrated
+// split-sum environment BRDF: how much of the environment a surface reflects in total,
+// for its F0, roughness and viewing angle. Lets us apply a *blurred sky color* as
+// specular ambient without integrating anything.
+vec3 env_brdf_approx(vec3 f0, float roughness, float n_dot_v) {
+    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+    vec4 r = roughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + ab.y;
+}
+
+struct Surface {
+    vec3 n;           // shading normal (normal mapped)
+    vec3 base_color;
+    float metallic;
+    float roughness;  // perceptual, clamped
+};
+
+// Direct light from all lights arriving at `hit` (shading normal s.n, geometric normal
+// g), reflected toward `v`: sum of radiance * attenuation * visibility * BRDF * n.l.
+vec3 direct_light(vec3 hit, vec3 g, vec3 v, Surface s, float cone_width, ivec2 pixel) {
     vec3 total = vec3(0.0);
     // Shadow rays start slightly off the surface (see SHADOW_BIAS).
     vec3 origin = hit + g * SHADOW_BIAS;
     uint count = light_info.x;
+    uint max_samples = clamp(light_info.w, 1u, 8u);
+    float alpha = s.roughness * s.roughness;
     for (uint i = 0u; i < count; ++i) {
         Light light = lights[i];
         vec3 to_light;      // unit vector from the surface toward the light (its center)
         float dist;         // meters to the light (FAR for directional lights)
         float attenuation;  // how much of the light's radiance arrives
+        float size;         // light radius / distance: its angular size, roughly
         if (light.position.w == KIND_DIRECTIONAL) {
             to_light = -light.direction.xyz;
             dist = FAR;
             attenuation = 1.0;  // parallel rays: no falloff
+            size = light.radiance.w;
         } else {
             vec3 d = light.position.xyz - hit;
             float dist2 = dot(d, d);
             float range = light.direction.w;
             // Range culling: beyond `range` the window below is exactly 0, so skip the
-            // light before paying for anything else (most lights are far from most
-            // pixels).
+            // light before paying for anything else.
             if (dist2 >= range * range) {
                 continue;
             }
             dist = sqrt(dist2);
             to_light = d / dist;
-            // Inverse square law: the same light spreads over a sphere of area 4 pi d^2.
-            // Clamped at the emitter's radius (and 1 cm) so it stays finite up close.
+            // Inverse square law, clamped at the emitter's radius (and 1 cm).
             float r = max(light.radiance.w, 0.01);
             attenuation = 1.0 / max(dist2, r * r);
-            // Range window (Karis 2013, UE4): (1 - (d/range)^4)^2 is ~1 near the light and
-            // reaches 0 smoothly at `range`, so cutting the light off there leaves no
-            // visible edge.
+            // Range window (Karis 2013, UE4): ~1 near the light, smoothly 0 at `range`.
             float x2 = dist2 / (range * range);
             float window = clamp(1.0 - x2 * x2, 0.0, 1.0);
             attenuation *= window * window;
             if (light.position.w == KIND_SPOT) {
-                // Cone: 1 inside the inner angle, 0 outside the outer one, a smooth
-                // (squared) ramp in between. Compared as cosines: no acos per pixel.
+                // Cone: 1 inside the inner angle, 0 outside the outer one.
                 float cos_axis = dot(light.direction.xyz, -to_light);
                 float cone = clamp((cos_axis - light.params.x) * light.params.y, 0.0, 1.0);
                 attenuation *= cone * cone;
             }
+            size = light.radiance.w / dist;
         }
-        float n_dot_l = dot(n, to_light);
+        float n_dot_l = dot(s.n, to_light);
         // Only surfaces facing the light can be lit by it (the geometric normal too, or
         // a smooth normal could "see" a light behind its own triangle).
         if (n_dot_l <= 0.0 || dot(g, to_light) <= 0.0 || attenuation <= 0.0) {
             continue;
         }
-        vec3 contribution = light.radiance.rgb * (attenuation * n_dot_l);
+        // A sphere light, not a point: widen the specular lobe by the light's angular
+        // size (in the spirit of Karis 2013's "representative point" normalization), so
+        // a smooth surface shows a highlight the size of the bulb instead of a pin
+        // prick. D stays normalized, so the reflected energy is unchanged.
+        float alpha_light = clamp(alpha + 0.5 * size, 0.0, 1.0);
+        vec3 contribution = light.radiance.rgb * attenuation * n_dot_l
+                          * brdf(s.n, v, to_light, s.base_color, s.metallic, alpha_light);
         if (light.params.z != 0.0) {
-            // Soft shadows: aim the shadow ray at a random point of the light's disk as
-            // seen from here (perpendicular to to_light). Averaged over many pixels or
-            // frames that gives the right penumbra; one sample per pixel per frame shows
-            // it as noise, which a denoiser (milestone 7) will smooth out.
+            // Soft shadows: aim shadow rays at points of the light's disk as seen from
+            // here (perpendicular to to_light); the lit fraction is the visibility. One
+            // sample per pixel shows the penumbra as noise; more samples (stratified,
+            // see shadow_sample) cost one ray each. A light without size casts hard
+            // shadows (every sample would be the same ray), and a light that adds next
+            // to nothing here does not deserve more than one ray.
+            uint n = max_samples;
+            if (light.radiance.w <= 0.0 || luminance(contribution) * env_zenith.w < 0.01) {
+                n = 1u;
+            }
             vec3 t, b;
             orthonormal_basis(to_light, t, b);
-            vec2 disk = sample_disk(seed);
-            vec3 dir;
-            float t_max;
-            if (light.position.w == KIND_DIRECTIONAL) {
-                // A disk of radius tan(angular radius) 1 m away = a cone of directions.
-                dir = normalize(to_light + light.radiance.w * (disk.x * t + disk.y * b));
-                t_max = FAR;
-            } else {
-                vec3 target = light.position.xyz + light.radiance.w * (disk.x * t + disk.y * b);
-                vec3 v = target - origin;
-                t_max = length(v);
-                dir = v / t_max;
-                // Stop just short of the light: anything *behind* it must not shadow.
-                t_max = max(t_max - 0.001, 0.0);
+            vec2 base = shadow_base_sample(pixel, i);
+            uint lit = 0u;
+            for (uint k = 0u; k < n; ++k) {
+                vec2 disk = square_to_disk(shadow_sample(base, k));
+                vec3 dir;
+                float t_max;
+                if (light.position.w == KIND_DIRECTIONAL) {
+                    // A disk of radius tan(angular radius) 1 m away = a cone of directions.
+                    dir = normalize(to_light + light.radiance.w * (disk.x * t + disk.y * b));
+                    t_max = FAR;
+                } else {
+                    vec3 target = light.position.xyz + light.radiance.w * (disk.x * t + disk.y * b);
+                    vec3 seg = target - origin;
+                    t_max = length(seg);
+                    dir = seg / t_max;
+                    // Stop just short of the light: anything *behind* it must not shadow.
+                    t_max = max(t_max - 0.001, 0.0);
+                }
+                // The sampled direction may dip below the surface at grazing angles.
+                if (dot(g, dir) > 0.0 && unoccluded(origin, dir, t_max, cone_width)) {
+                    lit += 1u;
+                }
             }
-            // The sampled direction may dip below the surface at grazing angles.
-            if (dot(g, dir) <= 0.0 || !unoccluded(origin, dir, t_max)) {
-                continue;
-            }
+            contribution *= float(lit) / float(n);
         }
         total += contribution;
     }
@@ -278,8 +535,7 @@ vec3 direct_light(vec3 hit, vec3 n, vec3 g, inout uint seed) {
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     // Not imageSize(): the editor shows the scene in a smaller viewport rectangle, and we
-    // trace only that many pixels (into the image's top-left corner), with the camera's
-    // aspect ratio taken from the viewport. The renderer blits exactly that region.
+    // trace only that many pixels (into the image's top-left corner).
     ivec2 size = ivec2(pc.render_size);
     if (pixel.x >= size.x || pixel.y >= size.y) {
         return;
@@ -291,9 +547,20 @@ void main() {
     vec4 target = pc.inv_proj * vec4(ndc, 1.0, 1.0);
     vec3 dir = normalize((pc.inv_view * vec4(normalize(target.xyz / target.w), 0.0)).xyz);
 
+    // No gl_RayFlagsOpaqueEXT: alpha-tested (non-opaque) geometry must come back to us as
+    // candidates. Opaque BLAS geometry is still committed by the hardware directly.
     rayQueryEXT query;
-    rayQueryInitializeEXT(query, u_tlas, gl_RayFlagsOpaqueEXT, 0xFF, origin, 0.001, dir, FAR);
+    rayQueryInitializeEXT(query, u_tlas, gl_RayFlagsNoneEXT, 0xFF, origin, 0.001, dir, FAR);
     while (rayQueryProceedEXT(query)) {
+        if (rayQueryGetIntersectionTypeEXT(query, false) ==
+                gl_RayQueryCandidateIntersectionTriangleEXT &&
+            alpha_test(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false),
+                       rayQueryGetIntersectionPrimitiveIndexEXT(query, false),
+                       rayQueryGetIntersectionBarycentricsEXT(query, false),
+                       rayQueryGetIntersectionObjectToWorldEXT(query, false), dir,
+                       pc.pixel_spread * rayQueryGetIntersectionTEXT(query, false))) {
+            rayQueryConfirmIntersectionEXT(query);
+        }
     }
 
     vec3 color;
@@ -304,54 +571,134 @@ void main() {
         int prim = rayQueryGetIntersectionPrimitiveIndexEXT(query, true);
         vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, true);
         float t = rayQueryGetIntersectionTEXT(query, true);
+        mat4x3 object_to_world = rayQueryGetIntersectionObjectToWorldEXT(query, true);
+        mat3 world_to_object = mat3(rayQueryGetIntersectionWorldToObjectEXT(query, true));
         MeshInfo info = mesh_infos[mesh];
+        Material mat = MaterialRef(info.material_address).m;
+        InstanceData idata = instance_data[instance];
 
         // --- Fetch the three vertices through buffer references ---
-        Indices ib = Indices(info.index_address);
-        Vertices vb = Vertices(info.vertex_address);
-        uint i0 = ib.i[3 * prim + 0];
-        uint i1 = ib.i[3 * prim + 1];
-        uint i2 = ib.i[3 * prim + 2];
-        vec3 p0 = load_position(vb, i0);
-        vec3 p1 = load_position(vb, i1);
-        vec3 p2 = load_position(vb, i2);
+        uvec3 idx = load_indices(info, prim);
+        vec3 p0 = load_position(info, idx.x);
+        vec3 p1 = load_position(info, idx.y);
+        vec3 p2 = load_position(info, idx.z);
+        Attributes ab = Attributes(info.attribute_address);
         // Barycentrics (b1, b2) weight vertices 1 and 2; vertex 0 gets the rest.
         vec3 w = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
-        vec3 n_obj = load_normal(vb, i0) * w.x + load_normal(vb, i1) * w.y + load_normal(vb, i2) * w.z;
-        // Geometric (true face) normal: used to orient and to offset the shadow ray.
-        vec3 g_obj = cross(p1 - p0, p2 - p0);
+        vec3 n_obj = load_normal(ab, idx.x) * w.x + load_normal(ab, idx.y) * w.y
+                   + load_normal(ab, idx.z) * w.z;
+        vec4 t_obj = load_tangent(ab, idx.x) * w.x + load_tangent(ab, idx.y) * w.y
+                   + load_tangent(ab, idx.z) * w.z;
+        vec2 uv0, uv1, uv2;
+        corner_uvs(info, mat, idx, p0, p1, p2, object_to_world, uv0, uv1, uv2);
+        vec2 uv = uv0 * w.x + uv1 * w.y + uv2 * w.z;
 
-        // --- Object space -> world space for normals ---
-        // Points transform with the object-to-world matrix M, but normals need the
-        // inverse transpose of M's 3x3 part, or non-uniform scale (our boxes are scaled
-        // 40 x 0.5 x 40!) would tilt them. The world-to-object matrix IS M's inverse, and
-        // `v * A` (row vector times matrix) computes transpose(A) * v, so `n * W2O` is
-        // exactly inverse-transpose(M) * n, with no matrix inverse in the shader.
-        mat3 world_to_object = mat3(rayQueryGetIntersectionWorldToObjectEXT(query, true));
+        // --- Object space -> world space ---
+        // Normals need the inverse transpose of the object-to-world matrix M (or a
+        // non-uniform scale would tilt them): `n * W2O` is exactly that, since W2O = M^-1
+        // and a row vector times a matrix multiplies by its transpose. Tangents and edges
+        // are *directions along* the surface: they transform with M itself.
+        mat3 m = mat3(object_to_world);
         vec3 n = normalize(n_obj * world_to_object);
-        vec3 g = normalize(g_obj * world_to_object);
-        // We see both faces of every triangle (culling is disabled per instance). If we hit
-        // a back face, flip so the normals face the viewer.
+        vec3 e1 = m * (p1 - p0);
+        vec3 e2 = m * (p2 - p0);
+        vec3 g = normalize(cross(e1, e2));
+
+        // --- Tangent frame (T along growing u, B along growing v, N) ---
+        vec3 tangent;
+        vec3 bitangent;
+        vec2 d1 = uv1 - uv0;
+        vec2 d2 = uv2 - uv0;
+        float det = d1.x * d2.y - d2.x * d1.y;
+        if (mat.params2.y <= 0.0 && dot(t_obj.xyz, t_obj.xyz) > 1e-8) {
+            // From the vertices (file or MikkTSpace): glTF's bitangent convention.
+            tangent = normalize(m * t_obj.xyz);
+            tangent = normalize(tangent - n * dot(n, tangent));
+            bitangent = cross(n, tangent) * (t_obj.w < 0.0 ? -1.0 : 1.0);
+        } else if (abs(det) > 1e-12) {
+            // Per triangle, from how positions change with the UVs (dP/du, dP/dv):
+            // world UVs, or a mesh without tangents.
+            vec3 du = (e1 * d2.y - e2 * d1.y) / det;
+            vec3 dv = (e2 * d1.x - e1 * d2.x) / det;
+            tangent = normalize(du - n * dot(n, du));
+            bitangent = cross(n, tangent);
+            if (dot(bitangent, dv) < 0.0) {
+                bitangent = -bitangent;
+            }
+        } else {
+            orthonormal_basis(n, tangent, bitangent);
+        }
+        // We see both faces of every triangle (culling is disabled per instance). If we
+        // hit a back face, flip the whole frame so it faces the viewer (glTF does the
+        // same for double-sided materials).
         if (dot(g, dir) > 0.0) {
             g = -g;
         }
         if (dot(n, g) < 0.0) {
             n = -n;
+            tangent = -tangent;
+            bitangent = -bitangent;
         }
 
+        // --- Material ---
+        float cone_width = pc.pixel_spread * t;
+        float lod = cone_lod_base(uv0, uv1, uv2, e1, e2, cone_width, dot(g, dir));
+        // Base color: the factor (or the entity's override, blended by its alpha) times
+        // the texture (sRGB, decoded to linear by the format) times the player tint.
+        vec3 factor = mix(mat.base_color.rgb, idata.color_override.rgb, idata.color_override.a);
+        vec3 base_color = factor * sample_texture(mat.textures.x, uv, lod).rgb * idata.tint.rgb;
+        // Metallic in blue, roughness in green (glTF's channel assignment).
+        vec4 mr = sample_texture(mat.textures.y, uv, lod);
+        float metallic = mat.params.x * mr.b;
+        float roughness = mat.params.y * mr.g;
+        if (idata.surface_override.x >= 0.0) {
+            roughness = idata.surface_override.x;
+        }
+        if (idata.surface_override.y >= 0.0) {
+            metallic = idata.surface_override.y;
+        }
+        // Normal map: tangent-space vector in [0, 1] -> [-1, 1]; scale bends x and y.
+        vec3 tn = sample_texture(mat.textures.z, uv, lod).xyz * 2.0 - 1.0;
+        tn.xy *= mat.params.z;
+        vec3 n_mapped = normalize(tangent * tn.x + bitangent * tn.y + n * max(tn.z, 1e-3));
+        vec3 v = -dir;
+        // A normal map can tilt the normal away from the viewer at grazing angles, which
+        // has no sensible shading: pull it back just in front of the view direction.
+        float nv = dot(n_mapped, v);
+        if (nv < 0.01) {
+            n_mapped = normalize(n_mapped + v * (0.01 - nv));
+        }
+        float occlusion = mix(1.0, sample_texture(mat.textures.w, uv, lod).r, mat.params.w);
+        vec3 emissive = mat.emissive.rgb * sample_texture(mat.textures2.x, uv, lod).rgb;
+        if (idata.emissive_override.w > 0.5) {
+            emissive = idata.emissive_override.rgb;
+        }
+
+        Surface s;
+        s.n = n_mapped;
+        s.base_color = base_color;
+        s.metallic = clamp(metallic, 0.0, 1.0);
+        s.roughness = clamp(roughness, MIN_ROUGHNESS, 1.0);
+
         // --- Lighting ---
-        InstanceData idata = instance_data[instance];
-        // mix(a, b, 0) = a, mix(a, b, 1) = b: picks material or override without a branch.
-        vec3 base_color = mix(materials[info.material].base_color.rgb, idata.color_override.rgb,
-                              idata.color_override.a);
-        vec3 albedo = base_color * idata.tint.rgb;
         vec3 hit = origin + t * dir;
-        // A different random sequence per pixel and per frame (and per light, as the
-        // seed advances): neighboring pixels pick different points on the light.
-        uint seed = pcg_hash(uint(pixel.x) + pcg_hash(uint(pixel.y) + pcg_hash(light_info.y)));
-        // Lambert: a diffuse surface reflects albedo / pi of the light arriving on it
-        // (the 1/pi makes a white surface return exactly the energy it receives).
-        color = albedo * (hemisphere_ambient(n) + direct_light(hit, n, g, seed) / PI);
+        vec3 direct = direct_light(hit, g, v, s, cone_width, pixel);
+
+        // Ambient (no rays, a rough approximation; docs/learn/13): diffuse from the
+        // hemisphere light; specular = the sky gradient in the mirror direction, blurred
+        // toward the hemisphere average as roughness grows, weighted by the split-sum
+        // environment BRDF. Both darkened by the occlusion texture. Reflections of
+        // *geometry* (and occlusion of the sky by it) need reflection rays: milestone 7.
+        float n_dot_v = max(dot(s.n, v), 1e-4);
+        vec3 f0 = mix(vec3(DIELECTRIC_F0), s.base_color, s.metallic);
+        vec3 spec_weight = env_brdf_approx(f0, s.roughness, n_dot_v);
+        vec3 r = reflect(dir, s.n);
+        vec3 env = mix(sky_background(r) * env_horizon.w, hemisphere_ambient(r), s.roughness);
+        vec3 diffuse_ambient = hemisphere_ambient(s.n) * s.base_color * (1.0 - s.metallic)
+                             * (1.0 - spec_weight);
+        vec3 ambient = (diffuse_ambient + env * spec_weight) * occlusion;
+
+        color = direct + ambient + emissive;
     } else {
         color = sky(dir);
     }

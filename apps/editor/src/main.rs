@@ -40,6 +40,8 @@
 //!   `LIGHTGO_EDITOR_SPACE=local|world`: and that space.
 //! - `LIGHTGO_EDITOR_SETTINGS=file.json`: where the editor settings live (see `settings.rs`).
 //! - `LIGHTGO_EDITOR_PLAY=1`: enter play mode right after startup.
+//! - `LIGHTGO_EDITOR_IMPORT=assets/x/model.glb`: Assets > Import glTF that file on the
+//!   first frame (scripted tests of the run-time import).
 //! - `LIGHTGO_REMOTE=0` disables the endpoint; `LIGHTGO_REMOTE_PORT` / `LIGHTGO_REMOTE_TOKEN`
 //!   as for the client. `LIGHTGO_PROJECT_ROOT`: where `scenes/` and `assets/` are;
 //!   `LIGHTGO_MCP_ALLOW`: which folders File > Open/Save may use (same as lightgo-mcp).
@@ -125,6 +127,8 @@ struct Editor {
     smoke: Option<SmokeTest>,
     screenshot: Option<(PathBuf, Duration)>,
     preselect: Option<String>,
+    /// `LIGHTGO_EDITOR_IMPORT`: glTF to import (Assets > Import glTF) on the first frame.
+    pending_import: Option<String>,
     auto_play: bool,
 }
 
@@ -180,6 +184,7 @@ impl Editor {
                 (PathBuf::from(p), Duration::from_secs_f32(delay))
             }),
             preselect: env("LIGHTGO_EDITOR_SELECT"),
+            pending_import: env("LIGHTGO_EDITOR_IMPORT"),
             auto_play: env("LIGHTGO_EDITOR_PLAY").is_some_and(|v| v != "0"),
         }
     }
@@ -536,6 +541,50 @@ impl App for Editor {
         if requests.exit {
             return Ok(AppControl::Exit);
         }
+        if let Some((libraries, scene)) = requests.open_after_import {
+            for path in &libraries {
+                if let Err(e) = self.import_library(path) {
+                    // Missing on this machine (e.g. sample assets not fetched): open the
+                    // scene anyway; its entities using these meshes are kept, not drawn.
+                    log::warn!("mesh library {path} not loaded: {e:#}");
+                    if let Some(doc) = self.doc.as_mut() {
+                        let prefix = doc.library.prefix_for(path);
+                        doc.library.add_library(
+                            lg_game::LibraryInfo {
+                                path: path.clone(),
+                                prefix,
+                                meshes: 0,
+                                error: Some(format!("{e:#}")),
+                            },
+                            [],
+                        );
+                        self.hooks.library = doc.library.clone();
+                    }
+                }
+            }
+            if let Some(doc) = self.doc.as_mut() {
+                match doc.open(&scene) {
+                    Ok(n) => {
+                        self.ui
+                            .message(format!("Opened {scene} ({n} entities)"), false);
+                        self.ui.select(None);
+                    }
+                    Err(e) => self.ui.message(format!("Open failed: {e:#}"), true),
+                }
+            }
+        }
+        if let Some(path) = requests.import_gltf.or_else(|| self.pending_import.take()) {
+            match self.import_library(&path) {
+                Ok(n) => self
+                    .ui
+                    .message(format!("Imported {path}: {n} mesh(es)"), false),
+                Err(e) => {
+                    log::error!("Import {path}: {e:#}");
+                    self.ui
+                        .message(format!("Import {path} failed: {e:#}"), true);
+                }
+            }
+        }
 
         // ---- remote tools, then events -------------------------------------------------
         self.pump_remote();
@@ -659,6 +708,62 @@ fn frame_input(input: &InputState) -> FrameInput {
     }
 }
 
+impl Editor {
+    /// Assets > "Import glTF": load `path` (project-relative, allowed folders only) as a
+    /// mesh library *while running*: decode its textures, upload meshes, BLASes and
+    /// textures (`Renderer::append_library`), and make its meshes spawnable. The scene
+    /// records the file in its `mesh_libraries`, so saving and reopening brings it back.
+    /// Returns the number of meshes added.
+    fn import_library(&mut self, path: &str) -> Result<usize> {
+        let (Some(doc), Some(renderer)) = (self.doc.as_mut(), self.renderer.as_mut()) else {
+            anyhow::bail!("not initialized");
+        };
+        if doc.library.libraries().iter().any(|l| l.path == path) {
+            anyhow::bail!("{path} is already loaded");
+        }
+        let file = doc.paths.resolve_gltf(path)?;
+        let asset = lg_assets::load_gltf(&file)?;
+        let prefix = doc.library.prefix_for(path);
+        // Prefix the names exactly like scene loading does (an empty scene + the library).
+        let mut prefixed = lg_assets::SceneAsset::default();
+        prefixed.append_library(asset, &prefix);
+        let range = renderer.append_library(&prefixed)?;
+        anyhow::ensure!(
+            range.start as usize == doc.library.names().len(),
+            "renderer and mesh library disagree on mesh indices"
+        );
+        let names: Vec<String> = prefixed.meshes.iter().map(|m| m.name.clone()).collect();
+        for m in &prefixed.meshes {
+            if !m.local_aabb.is_empty() {
+                doc.mesh_bounds.insert(
+                    m.name.clone(),
+                    lg_engine::Aabb::new(m.local_aabb.min, m.local_aabb.max),
+                );
+            }
+        }
+        doc.library.add_library(
+            lg_game::LibraryInfo {
+                path: path.to_owned(),
+                prefix,
+                meshes: names.len(),
+                error: None,
+            },
+            names.clone(),
+        );
+        self.hooks.library = doc.library.clone();
+        // Saved with the scene (the edit world: play mode copies it, see play.rs).
+        let world = doc.edit_world_mut();
+        let mut list = world
+            .resource::<lg_command::MeshLibraries>()
+            .cloned()
+            .unwrap_or_default();
+        list.0.push(path.to_owned());
+        world.insert_resource(list);
+        doc.dirty = true;
+        Ok(names.len())
+    }
+}
+
 /// One `LevelInstance` per entity with `Transform` + `StaticMesh` (see the client).
 fn gather_level_instances(
     world: &World,
@@ -672,10 +777,14 @@ fn gather_level_instances(
     {
         match library.index_of(&mesh.mesh) {
             Some(index) => out.push(LevelInstance {
-                mesh: index,
-                transform: *transform,
                 color_override: color.map(|c| c.base_color),
+                roughness: color.and_then(|c| c.roughness),
+                metallic: color.and_then(|c| c.metallic),
+                emissive: color.and_then(|c| c.emissive),
+                ..LevelInstance::new(index, *transform)
             }),
+            // A mesh of a library missing on this machine: known, silently not drawn.
+            None if library.is_unavailable(&mesh.mesh) => {}
             None => {
                 if warned.insert(mesh.mesh.clone()) {
                     log::warn!("unknown mesh {:?} (entity not drawn)", mesh.mesh);
@@ -738,6 +847,7 @@ impl LightGather {
                 ambient_ground_color: env.ambient_ground_color,
                 ambient_intensity: env.ambient_intensity,
                 exposure: env.exposure,
+                shadow_samples: env.shadow_samples,
             },
         );
     }

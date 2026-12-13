@@ -242,7 +242,8 @@ impl Drop for Buffer {
     }
 }
 
-/// A 2D, single-mip `VkImage` with one view and its memory. Destroyed on drop.
+/// A 2D `VkImage` (one or more mip levels) with one view of all of them and its memory.
+/// Destroyed on drop.
 pub struct Image {
     device: ash::Device,
     allocator: GpuAllocator,
@@ -254,13 +255,27 @@ pub struct Image {
 
 impl Image {
     /// Create a GPU-only 2D color image with `OPTIMAL` tiling (the GPU's own pixel
-    /// arrangement, much faster than row-by-row `LINEAR`).
+    /// arrangement, much faster than row-by-row `LINEAR`) and a single mip level.
     pub fn new_2d(
         device: &Device,
         allocator: &GpuAllocator,
         name: &str,
         extent: vk::Extent2D,
         format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Self> {
+        Self::new_2d_mipped(device, allocator, name, extent, format, 1, usage)
+    }
+
+    /// Like [`Image::new_2d`] with `mip_levels` levels (a texture's mip chain: each level
+    /// half the size of the previous one, down to 1 x 1). The view covers every level.
+    pub fn new_2d_mipped(
+        device: &Device,
+        allocator: &GpuAllocator,
+        name: &str,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        mip_levels: u32,
         usage: vk::ImageUsageFlags,
     ) -> Result<Self> {
         let d = &device.device;
@@ -272,7 +287,7 @@ impl Image {
                 height: extent.height,
                 depth: 1,
             })
-            .mip_levels(1)
+            .mip_levels(mip_levels)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
@@ -304,7 +319,7 @@ impl Image {
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(format)
-            .subresource_range(color_subresource_range());
+            .subresource_range(color_subresource_range().level_count(mip_levels));
         // SAFETY: the image is bound to memory; the view is destroyed before it in `Drop`.
         this.view = unsafe { d.create_image_view(&view_info, None) }?;
         Ok(this)

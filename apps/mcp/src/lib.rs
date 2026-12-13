@@ -183,7 +183,7 @@ impl McpServer {
     /// Create the server; with `auto_connect`, try the live app once (quietly).
     #[must_use]
     pub fn new(config: ServerConfig) -> Self {
-        let meshes = load_mesh_library(&config.scene_paths);
+        let meshes = load_mesh_library(&config.scene_paths, &[]);
         let mut server = Self {
             offline: Offline::new(),
             meshes,
@@ -322,8 +322,11 @@ impl McpServer {
     /// this process does not know), with examples generated from each schema and default
     /// values from our registry where the type is known here too.
     fn catalog(&mut self) -> Result<Value, ToolError> {
-        let mesh_note = "StaticMesh.mesh must be one of these names; all are unit cubes \
-                         (-0.5..0.5), so BoxCollider {} matches them at any Transform scale";
+        let mesh_note = "StaticMesh.mesh must be one of these names. The test level's \
+                         (`<name>_cube/0`) are unit cubes (-0.5..0.5), so BoxCollider {} matches \
+                         them at any Transform scale; names with a `<file stem>/` prefix come \
+                         from the scene's extra glTF mesh_libraries (any shape: size their \
+                         BoxCollider yourself)";
         if self.live.is_none() {
             let mut cat = lg_command::catalog::catalog(&self.offline.world)?;
             cat["mode"] = json!("offline");
@@ -548,6 +551,7 @@ impl McpServer {
             "can_undo": self.offline.history.can_undo(),
             "scene_folders": self.config.scene_paths.allowed(),
             "meshes": self.meshes.as_ref().map(MeshLibrary::names),
+            "mesh_libraries": self.meshes.as_ref().map(lg_game::level::libraries_json),
             "note": format!(
                 "No live app connected: tools edit an in-memory world; use save_scene/load_scene \
                  for files. To edit a running game, start an app with the remote endpoint (e.g. \
@@ -636,6 +640,13 @@ impl McpServer {
             .map_err(|e| ToolError::new("io_error", format!("{path}: {e}")))?;
         let scene = Scene::from_json(&text)?;
         let count = scene.entities.len();
+        // Offline, the scene's extra glTF mesh libraries define which StaticMesh names are
+        // valid: load their mesh names (geometry only, no textures) like the client would.
+        // A library missing on this machine is listed in `status` as not loaded; its
+        // entities still load (they would not be drawn).
+        if self.live.is_none() && !scene.mesh_libraries.is_empty() {
+            self.meshes = load_mesh_library(&self.config.scene_paths, &scene.mesh_libraries);
+        }
         let import = json!({"op": "import_scene", "scene": scene, "keep_ids": keep_ids});
         if replace {
             if self.live.is_some() {
@@ -682,9 +693,10 @@ fn fill_mesh_examples(catalog: &mut Value) {
     }
 }
 
-/// The mesh library scene levels use: the default test level, from the project root or
-/// (when the server runs elsewhere) from this source tree.
-fn load_mesh_library(paths: &ScenePaths) -> Option<MeshLibrary> {
+/// The meshes scene levels use: the default test level, from the project root or (when
+/// the server runs elsewhere) from this source tree, plus the extra glTF `libraries` of a
+/// scene (prefixed names, see `lg_game::MeshLibrary`).
+fn load_mesh_library(paths: &ScenePaths, libraries: &[String]) -> Option<MeshLibrary> {
     let rel = Path::new(lg_game::level::DEFAULT_LEVEL);
     let candidates = [
         paths.root().join(rel),
@@ -694,7 +706,11 @@ fn load_mesh_library(paths: &ScenePaths) -> Option<MeshLibrary> {
     ];
     let file = candidates.iter().find(|p| p.exists())?;
     match lg_assets::load_gltf(file) {
-        Ok(scene) => Some(MeshLibrary::from_scene(&scene)),
+        Ok(mut scene) => {
+            let mut library = MeshLibrary::from_scene(&scene);
+            lg_game::load_mesh_libraries(&mut scene, &mut library, libraries, paths);
+            Some(library)
+        }
         Err(e) => {
             log::warn!("cannot read the mesh library {}: {e:#}", file.display());
             None

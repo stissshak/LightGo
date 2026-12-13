@@ -15,7 +15,7 @@
 //!               ground.rgb
 //!               ambient_sky.rgb
 //!               ambient_ground.rgb
-//!               info: uvec4(light count, frame counter, sun index or ~0, 0)
+//!               info: uvec4(light count, frame counter, sun index or ~0, shadow samples)
 //! offset 96   GpuLight[MAX_LIGHTS] (64 bytes each, four vec4s)
 //!               position.xyz  + kind (w: 0 directional, 1 point, 2 spot)
 //!               direction.xyz + range (w, meters)
@@ -108,7 +108,15 @@ pub struct Environment {
     pub ambient_ground_color: Vec3,
     pub ambient_intensity: f32,
     pub exposure: f32,
+    /// Shadow rays per light per pixel (1..=8) for soft shadows. Lights without a size,
+    /// and lights that barely reach a pixel, always use one.
+    pub shadow_samples: u32,
 }
+
+/// Default of [`Environment::shadow_samples`].
+pub const DEFAULT_SHADOW_SAMPLES: u32 = 4;
+/// Largest [`Environment::shadow_samples`].
+pub const MAX_SHADOW_SAMPLES: u32 = 8;
 
 impl Default for Environment {
     fn default() -> Self {
@@ -120,6 +128,7 @@ impl Default for Environment {
             ambient_ground_color: Vec3::new(0.14, 0.13, 0.11),
             ambient_intensity: 1.0,
             exposure: 0.6,
+            shadow_samples: DEFAULT_SHADOW_SAMPLES,
         }
     }
 }
@@ -144,7 +153,7 @@ pub struct GpuLightingHeader {
     pub ambient_sky: [f32; 4],
     pub ambient_ground: [f32; 4],
     /// x: light count, y: frame counter (noise seed), z: index of the light drawn as the
-    /// sun disk (`u32::MAX`: none), w: unused.
+    /// sun disk (`u32::MAX`: none), w: shadow samples per light (1..=8).
     pub info: [u32; 4],
 }
 
@@ -239,7 +248,12 @@ impl LightingState {
             ground: env.ground_color.extend(0.0).to_array(),
             ambient_sky: env.ambient_sky_color.extend(0.0).to_array(),
             ambient_ground: env.ambient_ground_color.extend(0.0).to_array(),
-            info: [out.len() as u32, frame, sun, 0],
+            info: [
+                out.len() as u32,
+                frame,
+                sun,
+                env.shadow_samples.clamp(1, MAX_SHADOW_SAMPLES),
+            ],
         }
     }
 }
@@ -315,7 +329,7 @@ mod tests {
         let mut out = Vec::new();
         // Before any set_lighting: the default sun, drawn as the sky's sun disk.
         let header = state.encode(3, &mut out);
-        assert_eq!(header.info, [1, 3, 0, 0]);
+        assert_eq!(header.info, [1, 3, 0, DEFAULT_SHADOW_SAMPLES]);
         assert_eq!(header.zenith[3], 0.6, "exposure in zenith.w");
 
         let point = Light {
@@ -331,5 +345,14 @@ mod tests {
         assert_eq!(header.info[2], 5, "first directional light");
         state.set(&[point], &Environment::default());
         assert_eq!(state.encode(0, &mut out).info[2], u32::MAX, "no sun disk");
+        // Shadow samples are clamped to 1..=8.
+        for (asked, used) in [(0, 1), (3, 3), (50, 8)] {
+            let env = Environment {
+                shadow_samples: asked,
+                ..Environment::default()
+            };
+            state.set(&[point], &env);
+            assert_eq!(state.encode(0, &mut out).info[3], used);
+        }
     }
 }

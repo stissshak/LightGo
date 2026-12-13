@@ -10,7 +10,8 @@ license.workspace = true
 lg_core.workspace = true
 lg_platform.workspace = true
 lg_math.workspace = true
-lg_assets.workspace = true
+# `decode`: the renderer is where material images get decoded (the server never does).
+lg_assets = { workspace = true, features = ["decode"] }
 ash.workspace = true
 ash-window.workspace = true
 raw-window-handle.workspace = true

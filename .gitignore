@@ -5,3 +5,7 @@
 *.swp
 /.claude/worktrees/
 /scenes/llm_test.json
+# Downloaded sample models (scripts/fetch_sample_assets.*): never committed, except the
+# license/attribution file.
+/assets/external/*
+!/assets/external/LICENSES.md

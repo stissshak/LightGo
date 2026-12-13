@@ -58,8 +58,9 @@ pub use client_combat::{ClientCombat, ClientCombatStats, ExplosionView, Projecti
 pub use combat::{Combat, CombatStats, Fighter};
 pub use hud::{CombatHud, DamageTaken, HitMarker, KillFeedEntry};
 pub use level::{
-    DEFAULT_SUN_NAME, LoadedLevel, MeshLibrary, add_default_sun, collision_from_scene,
-    ensure_default_lighting, is_scene_path, level_path, load_level, spawn_gltf_nodes, spawn_level,
+    DEFAULT_SUN_NAME, LibraryInfo, LoadedLevel, MeshLibrary, add_default_sun, collision_from_scene,
+    ensure_default_lighting, is_scene_path, level_path, load_level, load_level_with,
+    load_mesh_libraries, project_root, spawn_gltf_nodes, spawn_level,
 };
 pub use server::{GameServer, PlayerReport};
 pub use spawn::{respawn_point, spawn_point};

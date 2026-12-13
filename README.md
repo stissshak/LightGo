@@ -77,6 +77,14 @@ ambient light and exposure. A demo at dusk with 20 lights:
 `cargo run --release -p client` with `LIGHTGO_LEVEL=scenes/lights_demo.json` (or open it in
 the editor). Units and shading: `docs/learn/12-lights.md`.
 
+Materials: glTF metal/rough PBR with textures (base color, metal/rough, normal, occlusion,
+emissive, alpha mask), GGX shading, ray cone texture LOD, bindless textures
+(`docs/learn/13-pbr-materials.md`). Sample models: `sh scripts/fetch_sample_assets.sh`
+(Windows: `scripts\fetch_sample_assets.ps1`) downloads four Khronos glTF samples into
+`assets/external/` (licenses: `assets/external/LICENSES.md`), then
+`LIGHTGO_LEVEL=scenes/pbr_demo.json cargo run --release -p client`. The editor's Assets tab
+can "Import glTF…" while running.
+
 ## LLM interface (MCP)
 
 `lightgo-mcp` is an [MCP](https://modelcontextprotocol.io) server: it lets an LLM client

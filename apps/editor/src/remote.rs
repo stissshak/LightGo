@@ -76,6 +76,10 @@ impl RemoteHost for EditorHooks {
         m.insert("unsaved_changes".into(), json!(self.dirty));
         m.insert("meshes".into(), json!(self.library.names()));
         m.insert(
+            "mesh_libraries".into(),
+            lg_game::level::libraries_json(&self.library),
+        );
+        m.insert(
             "note".into(),
             json!(
                 "editor: a human edits this scene too, with the same undo stack; play mode \

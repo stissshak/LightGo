@@ -33,7 +33,7 @@ or any crate whose `unsafe` code changed.
 | `crates/lg_reflect`, `lg_reflect_derive` | `#[derive(Reflect)]`, `Value`, JSON Schema, `TypeRegistry` | no |
 | `crates/lg_command` | Command API: ids/names, commands, undo `History`, scene files, schemas, type catalog | no |
 | `crates/lg_engine` | `App` + fixed 64 Hz loop, deterministic movement, combat, level components, lights (`lights.rs`: entities + `Environment`), `sim_math` | no |
-| `crates/lg_assets` | glTF loading into CPU data | no |
+| `crates/lg_assets` | glTF loading into CPU data: meshes (UVs, MikkTSpace tangents), PBR materials, images kept encoded (`decode` feature: renderer only) | no |
 | `crates/lg_net` | UDP transport, snapshots, prediction, interpolation | no |
 | `crates/lg_game` | game rules shared by server and client: level loading, spawns, combat, server/client loops, bots | no |
 | `crates/lg_remote` | loopback TCP endpoint so tools drive a running app | no |
@@ -42,7 +42,8 @@ or any crate whose `unsafe` code changed.
 | `apps/client` | game client (offline, `--connect`, `--remote`) | yes |
 | `apps/server` | headless dedicated server; `examples/bot_client.rs` | no |
 | `apps/mcp` | `lightgo-mcp`, MCP server for LLMs (tools, resources, prompts) | no |
-| `apps/levelgen` | writes `assets/levels/test_level.glb` | no |
+| `apps/levelgen` | writes `assets/levels/test_level.glb` (with procedural PBR textures; `committed_level_is_up_to_date` checks it) | no |
+| `scripts/` | `fetch_sample_assets.{sh,ps1}`: Khronos sample models into git-ignored `assets/external/` (licenses in `assets/external/LICENSES.md`) | |
 | `apps/editor` | egui level editor (in development) | yes |
 | `shaders/` | GLSL compiled to SPIR-V by `crates/lg_render/build.rs` | |
 | `docs/learn/` | explainer per milestone; `docs/llm/`: docs for LLMs operating the engine | |
@@ -134,6 +135,13 @@ Background: `docs/learn/07-weapons-and-lag-compensation.md`.
   and add tests to `apps/mcp/tests/mcp.rs` (in-process JSON-RPC; live tests use the demo
   host). If tool behavior or numbers change, update `docs/llm/mcp-guide.md` /
   `level-conventions.md`; `apps/mcp/tests/guide.rs` runs the guide's recipes verbatim.
+
+**Materials and textures** (`docs/learn/13-pbr-materials.md`): GPU structs must match the
+shader byte for byte (`GpuMaterial` 96 B, `GpuMeshInfo` 32 B, `GpuInstanceData` 64 B, size
+tests in `scene.rs`/`dynamic.rs`); the BRDF and ray cone LOD have CPU copies with tests in
+`crates/lg_render/src/pbr.rs`: change both together. Never enable `lg_assets/decode` from a
+crate the server links (`apps/server/tests/headless_deps.rs` checks `cargo tree`).
+Extra glTF files for a scene go in its `mesh_libraries` (names `<stem>/<mesh>/<prim>`).
 
 **Add a shader:** put `name.<stage>` (`.comp`, `.vert`, `.frag`, `.rgen`, ...) in
 `shaders/`; `crates/lg_render/build.rs` compiles every stage file with `glslc

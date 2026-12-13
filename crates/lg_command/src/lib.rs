@@ -80,4 +80,4 @@ pub use event::ChangeEvent;
 pub use exec::{execute, execute_with_events};
 pub use history::History;
 pub use identity::{EntityId, Name};
-pub use scene::{Scene, SceneEntity, ScenePaths, load_scene, save_scene};
+pub use scene::{MeshLibraries, Scene, SceneEntity, ScenePaths, load_scene, save_scene};

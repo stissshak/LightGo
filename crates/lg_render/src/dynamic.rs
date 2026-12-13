@@ -29,9 +29,9 @@
 
 use anyhow::Result;
 use ash::vk;
-use lg_math::{Transform, Vec4};
+use lg_math::{Transform, Vec3, Vec4};
 
-use crate::scene::{GpuMaterial, GpuMesh, GpuMeshInfo};
+use crate::scene::{GpuMaterial, GpuMesh, GpuMeshInfo, MaterialTable};
 use crate::vulkan::accel::FrameTlas;
 use crate::vulkan::device::Device;
 use crate::vulkan::memory::{Buffer, GpuAllocator, MemoryLocation};
@@ -43,17 +43,36 @@ use crate::vulkan::memory::{Buffer, GpuAllocator, MemoryLocation};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MeshHandle(pub(crate) u32);
 
-/// Surface parameters of a dynamic mesh. Only a base color for now, like level materials.
+/// Surface parameters of a dynamic mesh: an untextured glTF-style PBR material.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MaterialDesc {
     /// Linear RGBA (not sRGB: `0.5` is half the light, not "middle grey on screen").
     pub base_color: Vec4,
+    /// 0 = dielectric, 1 = metal.
+    pub metallic: f32,
+    /// 0 = mirror, 1 = fully rough.
+    pub roughness: f32,
+    /// Emitted light, linear RGB (0 = none). Not a light source: it only makes the
+    /// surface itself bright (rocket glow, muzzle flash).
+    pub emissive: Vec3,
 }
 
 impl MaterialDesc {
+    /// A rough, non-metallic material of one color.
     #[must_use]
     pub fn from_color(base_color: Vec4) -> Self {
-        Self { base_color }
+        Self {
+            base_color,
+            metallic: 0.0,
+            roughness: 0.6,
+            emissive: Vec3::ZERO,
+        }
+    }
+
+    fn gpu(&self) -> GpuMaterial {
+        let mut m = GpuMaterial::plain(self.base_color, self.metallic, self.roughness);
+        m.emissive = self.emissive.extend(0.0).to_array();
+        m
     }
 }
 
@@ -70,33 +89,55 @@ pub struct DynamicInstance {
 }
 
 /// Per-instance data as the shader reads it (`struct InstanceData` in `rt_scene.comp`,
-/// binding 4, std430: two vec4 = 32 bytes). One entry per TLAS instance, static ones
+/// binding 4, std430: four vec4 = 64 bytes). One entry per TLAS instance, static ones
 /// included, indexed by `rayQueryGetIntersectionInstanceIdEXT`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuInstanceData {
     /// Multiplies the base color (players' team colors).
     pub tint: [f32; 4],
-    /// `w = 1`: `xyz` replaces the material's base color (a level entity's
-    /// `MaterialOverride`); `w = 0`: no override. A separate field rather than a tint,
-    /// because "make it red" cannot be expressed as a multiplication of an arbitrary
-    /// material color (a black material times anything stays black).
+    /// `xyz` replaces the material's base color *factor* (a level entity's
+    /// `MaterialOverride`), blended by `w`: 1 = fully replaced, 0 = no override. The base
+    /// color texture still multiplies it, so a recolored tiled floor keeps its tiles. A
+    /// separate field rather than a tint, because "make it red" cannot be expressed as a
+    /// multiplication of an arbitrary material color (black times anything stays black).
     pub color_override: [f32; 4],
+    /// x: roughness, y: metallic, replacing the material's (after its texture) when
+    /// `>= 0`; negative = keep the material's. zw: unused.
+    pub surface_override: [f32; 4],
+    /// `w = 1`: `xyz` replaces the material's emission (linear RGB). `w = 0`: keep it.
+    pub emissive_override: [f32; 4],
 }
 
 impl GpuInstanceData {
-    /// Multiply by 1, no override: the material's own color.
+    /// Multiply by 1, no override: the material as it is.
     pub const UNTINTED: Self = Self {
         tint: [1.0; 4],
         color_override: [0.0; 4],
+        surface_override: [-1.0, -1.0, 0.0, 0.0],
+        emissive_override: [0.0; 4],
     };
 
-    /// The material color replaced by `rgb` (alpha ignored).
+    /// The overrides of a level piece (see [`crate::LevelInstance`]).
     #[must_use]
-    pub fn with_override(rgb: Vec4) -> Self {
+    pub fn with_overrides(
+        color: Option<Vec4>,
+        roughness: Option<f32>,
+        metallic: Option<f32>,
+        emissive: Option<Vec3>,
+    ) -> Self {
         Self {
             tint: [1.0; 4],
-            color_override: [rgb.x, rgb.y, rgb.z, 1.0],
+            // Alpha = how much of the override replaces the material's color.
+            color_override: color.map_or([0.0; 4], |c| [c.x, c.y, c.z, c.w.clamp(0.0, 1.0)]),
+            surface_override: [
+                roughness.map_or(-1.0, |r| r.clamp(0.0, 1.0)),
+                metallic.map_or(-1.0, |m| m.clamp(0.0, 1.0)),
+                0.0,
+                0.0,
+            ],
+            emissive_override: emissive
+                .map_or([0.0; 4], |e| e.max(Vec3::ZERO).extend(1.0).to_array()),
         }
     }
 }
@@ -104,9 +145,11 @@ impl GpuInstanceData {
 /// The dynamic meshes registered so far. Index in these lists = `MeshHandle.0`.
 pub struct DynamicMeshes {
     meshes: Vec<GpuMesh>,
-    /// Material index relative to `materials` (offset when the tables are concatenated).
     infos: Vec<GpuMeshInfo>,
+    /// One material per mesh (same index).
     materials: Vec<GpuMaterial>,
+    /// `materials` on the GPU, rebuilt by every `push` (the mesh infos point into it).
+    table: Option<MaterialTable>,
 }
 
 impl DynamicMeshes {
@@ -115,19 +158,34 @@ impl DynamicMeshes {
             meshes: Vec::new(),
             infos: Vec::new(),
             materials: Vec::new(),
+            table: None,
         }
     }
 
-    /// Register an uploaded mesh with its own material; returns its handle.
-    pub fn push(&mut self, mesh: GpuMesh, material: MaterialDesc) -> Result<MeshHandle> {
+    /// Register an uploaded mesh with its own material; returns its handle. Rebuilds the
+    /// material table: only call while the GPU is idle (`add_mesh` waits for it).
+    pub fn push(
+        &mut self,
+        device: &Device,
+        allocator: &GpuAllocator,
+        mesh: GpuMesh,
+        material: MaterialDesc,
+    ) -> Result<MeshHandle> {
         let handle = MeshHandle(u32::try_from(self.meshes.len())?);
-        // One material per dynamic mesh: simplest, and the tables stay tiny.
-        let material_index = u32::try_from(self.materials.len())?;
-        self.materials.push(GpuMaterial {
-            base_color: material.base_color.to_array(),
-        });
-        self.infos.push(mesh.info(material_index));
+        // One material per dynamic mesh: simplest, and the table stays tiny.
+        let mut materials = self.materials.clone();
+        materials.push(material.gpu());
+        let table = MaterialTable::new(device, allocator, "dynamic materials", &materials)?;
         self.meshes.push(mesh);
+        self.materials = materials;
+        // The new table has new addresses: re-point every dynamic mesh at it.
+        self.infos = self
+            .meshes
+            .iter()
+            .enumerate()
+            .map(|(i, m)| m.info(table.address(i)))
+            .collect();
+        self.table = Some(table);
         Ok(handle)
     }
 
@@ -141,10 +199,6 @@ impl DynamicMeshes {
 
     pub fn mesh_infos(&self) -> &[GpuMeshInfo] {
         &self.infos
-    }
-
-    pub fn materials(&self) -> &[GpuMaterial] {
-        &self.materials
     }
 }
 
@@ -226,9 +280,26 @@ mod tests {
 
     #[test]
     fn instance_data_matches_std430() {
-        // vec4 tint + vec4 override: 32 bytes, so `instance_data[id]` strides 32 bytes in
-        // the shader.
-        assert_eq!(size_of::<GpuInstanceData>(), 32);
+        // Four vec4: 64 bytes, so `instance_data[id]` strides 64 bytes in the shader.
+        assert_eq!(size_of::<GpuInstanceData>(), 64);
+    }
+
+    #[test]
+    fn overrides_encode_as_the_shader_expects() {
+        let none = GpuInstanceData::with_overrides(None, None, None, None);
+        assert_eq!(none, GpuInstanceData::UNTINTED);
+        let all = GpuInstanceData::with_overrides(
+            Some(Vec4::new(1.0, 0.0, 0.0, 1.0)),
+            Some(1.5),
+            Some(0.25),
+            Some(Vec3::new(2.0, -1.0, 0.0)),
+        );
+        assert_eq!(all.color_override, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(all.surface_override[..2], [1.0, 0.25], "roughness clamped");
+        assert_eq!(all.emissive_override, [2.0, 0.0, 0.0, 1.0]);
+        // Alpha 0 = keep the material's color (override only roughness, say).
+        let keep = GpuInstanceData::with_overrides(Some(Vec4::ZERO), Some(0.1), None, None);
+        assert_eq!(keep.color_override[3], 0.0);
     }
 
     #[test]

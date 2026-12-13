@@ -241,16 +241,11 @@ mod tests {
         let scene = SceneAsset {
             meshes: vec![MeshAsset {
                 name: "floor".into(),
-                positions: vec![],
-                normals: vec![],
-                indices: vec![],
-                material: None,
                 local_aabb: aabb,
+                ..MeshAsset::default()
             }],
-            materials: vec![MaterialAsset {
-                name: "m".into(),
-                base_color: Vec4::ONE,
-            }],
+            materials: vec![MaterialAsset::from_color("m", Vec4::ONE)],
+            images: Vec::new(),
             nodes: vec![SceneNode {
                 name: "floor".into(),
                 mesh: 0,

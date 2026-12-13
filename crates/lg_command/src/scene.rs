@@ -23,6 +23,13 @@
 //! files without it (all files written before it existed) still load; loading one
 //! leaves the world's resources as they are.
 //!
+//! A scene may also name extra glTF files whose meshes its `StaticMesh`es use, in an
+//! optional `"mesh_libraries": ["assets/models/helmet.glb"]` list (project-relative
+//! paths, checked by the same allowlist as scene files). Mesh names from such a library
+//! are prefixed with the file stem: `"helmet/<glTF mesh name>/<primitive>"`. Which app
+//! loads them (and uploads them to the GPU) is up to the app: the list is carried in the
+//! [`MeshLibraries`] world resource, and an unfiltered export writes it back.
+//!
 //! `version` exists so the format can evolve: a loader refuses versions it does not
 //! know instead of misreading them. Bump it on incompatible changes (and add a migration).
 
@@ -52,7 +59,18 @@ pub struct Scene {
     /// import.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub resources: Map,
+    /// Extra glTF files providing meshes (see the module docs). Optional: older files
+    /// have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mesh_libraries: Vec<String>,
 }
+
+/// World resource: the mesh libraries (project-relative glTF paths) of the loaded scene,
+/// in order. Set by the app that loaded them; [`save_scene`] writes it into the scene's
+/// `mesh_libraries`. Not reflected: changing the list means uploading meshes, which only
+/// the app can do (the editor's "Import glTF" adds to it).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MeshLibraries(pub Vec<String>);
 
 /// One entity of a scene.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,6 +95,7 @@ impl Scene {
             version: SCENE_VERSION,
             entities,
             resources: Map::new(),
+            mesh_libraries: Vec::new(),
         }
     }
 
@@ -124,6 +143,7 @@ impl Scene {
                 .unwrap_or(0),
             entities: Vec::new(),
             resources: Map::new(),
+            mesh_libraries: Vec::new(),
         };
         header.validate()?;
         let scene: Scene =
@@ -296,6 +316,24 @@ impl ScenePaths {
     /// # Errors
     /// `PathNotAllowed` with the reason and the rules, or `Scene` for I/O errors.
     pub fn resolve(&self, path: &str, for_write: bool) -> Result<PathBuf, CommandError> {
+        self.resolve_with(path, for_write, &["json"])
+    }
+
+    /// Like [`ScenePaths::resolve`] for a glTF mesh library (`.glb` / `.gltf`, read only):
+    /// the same folders and rules, another file type.
+    ///
+    /// # Errors
+    /// See [`ScenePaths::resolve`].
+    pub fn resolve_gltf(&self, path: &str) -> Result<PathBuf, CommandError> {
+        self.resolve_with(path, false, &["glb", "gltf"])
+    }
+
+    fn resolve_with(
+        &self,
+        path: &str,
+        for_write: bool,
+        extensions: &[&str],
+    ) -> Result<PathBuf, CommandError> {
         let raw = Path::new(path.trim());
         if path.trim().is_empty() {
             return Err(self.deny(path, "empty path"));
@@ -325,8 +363,13 @@ impl ScenePaths {
         if comps.next().is_none() {
             return Err(self.deny(path, "names a folder, not a file"));
         }
-        if rel.extension().and_then(|e| e.to_str()) != Some("json") {
-            return Err(self.deny(path, "only .json files"));
+        let ext = rel
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        if !ext.as_deref().is_some_and(|e| extensions.contains(&e)) {
+            let list: Vec<String> = extensions.iter().map(|e| format!(".{e}")).collect();
+            return Err(self.deny(path, &format!("only {} files", list.join("/"))));
         }
 
         // Symlink check: canonicalize the allowed folder and the file's parent.

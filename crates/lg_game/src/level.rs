@@ -75,17 +75,36 @@ pub fn collision_from_scene(level: &SceneAsset) -> AabbWorld {
 // The level as entities
 // ---------------------------------------------------------------------------------------
 
-/// The meshes a level may use, by name: the meshes of the loaded glTF file (which the
-/// renderer uploads once). [`StaticMesh`] components name one of them.
+/// The meshes a level may use, by name: the meshes of the loaded glTF file plus those of
+/// the scene's extra *mesh libraries* (which the renderer uploads). [`StaticMesh`]
+/// components name one of them.
 ///
 /// Names are the asset loader's mesh names (`"<glTF mesh name>/<primitive>"`, e.g.
-/// `"crate_cube/0"`). If a file has two meshes with the same name, the later ones get a
-/// `#<index>` suffix so every name is unique.
+/// `"crate_cube/0"`); a library's are prefixed with its file stem
+/// (`"DamagedHelmet/mesh_helmet_LP_13930damagedHelmet/0"`). If two meshes have the same
+/// name, the later ones get a `#<index>` suffix so every name is unique.
 #[derive(Debug, Clone, Default)]
 pub struct MeshLibrary {
-    /// Index = mesh index in the `SceneAsset` (= the renderer's scene mesh index).
+    /// Index = mesh index in the merged `SceneAsset` (= the renderer's scene mesh index).
     names: Vec<String>,
     by_name: HashMap<String, u32>,
+    /// The extra glTF files, in load order (the level file itself is not listed).
+    libraries: Vec<LibraryInfo>,
+}
+
+/// One mesh library (an extra glTF file) of a level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryInfo {
+    /// Project-relative path as written in the scene (`mesh_libraries`).
+    pub path: String,
+    /// Prefix of its mesh names (the file stem, made unique).
+    pub prefix: String,
+    /// How many meshes it added (0 if it failed).
+    pub meshes: usize,
+    /// Why it could not be loaded (missing file, not allowed, invalid glTF). Its meshes
+    /// are then *unavailable*: entities naming them are kept (and saved again) but not
+    /// drawn, so a scene still loads on a machine without the optional asset.
+    pub error: Option<String>,
 }
 
 impl MeshLibrary {
@@ -93,16 +112,56 @@ impl MeshLibrary {
     #[must_use]
     pub fn from_scene(scene: &SceneAsset) -> Self {
         let mut lib = Self::default();
-        for (i, mesh) in scene.meshes.iter().enumerate() {
-            let mut name = mesh.name.clone();
-            if lib.by_name.contains_key(&name) {
+        lib.push_names(scene.meshes.iter().map(|m| m.name.clone()));
+        lib
+    }
+
+    fn push_names(&mut self, names: impl IntoIterator<Item = String>) {
+        for mut name in names {
+            let i = self.names.len();
+            if self.by_name.contains_key(&name) {
                 name = format!("{name}#{i}");
             }
             let index = u32::try_from(i).unwrap_or(u32::MAX);
-            lib.by_name.insert(name.clone(), index);
-            lib.names.push(name);
+            self.by_name.insert(name.clone(), index);
+            self.names.push(name);
         }
-        lib
+    }
+
+    /// Record a library whose meshes were appended (in this order) to the scene, so its
+    /// mesh names are the next indices. `names` are the already prefixed mesh names.
+    pub fn add_library(&mut self, info: LibraryInfo, names: impl IntoIterator<Item = String>) {
+        self.push_names(names);
+        self.libraries.push(info);
+    }
+
+    /// The extra glTF files of the level.
+    #[must_use]
+    pub fn libraries(&self) -> &[LibraryInfo] {
+        &self.libraries
+    }
+
+    /// A unique name prefix for a library file: its stem (`assets/x/Helmet.glb` ->
+    /// `Helmet`), with `_2`, `_3`... if another library already uses it.
+    #[must_use]
+    pub fn prefix_for(&self, path: &str) -> String {
+        let stem = Path::new(path).file_stem().map_or_else(
+            || "library".to_owned(),
+            |s| s.to_string_lossy().into_owned(),
+        );
+        let mut used: HashSet<String> = self.libraries.iter().map(|l| l.prefix.clone()).collect();
+        unique_name(&stem, &mut used)
+    }
+
+    /// Does `name` belong to a library that failed to load (see [`LibraryInfo::error`])?
+    #[must_use]
+    pub fn is_unavailable(&self, name: &str) -> bool {
+        self.libraries.iter().any(|l| {
+            l.error.is_some()
+                && name
+                    .strip_prefix(l.prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
 
     /// All names, in mesh index order.
@@ -131,20 +190,39 @@ impl MeshLibrary {
     pub fn resolve(&self, name: &str) -> Result<u32, String> {
         self.index_of(name).ok_or_else(|| {
             let close = lg_reflect::suggestion_suffix(name, self.names.iter().map(String::as_str));
+            let libs = if self.libraries.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (mesh libraries: {})",
+                    self.libraries
+                        .iter()
+                        .map(|l| match &l.error {
+                            None => format!("{} as \"{}/...\"", l.path, l.prefix),
+                            Some(e) => format!("{} NOT LOADED: {e}", l.path),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
+            };
             format!(
-                "StaticMesh mesh {name:?} is not a loaded mesh{close}; only meshes uploaded \
-                 at startup can be used: {}",
+                "StaticMesh mesh {name:?} is not a loaded mesh{close}; only meshes of the level \
+                 file and its mesh libraries can be used{libs}: {}",
                 self.names.join(", ")
             )
         })
     }
 
-    /// Check that every [`StaticMesh`] in `world` names a loaded mesh.
+    /// Check that every [`StaticMesh`] in `world` names a loaded mesh (or one of a
+    /// library that is unavailable on this machine, see [`LibraryInfo::error`]).
     ///
     /// # Errors
     /// The first bad entity, with its name and the valid mesh names.
     pub fn validate_world(&self, world: &World) -> Result<(), String> {
         for (e, mesh) in world.query_ref::<(Entity, &StaticMesh)>() {
+            if self.is_unavailable(&mesh.mesh) {
+                continue;
+            }
             if let Err(why) = self.resolve(&mesh.mesh) {
                 let who = world
                     .get::<Name>(e)
@@ -156,14 +234,99 @@ impl MeshLibrary {
     }
 }
 
+/// The mesh libraries for a `status` reply (MCP / remote tools): path, name prefix, mesh
+/// count, and the error of those that did not load.
+#[must_use]
+pub fn libraries_json(library: &MeshLibrary) -> serde_json::Value {
+    library
+        .libraries()
+        .iter()
+        .map(|l| {
+            serde_json::json!({
+                "path": l.path,
+                "prefix": format!("{}/", l.prefix),
+                "meshes": l.meshes,
+                "loaded": l.error.is_none(),
+                "error": l.error,
+            })
+        })
+        .collect()
+}
+
+/// The project root: the current directory if it holds `assets/`, else this source tree's
+/// root (so `cargo run` works from anywhere in the repository).
+#[must_use]
+pub fn project_root() -> PathBuf {
+    if Path::new("assets").is_dir() {
+        return PathBuf::from(".");
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Load the mesh libraries `paths` (project-relative, checked by `paths_policy`) and
+/// append their meshes to `meshes` / `library`. A library that cannot be loaded is
+/// recorded with its error and a warning; the others still load.
+pub fn load_mesh_libraries(
+    meshes: &mut SceneAsset,
+    library: &mut MeshLibrary,
+    paths: &[String],
+    paths_policy: &lg_command::ScenePaths,
+) {
+    for path in paths {
+        let prefix = library.prefix_for(path);
+        let loaded = paths_policy
+            .resolve_gltf(path)
+            .map_err(|e| e.to_string())
+            .and_then(|file| lg_assets::load_gltf(&file).map_err(|e| format!("{e:#}")));
+        match loaded {
+            Ok(asset) => {
+                let range = meshes.append_library(asset, &prefix);
+                let names: Vec<String> = meshes.meshes[range.clone()]
+                    .iter()
+                    .map(|m| m.name.clone())
+                    .collect();
+                log::info!(
+                    "mesh library {path}: {} mesh(es) as \"{prefix}/...\"",
+                    range.len()
+                );
+                library.add_library(
+                    LibraryInfo {
+                        path: path.clone(),
+                        prefix,
+                        meshes: range.len(),
+                        error: None,
+                    },
+                    names,
+                );
+            }
+            Err(error) => {
+                log::warn!(
+                    "mesh library {path} not loaded: {error}. Entities using its meshes are \
+                     kept but not drawn (run scripts/fetch_sample_assets for the sample models)"
+                );
+                library.add_library(
+                    LibraryInfo {
+                        path: path.clone(),
+                        prefix,
+                        meshes: 0,
+                        error: Some(error),
+                    },
+                    [],
+                );
+            }
+        }
+    }
+}
+
 /// A level ready to be spawned: the mesh library (the glTF file the renderer uploads)
 /// and, for scene-file levels, the entities to spawn.
 #[derive(Debug, Clone)]
 pub struct LoadedLevel {
     /// The file the level came from (`.glb`/`.gltf` or a `.json` scene).
     pub path: PathBuf,
-    /// The glTF file whose meshes are uploaded. For a glTF level that is the level itself;
-    /// for a scene file it is the default level ([`DEFAULT_LEVEL`]), used as a library.
+    /// The meshes to upload. For a glTF level that is the level itself; for a scene file
+    /// it is the default level ([`DEFAULT_LEVEL`]), used as a library, followed by the
+    /// meshes of the scene's `mesh_libraries` (names prefixed, see [`MeshLibrary`]).
     pub meshes: SceneAsset,
     pub library: MeshLibrary,
     /// `Some` for a scene-file level: spawn these instead of the glTF nodes.
@@ -207,6 +370,19 @@ pub fn is_scene_path(path: &Path) -> bool {
 /// # Errors
 /// If a file cannot be read or parsed.
 pub fn load_level(path: &Path) -> anyhow::Result<LoadedLevel> {
+    load_level_with(path, &lg_command::ScenePaths::new(project_root()))
+}
+
+/// [`load_level`] with an explicit file policy for the scene's `mesh_libraries` (project
+/// root and allowed folders).
+///
+/// # Errors
+/// If the level file or the default mesh library cannot be read or parsed. A missing
+/// *extra* mesh library is not an error (see [`LibraryInfo::error`]).
+pub fn load_level_with(
+    path: &Path,
+    paths_policy: &lg_command::ScenePaths,
+) -> anyhow::Result<LoadedLevel> {
     use anyhow::Context;
     if !is_scene_path(path) {
         let meshes = lg_assets::load_gltf(path)
@@ -218,16 +394,23 @@ pub fn load_level(path: &Path) -> anyhow::Result<LoadedLevel> {
     let scene = lg_command::Scene::from_json(&text)
         .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
     let library_path = resolve_from_root(PathBuf::from(DEFAULT_LEVEL));
-    let meshes = lg_assets::load_gltf(&library_path).with_context(|| {
+    let mut meshes = lg_assets::load_gltf(&library_path).with_context(|| {
         format!(
             "failed to load the mesh library {} for scene level {}",
             library_path.display(),
             path.display()
         )
     })?;
+    let mut library = MeshLibrary::from_scene(&meshes);
+    load_mesh_libraries(
+        &mut meshes,
+        &mut library,
+        &scene.mesh_libraries,
+        paths_policy,
+    );
     Ok(LoadedLevel {
         path: path.to_owned(),
-        library: MeshLibrary::from_scene(&meshes),
+        library,
         meshes,
         scene: Some(scene),
     })
@@ -252,6 +435,8 @@ pub fn spawn_level(world: &mut World, level: &LoadedLevel) -> anyhow::Result<usi
         let sun = ensure_default_lighting(world);
         return Ok(n + usize::from(sun.is_some()));
     };
+    // Remember the scene's libraries (missing ones too), so saving writes them back.
+    world.insert_resource(lg_command::MeshLibraries(scene.mesh_libraries.clone()));
     let mut scene = scene.clone();
     // Part of the scene being loaded (not spawned afterwards), so it gets an id like
     // every other scene entity and a later save writes it out.
@@ -279,6 +464,17 @@ pub fn spawn_level(world: &mut World, level: &LoadedLevel) -> anyhow::Result<usi
         let Ok(mesh) = <StaticMesh as lg_reflect::Reflect>::from_value(mesh) else {
             continue;
         };
+        if level.library.is_unavailable(&mesh.mesh) {
+            log::warn!(
+                "{}: entity {} ({}) uses mesh {:?} of a mesh library that is not loaded: \
+                 kept, not drawn",
+                level.path.display(),
+                e.id,
+                e.name.as_deref().unwrap_or("unnamed"),
+                mesh.mesh
+            );
+            continue;
+        }
         level.library.resolve(&mesh.mesh).map_err(|why| {
             anyhow::anyhow!(
                 "{}: entity {} ({}): {why}",
@@ -656,6 +852,7 @@ mod tests {
             ambient_ground_color: Vec3::new(0.02, 0.016, 0.012),
             ambient_intensity: 1.0,
             exposure: 1.0,
+            ..Environment::default()
         });
         // Evening sun: about 8 degrees above the horizon, from the west-south-west,
         // orange, dim, with a larger disk for visibly soft shadows.
@@ -887,5 +1084,240 @@ mod tests {
         // Saving it again gives the same scene (lights and resources round-trip).
         let again = save_scene(&mut w, &EntityFilter::default()).unwrap();
         assert_eq!(again, level.scene.unwrap());
+    }
+
+    // ---- the PBR demo scene (scenes/pbr_demo.json) ------------------------------------
+
+    /// Path of the committed PBR demo scene, relative to the workspace root.
+    const PBR_DEMO: &str = "scenes/pbr_demo.json";
+
+    /// The sample models it uses (downloaded by scripts/fetch_sample_assets.*).
+    const PBR_DEMO_LIBRARIES: [&str; 4] = [
+        "assets/external/DamagedHelmet/glTF-Binary/DamagedHelmet.glb",
+        "assets/external/MetalRoughSpheres/glTF-Binary/MetalRoughSpheres.glb",
+        "assets/external/AlphaBlendModeTest/glTF-Binary/AlphaBlendModeTest.glb",
+        "assets/external/FlightHelmet/glTF/FlightHelmet.gltf",
+    ];
+
+    /// The demo: the textured test level in daylight, and in front of the spawn point
+    /// four Khronos sample models placed by entities (library meshes are in their own
+    /// local space, so each entity applies what the file's node transform did).
+    fn pbr_demo_scene() -> lg_command::Scene {
+        use lg_math::{Quat, Vec3};
+        let mut w = world();
+        spawn_gltf_nodes(&mut w, &test_level());
+        ensure_default_lighting(&mut w);
+        // glTF files are Y-up already, but these two models were exported with a node
+        // rotating them upright (+90° and -90° about X).
+        let x_up = Quat::from_xyzw(
+            core::f32::consts::FRAC_1_SQRT_2,
+            0.0,
+            0.0,
+            core::f32::consts::FRAC_1_SQRT_2,
+        );
+        let x_down = x_up.conjugate();
+        let mut place = |name: &str, mesh: &str, translation: Vec3, rotation: Quat, scale: f32| {
+            w.spawn((
+                Name(name.into()),
+                Transform {
+                    translation,
+                    rotation,
+                    scale: Vec3::splat(scale),
+                },
+                StaticMesh { mesh: mesh.into() },
+            ));
+        };
+        place(
+            "damaged_helmet",
+            "DamagedHelmet/mesh_helmet_LP_13930damagedHelmet/0",
+            Vec3::new(0.0, 1.55, -3.0),
+            x_up,
+            0.45,
+        );
+        for (i, mesh) in [
+            "Spheres",
+            "Spheres.001",
+            "Spheres.002",
+            "Spheres.003",
+            "Spheres.004",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            place(
+                &format!("metal_rough_spheres_{i}"),
+                &format!("MetalRoughSpheres/{mesh}/0"),
+                Vec3::new(0.0, 2.9, -10.0),
+                x_down,
+                0.45,
+            );
+        }
+        for (name, x) in [
+            ("TestOpaque", -3.0),
+            ("TestBlend", -1.5),
+            ("TestCutoff25", 0.0),
+            ("TestCutoffDefault", 1.5),
+            ("TestCutoff75", 3.0),
+        ] {
+            place(
+                &format!("alpha_{name}"),
+                &format!("AlphaBlendModeTest/{name}Mesh/0"),
+                Vec3::new(-5.5 + 0.6 * x, 0.0, -6.0),
+                Quat::IDENTITY,
+                0.6,
+            );
+        }
+        for mesh in [
+            "Hose_low",
+            "RubberWood_low",
+            "GlassPlastic_low",
+            "MetalParts_low",
+            "LeatherParts_low",
+            "Lenses_low",
+        ] {
+            place(
+                &format!("flight_helmet_{mesh}"),
+                &format!("FlightHelmet/{mesh}/0"),
+                Vec3::new(3.2, 0.0, -4.5),
+                Quat::IDENTITY,
+                3.0,
+            );
+        }
+        // A chrome and a gold override on two crates: MaterialOverride's PBR fields.
+        for (name, color, roughness) in [
+            ("crate_a", lg_math::Vec4::new(0.95, 0.95, 0.95, 1.0), 0.15),
+            ("crate_b", lg_math::Vec4::new(1.0, 0.78, 0.34, 1.0), 0.3),
+        ] {
+            let e = lg_command::identity::find_by_name(&w, name)[0];
+            w.insert(
+                e,
+                MaterialOverride {
+                    base_color: color,
+                    roughness: Some(roughness),
+                    metallic: Some(1.0),
+                    emissive: None,
+                },
+            );
+        }
+        let mut scene = save_scene(&mut w, &EntityFilter::default()).unwrap();
+        scene.mesh_libraries = PBR_DEMO_LIBRARIES.map(str::to_owned).to_vec();
+        scene
+    }
+
+    /// Rewrite `scenes/pbr_demo.json`:
+    /// `cargo test -p lg_game -- --ignored write_pbr_demo_scene`.
+    #[test]
+    #[ignore = "writes scenes/pbr_demo.json"]
+    fn write_pbr_demo_scene() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(PBR_DEMO);
+        std::fs::write(&path, pbr_demo_scene().to_json() + "\n").unwrap();
+    }
+
+    /// The committed demo is what the generator writes.
+    #[test]
+    fn pbr_demo_scene_is_up_to_date() {
+        let text = std::fs::read_to_string(resolve_from_root(PathBuf::from(PBR_DEMO))).unwrap();
+        assert_eq!(
+            lg_command::Scene::from_json(&text).unwrap(),
+            pbr_demo_scene(),
+            "scenes/pbr_demo.json is stale: cargo test -p lg_game -- --ignored write_pbr_demo_scene"
+        );
+    }
+
+    /// Without the downloaded sample models (here: a project root that has none), the
+    /// demo still loads: the libraries are listed as not loaded, their entities are kept
+    /// (and saved again, with the library list) but not drawable.
+    #[test]
+    fn pbr_demo_loads_without_external_assets() {
+        let empty_root = std::env::temp_dir().join(format!("lg_no_assets_{}", std::process::id()));
+        std::fs::create_dir_all(empty_root.join("assets")).unwrap();
+        let policy = lg_command::ScenePaths::new(&empty_root);
+        let path = resolve_from_root(PathBuf::from(PBR_DEMO));
+        let level = load_level_with(&path, &policy).unwrap();
+        std::fs::remove_dir_all(&empty_root).ok();
+        assert_eq!(level.library.libraries().len(), 4);
+        assert!(level.library.libraries().iter().all(|l| l.error.is_some()));
+        assert_eq!(level.meshes.meshes.len(), test_level().meshes.len());
+        assert!(
+            level
+                .library
+                .is_unavailable("DamagedHelmet/mesh_helmet_LP_13930damagedHelmet/0")
+        );
+        assert!(!level.library.is_unavailable("DamagedHelmetX/a/0"));
+        let mut w = world();
+        let n = spawn_level(&mut w, &level).unwrap();
+        assert_eq!(n, level.scene.as_ref().unwrap().entities.len());
+        // Edits keep validating (unavailable meshes are tolerated, unknown ones are not).
+        assert_eq!(level.library.validate_world(&w), Ok(()));
+        let err = level.library.resolve("teapot").unwrap_err();
+        assert!(err.contains("NOT LOADED"), "{err}");
+        // Saving keeps the library list and the entities.
+        let again = save_scene(&mut w, &EntityFilter::default()).unwrap();
+        assert_eq!(
+            again.mesh_libraries,
+            PBR_DEMO_LIBRARIES.map(str::to_owned).to_vec()
+        );
+        assert_eq!(again, level.scene.unwrap());
+    }
+
+    /// Mesh libraries: names prefixed by the file stem, indices after the level's,
+    /// round trip through a scene file, and a clear error that lists library meshes.
+    #[test]
+    fn scene_with_mesh_libraries_round_trips() {
+        // Use the test level itself as an extra library (it is always there).
+        let mut w = world();
+        spawn_gltf_nodes(&mut w, &test_level());
+        run(
+            &mut w,
+            r#"{"op": "spawn", "name": "Copy", "components": {"Transform": {}, "StaticMesh": {"mesh": "test_level/crate_cube/0"}}}"#,
+        );
+        let mut scene = save_scene(&mut w, &EntityFilter::default()).unwrap();
+        scene.mesh_libraries = vec![DEFAULT_LEVEL.to_owned()];
+        let json = scene.to_json();
+        assert!(json.contains(r#""mesh_libraries": ["#), "{json}");
+        let path = std::env::temp_dir().join(format!("lg_game_libs_{}.json", std::process::id()));
+        std::fs::write(&path, &json).unwrap();
+        let level = load_level(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let base = test_level().meshes.len();
+        assert_eq!(level.meshes.meshes.len(), 2 * base);
+        assert_eq!(
+            level.library.index_of("test_level/crate_cube/0"),
+            Some(base as u32 + 6)
+        );
+        assert_eq!(level.library.libraries()[0].prefix, "test_level");
+        assert_eq!(level.library.libraries()[0].meshes, base);
+        let mut loaded = world();
+        spawn_level(&mut loaded, &level).unwrap();
+        let again = save_scene(&mut loaded, &EntityFilter::default()).unwrap();
+        assert_eq!(again.mesh_libraries, vec![DEFAULT_LEVEL.to_owned()]);
+        // Errors list library meshes too.
+        let err = level.library.resolve("test_level/crate").unwrap_err();
+        assert!(err.contains("test_level/crate_cube/0"), "{err}");
+        assert!(err.contains("as \"test_level/...\""), "{err}");
+        // A second library with the same stem gets a unique prefix.
+        assert_eq!(level.library.prefix_for("x/test_level.glb"), "test_level_2");
+        // Paths outside the allowed folders are refused, not loaded.
+        let mut meshes = test_level();
+        let mut lib = MeshLibrary::from_scene(&meshes);
+        load_mesh_libraries(
+            &mut meshes,
+            &mut lib,
+            &[
+                "../secret.glb".to_owned(),
+                "scenes/lights_demo.json".to_owned(),
+            ],
+            &lg_command::ScenePaths::new(project_root()),
+        );
+        let errors: Vec<&str> = lib
+            .libraries()
+            .iter()
+            .filter_map(|l| l.error.as_deref())
+            .collect();
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].contains("`..` is not allowed"), "{errors:?}");
+        assert!(errors[1].contains("only .glb/.gltf files"), "{errors:?}");
     }
 }

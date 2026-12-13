@@ -13,13 +13,22 @@
 //! - **meshes**: one [`MeshAsset`] per glTF *primitive* (a glTF mesh is a list of
 //!   primitives, each with its own material; flattening keeps "one mesh = one material =
 //!   one BLAS" simple for the renderer);
-//! - **materials**: base color factor only, for now;
+//! - **materials**: the full glTF metal/rough PBR material ([`MaterialAsset`]: factors,
+//!   texture slots, alpha mode), see [`material`];
+//! - **images**: the *encoded* bytes (PNG/JPEG) or file path of every image
+//!   ([`ImageAsset`]). Decoding to RGBA8 ([`ImageAsset::decode`]) is behind the `decode`
+//!   feature and only happens when a renderer asks: the dedicated server loads the same
+//!   level file and must not pay for (or even link) image decoders;
+//! - **vertex attributes**: positions, normals, `TEXCOORD_0` and tangents (from the file,
+//!   or generated with MikkTSpace when a normal-mapped mesh has none, see [`tangents`]);
 //! - **nodes**: one [`SceneNode`] per (node, primitive) of the default scene, with the
 //!   node's *world* transform (parents already multiplied in) and world-space AABB.
 //!
 //! [`primitives`] generates simple meshes in code (the stand-in player model).
 //!
-//! Ignored for now: textures, UVs, cameras, lights, skins, animations, morph targets.
+//! Ignored for now: cameras, lights, skins, animations, morph targets, texture
+//! coordinate sets other than 0, sampler wrap/filter modes (everything repeats, with
+//! trilinear filtering), `KHR_texture_transform`. See `docs/learn/13-pbr-materials.md`.
 //!
 //! ```no_run
 //! let level = lg_assets::load_gltf("assets/levels/test_level.glb")?;
@@ -29,12 +38,18 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 
+pub mod image;
+pub mod material;
 pub mod primitives;
+pub mod tangents;
 
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use lg_math::{Mat4, Vec3, Vec4};
+use lg_math::{Mat4, Vec2, Vec3, Vec4};
+
+pub use image::{DecodedImage, ImageAsset, ImageSource};
+pub use material::{AlphaMode, MaterialAsset, TextureRef};
 
 /// An axis-aligned bounding box: the smallest box, aligned with the X/Y/Z axes, that
 /// contains something. Cheap to test against (collision broad phase, culling).
@@ -42,6 +57,13 @@ use lg_math::{Mat4, Vec3, Vec4};
 pub struct Aabb {
     pub min: Vec3,
     pub max: Vec3,
+}
+
+impl Default for Aabb {
+    /// [`Aabb::EMPTY`].
+    fn default() -> Self {
+        Self::EMPTY
+    }
 }
 
 impl Aabb {
@@ -101,26 +123,27 @@ impl Aabb {
 }
 
 /// Triangle geometry of one glTF primitive, in the mesh's local space.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct MeshAsset {
     pub name: String,
     pub positions: Vec<Vec3>,
     /// Same length as `positions`. Generated (flat, per face) when the file has none.
     pub normals: Vec<Vec3>,
+    /// Texture coordinates (`TEXCOORD_0`): empty (no UVs) or one per position. glTF's UV
+    /// origin is the *top-left* of the image (v grows downward), the same as Vulkan's, so
+    /// no flip is needed anywhere.
+    pub uvs: Vec<Vec2>,
+    /// Tangents: empty or one per position. `xyz` is the unit direction in which `u`
+    /// grows along the surface, `w` (+1 or -1) the handedness: the bitangent (direction of
+    /// growing `v`) is `cross(normal, tangent.xyz) * w`. Normal maps are stored in this
+    /// tangent space; see [`tangents`] for where they come from.
+    pub tangents: Vec<Vec4>,
     /// Three per triangle, counter-clockwise when seen from the front (glTF convention).
     pub indices: Vec<u32>,
     /// Index into [`SceneAsset::materials`]; `None` = the glTF default material.
     pub material: Option<usize>,
     /// Bounds of `positions`.
     pub local_aabb: Aabb,
-}
-
-/// Surface parameters. Only the base color factor for now (no textures).
-#[derive(Debug, Clone, PartialEq)]
-pub struct MaterialAsset {
-    pub name: String,
-    /// Linear RGBA (glTF stores factors in linear space, not sRGB).
-    pub base_color: Vec4,
 }
 
 /// One placed mesh: "draw `mesh` at `transform`".
@@ -140,6 +163,8 @@ pub struct SceneNode {
 pub struct SceneAsset {
     pub meshes: Vec<MeshAsset>,
     pub materials: Vec<MaterialAsset>,
+    /// Images referenced by the materials' [`TextureRef`]s, still encoded.
+    pub images: Vec<ImageAsset>,
     pub nodes: Vec<SceneNode>,
 }
 
@@ -148,6 +173,33 @@ impl SceneAsset {
     #[must_use]
     pub fn bounds(&self) -> Aabb {
         Aabb::from_points(self.nodes.iter().flat_map(|n| [n.aabb.min, n.aabb.max]))
+    }
+
+    /// Append the meshes, materials and images of `other` (a second glTF file used as a
+    /// *mesh library*), with every mesh name prefixed by `prefix/`. Indices inside
+    /// `other` (mesh -> material, material -> image) are shifted to stay valid. Returns
+    /// the range of the appended mesh indices.
+    ///
+    /// `other`'s *nodes* are not appended: a library provides meshes, and the level places
+    /// them with its own entities (each mesh in its local space; a node transform inside
+    /// the library file, e.g. a Z-up to Y-up rotation, is not applied).
+    pub fn append_library(&mut self, other: SceneAsset, prefix: &str) -> std::ops::Range<usize> {
+        let (mesh_base, material_base, image_base) =
+            (self.meshes.len(), self.materials.len(), self.images.len());
+        self.images.extend(other.images);
+        self.materials
+            .extend(other.materials.into_iter().map(|mut m| {
+                for slot in m.textures_mut() {
+                    slot.image += image_base;
+                }
+                m
+            }));
+        self.meshes.extend(other.meshes.into_iter().map(|mut mesh| {
+            mesh.name = format!("{prefix}/{}", mesh.name);
+            mesh.material = mesh.material.map(|i| i + material_base);
+            mesh
+        }));
+        mesh_base..self.meshes.len()
     }
 }
 
@@ -172,17 +224,9 @@ pub fn load_gltf_from_slice(bytes: &[u8], base_dir: Option<&Path>) -> Result<Sce
     let gltf::Gltf { document, blob } = gltf::Gltf::from_slice(bytes).context("invalid glTF")?;
     let buffers = load_buffers(&document, blob, base_dir)?;
 
-    // --- Materials ---
-    let materials = document
-        .materials()
-        .map(|m| MaterialAsset {
-            name: m.name().map_or_else(
-                || format!("material {}", m.index().unwrap_or(0)),
-                str::to_owned,
-            ),
-            base_color: Vec4::from_array(m.pbr_metallic_roughness().base_color_factor()),
-        })
-        .collect();
+    // --- Materials and images ---
+    let materials: Vec<MaterialAsset> = document.materials().map(|m| material::read(&m)).collect();
+    let images = image::read_all(&document, &buffers, base_dir);
 
     // --- Meshes: flatten primitives ---
     // `mesh_map[gltf_mesh][primitive]` = our mesh index, or None if skipped.
@@ -204,7 +248,13 @@ pub fn load_gltf_from_slice(bytes: &[u8], base_dir: Option<&Path>) -> Result<Sce
                 prims.push(None);
                 continue;
             }
-            let asset = read_primitive(&prim, &buffers, name)?;
+            // Only normal-mapped primitives need real (MikkTSpace) tangents.
+            let normal_mapped = prim
+                .material()
+                .index()
+                .and_then(|i| materials.get(i))
+                .is_some_and(|m| m.normal_texture.is_some());
+            let asset = read_primitive(&prim, &buffers, name, normal_mapped)?;
             prims.push(Some(meshes.len()));
             meshes.push(asset);
         }
@@ -245,6 +295,7 @@ pub fn load_gltf_from_slice(bytes: &[u8], base_dir: Option<&Path>) -> Result<Sce
     Ok(SceneAsset {
         meshes,
         materials,
+        images,
         nodes,
     })
 }
@@ -287,6 +338,7 @@ fn read_primitive(
     prim: &gltf::Primitive<'_>,
     buffers: &[Vec<u8>],
     name: String,
+    normal_mapped: bool,
 ) -> Result<MeshAsset> {
     // The reader follows accessor -> buffer view -> buffer and decodes the typed values.
     let reader = prim.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
@@ -310,6 +362,22 @@ fn read_primitive(
         bail!("primitive '{name}': index {bad} out of range ({vertex_count} vertices)");
     }
 
+    let mut uvs: Vec<Vec2> = match reader.read_tex_coords(0) {
+        // `into_f32` also converts normalized u8/u16 UVs (allowed by the spec) to floats.
+        Some(uvs) => uvs.into_f32().map(Vec2::from_array).collect(),
+        None => Vec::new(),
+    };
+    let mut tangents: Vec<Vec4> = match reader.read_tangents() {
+        Some(t) => t.map(Vec4::from_array).collect(),
+        None => Vec::new(),
+    };
+    for (what, len) in [("TEXCOORD_0", uvs.len()), ("TANGENT", tangents.len())] {
+        anyhow::ensure!(
+            len == 0 || len == positions.len(),
+            "primitive '{name}': {what} count differs from POSITION count"
+        );
+    }
+
     let (positions, normals, indices) = match reader.read_normals() {
         Some(normals) => {
             let normals: Vec<Vec3> = normals.map(Vec3::from_array).collect();
@@ -319,17 +387,41 @@ fn read_primitive(
             );
             (positions, normals, indices)
         }
-        None => flat_normals(&positions, &indices),
+        None => {
+            // Flat normals unweld the mesh (3 vertices per triangle): unweld the other
+            // attributes the same way so they stay in step.
+            if !uvs.is_empty() {
+                uvs = unweld(&uvs, &indices);
+            }
+            if !tangents.is_empty() {
+                tangents = unweld(&tangents, &indices);
+            }
+            flat_normals(&positions, &indices)
+        }
     };
 
-    Ok(MeshAsset {
+    let mut mesh = MeshAsset {
         name,
         local_aabb: Aabb::from_points(positions.iter().copied()),
         positions,
         normals,
+        uvs,
+        tangents,
         indices,
         material: prim.material().index(),
-    })
+    };
+    // The spec: "When tangents are not specified, client implementations SHOULD calculate
+    // tangents using default MikkTSpace algorithms". Only worth it when a normal map will
+    // actually use them (and needs UVs to define them).
+    if normal_mapped && mesh.tangents.is_empty() && !mesh.uvs.is_empty() {
+        tangents::generate_mikktspace(&mut mesh);
+    }
+    Ok(mesh)
+}
+
+/// One copy of `values[i]` per index `i` (per triangle corner).
+fn unweld<T: Copy>(values: &[T], indices: &[u32]) -> Vec<T> {
+    indices.iter().map(|&i| values[i as usize]).collect()
 }
 
 /// Generate per-face ("flat") normals for an indexed triangle list.

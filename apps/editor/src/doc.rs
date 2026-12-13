@@ -46,6 +46,27 @@ pub struct Doc {
     pub dirty: bool,
 }
 
+/// [`Doc::open`] error: the scene needs mesh libraries the renderer has not loaded yet.
+/// The UI imports them (`main.rs`, `import_library`) and opens the scene again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingLibraries {
+    pub scene: String,
+    pub libraries: Vec<String>,
+}
+
+impl std::fmt::Display for MissingLibraries {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} needs mesh libraries that are not loaded: {}",
+            self.scene,
+            self.libraries.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for MissingLibraries {}
+
 impl Doc {
     #[must_use]
     pub fn new(
@@ -80,6 +101,11 @@ impl Doc {
 
     /// The active world and history together (for the remote endpoint), plus the mesh
     /// library for its validation hook.
+    /// The edit world (not the play world), e.g. for document-level resources.
+    pub fn edit_world_mut(&mut self) -> &mut World {
+        &mut self.edit_world
+    }
+
     pub fn split(&mut self) -> (&mut World, &mut History, &MeshLibrary) {
         let world = match &mut self.play {
             Some(p) => p.world_mut(),
@@ -248,6 +274,19 @@ impl Doc {
         let text = std::fs::read_to_string(&file)
             .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
         let mut scene = Scene::from_json(&text)?;
+        let missing: Vec<String> = scene
+            .mesh_libraries
+            .iter()
+            .filter(|p| !self.library.libraries().iter().any(|l| &l.path == *p))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(MissingLibraries {
+                scene: path.trim().to_owned(),
+                libraries: missing,
+            }
+            .into());
+        }
         // Like every level load: a scene without a directional light gets the default
         // sun, inside the same undo step.
         lg_game::add_default_sun(&mut scene);
@@ -340,18 +379,10 @@ mod tests {
     fn doc(root: &Path) -> Doc {
         let mut w = World::new();
         register_world_types(&mut w);
-        let mut scene = lg_assets::SceneAsset {
-            meshes: Vec::new(),
-            materials: Vec::new(),
-            nodes: Vec::new(),
-        };
+        let mut scene = lg_assets::SceneAsset::default();
         scene.meshes.push(lg_assets::MeshAsset {
             name: "cube".into(),
-            positions: vec![],
-            normals: vec![],
-            indices: vec![],
-            material: None,
-            local_aabb: lg_assets::Aabb::EMPTY,
+            ..lg_assets::MeshAsset::default()
         });
         Doc::new(
             w,
