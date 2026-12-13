@@ -14,9 +14,12 @@ Code map:
 |---|---|
 | `crates/lg_assets/src/lib.rs` | `load_gltf` -> `SceneAsset` (meshes, materials, nodes + AABBs). No GPU code. |
 | `apps/levelgen/src/main.rs` | builds the box-only test level and writes `assets/levels/test_level.glb` |
-| `crates/lg_render/src/scene.rs` | `GpuScene`: uploads meshes, one BLAS per mesh, mesh-info + material tables, TLAS instances |
+| `crates/lg_render/src/scene.rs` | `GpuScene`: uploads meshes, one BLAS per mesh, TLAS instances; `ShadingTables`: mesh-info + material tables |
+| `crates/lg_render/src/dynamic.rs` | dynamic instances: `MeshHandle`, `DynamicInstance`, per-frame TLAS + instance data (section 6) |
+| `crates/lg_assets/src/primitives.rs` | the code-generated stand-in player model (body + visor) |
+| `apps/client/src/bots.rs` | `LIGHTGO_DEMO_BOTS=N`: render-only fake players walking in circles |
 | `crates/lg_render/src/renderer.rs` | `Renderer::load_scene`, `render_frame(&FrameParams)`, camera matrices, sun constants |
-| `crates/lg_render/src/trace_pass.rs` | descriptor bindings 0-3, push constants (camera, sun, exposure) |
+| `crates/lg_render/src/trace_pass.rs` | descriptor bindings 0-4, push constants (camera, sun, exposure) |
 | `shaders/rt_scene.comp` | primary ray, vertex fetch via buffer references, Lambert + shadow ray, sky, tonemap |
 | `apps/client/src/main.rs` | loads the level, slowly orbiting showcase camera |
 
@@ -80,8 +83,8 @@ its mesh's BLAS with the node's world matrix. The test level has 8 meshes but 24
 Why not bake every box into one big world-space mesh? Then moving one door means
 rebuilding the whole level's BLAS. With instances, moving something is editing a 48-byte
 matrix and rebuilding the TLAS, which the renderer already does every frame (it costs
-microseconds for a few hundred instances). The level is static today, but the per-frame
-`FrameTlas` path is kept for the moving players and props to come.
+microseconds for a few hundred instances). The level is static, but players are not: section 6
+shows how moving objects use this same per-frame TLAS.
 
 The instance's 24-bit **custom index** is ours to use. We store the mesh index, so the
 shader knows which mesh it hit (`rayQueryGetIntersectionInstanceCustomIndexEXT`).
@@ -199,15 +202,120 @@ The storage image stays `RGBA16F` and holds the tonemapped linear value; when we
 temporal accumulation or bloom, tonemapping moves to its own pass at the end and the
 storage image will hold raw HDR radiance.
 
+## 6. Dynamic instances: things that move
+
+The level never moves, but players do. The renderer draws both from **one TLAS**, so
+camera rays and shadow rays see players exactly like walls: players cast shadows on the
+floor, walls cast shadows on players, players shadow each other. No extra code per case.
+
+### Static vs dynamic
+
+| | static (level) | dynamic (players, props) |
+|---|---|---|
+| registered | `load_scene(&SceneAsset)` | `add_mesh(&MeshAsset, MaterialDesc) -> MeshHandle`, once per *kind* of object |
+| BLAS | one per mesh, built at load | one per mesh, built in `add_mesh` |
+| placement | node matrices, fixed at load | `FrameParams::instances`: a list of `DynamicInstance { mesh, transform, color_tint }`, **every frame** |
+| TLAS instances | copied in every frame | appended after the static ones every frame |
+
+The key point: **moving an object never touches its BLAS.** The player model's triangles
+stay in model space (feet at the origin, facing -Z). Moving it is writing a different 3x4
+matrix into its TLAS instance. Ten bots sharing one model = one BLAS + ten instances.
+
+`add_mesh` blocks (it waits for the GPU to go idle, uploads, builds the BLAS, and rebuilds
+the mesh-info/material tables, which frames in flight might be reading). Call it at load
+time or when a new kind of object first appears, never per frame.
+
+```rust
+let body = renderer.add_mesh(&lg_assets::primitives::player_model(),
+                             MaterialDesc::from_color(Vec4::splat(0.85)))?;
+// every frame:
+renderer.render_frame(&FrameParams {
+    camera_transform, fov_y, time,
+    instances: &[DynamicInstance { mesh: body, transform: player_tf, color_tint: Some(RED) }],
+})?;
+```
+
+The client passes `instances: &[]` when there is nothing dynamic.
+
+### Instance ids: what the shader knows about a hit
+
+A ray query hit reports two different per-instance numbers. Keep them apart:
+
+- **`instanceCustomIndex`** (`rayQueryGetIntersectionInstanceCustomIndexEXT`): 24 bits
+  *we* write into each instance. We store the mesh's index in the **mesh-info table**,
+  which tells the shader where the vertices/indices are and which material to use. The
+  table holds the level's meshes first, then the dynamic ones, so a dynamic mesh's index is
+  `scene mesh count + handle`. (Materials likewise: level materials first.) Same mesh =
+  same custom index, whoever uses it.
+- **`instanceId`** (`rayQueryGetIntersectionInstanceIdEXT`): assigned by Vulkan, the
+  instance's **position in this frame's instance array**. We use it to index a per-frame
+  **instance-data buffer** (binding 4) holding per-*copy* data: the color tint. Two bots
+  sharing a mesh have the same custom index but different ids, hence different tints.
+
+```
+hit -> customIndex -> mesh_infos[i] -> vertices, indices, material -> base color
+hit -> instanceId  -> instance_data[id].tint ------------------------> x tint = albedo
+```
+
+Static instances get the tint (1, 1, 1). There is no "shader binding table" involved:
+SBTs belong to ray tracing *pipelines* (raygen/closest-hit shaders); with ray queries in a
+compute shader, the shader just reads these numbers and looks things up itself.
+
+### Frames in flight and capacity
+
+The instance array and the instance-data buffer are rewritten by the CPU every frame. With
+2 frames in flight, the GPU may still be tracing frame N while the CPU writes frame N+1,
+so both exist **once per frame slot** (`FrameInstances`: TLAS, instance array, scratch,
+instance data), and a slot is only rewritten after waiting on its fence.
+
+A TLAS's size is fixed when it is created (`vkGetAccelerationStructureBuildSizesKHR` for a
+maximum instance count). When a frame has more instances than its slot can hold (players
+joining), `render_frame` replaces *that slot's* `FrameInstances` with a bigger one (next
+power of two) right after the fence wait, and repoints only that slot's descriptor set.
+The other slot may still be in flight; it grows on its own turn. No `vkDeviceWaitIdle`, no
+hitch. With the test level and 4 bots: 24 level + 8 bot instances (body + visor) = 32, so
+both slots grow 16 -> 32 on their first frame (see the log).
+
+### TLAS rebuild vs refit
+
+An acceleration structure build has two modes:
+
+- **BUILD**: make the BVH from scratch. Best tree; cost grows with the element count.
+- **UPDATE** ("refit"): keep the existing tree, only recompute the boxes after things
+  moved. Cheaper, but needs the `ALLOW_UPDATE` flag, the **same number of elements**, and
+  the tree gets worse as objects drift away from where they were when it was built (boxes
+  grow and overlap, rays visit more of them), so you rebuild from time to time anyway.
+
+We **rebuild the TLAS every frame**. A TLAS of a few hundred instances builds in
+microseconds on the GPU, and our instance count changes whenever a player joins, leaves
+or dies, which a refit cannot handle. Refit is where big *BLAS*es are concerned: a skinned
+character (thousands of triangles deforming every frame) is the classic use. Our player
+model is rigid, so its BLAS is never rebuilt at all.
+
+### Things to know
+
+- Players' own models: the local player has none in the list (the camera would be inside
+  it). Later, for a visible own body, give it a different instance **mask** and trace
+  camera rays with a cull mask that skips it, while shadow rays still see it.
+- An out-of-range `MeshHandle` is an error from `render_frame`, not a GPU crash: handles
+  are checked on the CPU before anything is written. (A handle from a *different*
+  renderer that happens to be in range is not detected: handles are plain indices.)
+- `LIGHTGO_DEMO_BOTS=4 cargo run -p client` shows 4 tinted bots circling 7 m in front of
+  the spawn point, each with a black visor (and a nose) on its -Z side, casting shadows.
+
 ## The frame now
 
 ```
-render_frame(&FrameParams { camera_transform, fov_y, time })
+render_frame(&FrameParams { camera_transform, fov_y, time, instances })
   inv_view = camera transform (rotation + translation), inv_proj from fov_y + aspect
-  TLAS[f] <- scene instances (rebuilt every frame)
+  instance list = scene instances + one per DynamicInstance (custom index = mesh table index)
+  instance data = (1,1,1) per scene instance + tint per DynamicInstance
+  grow this slot's TLAS/instance data if needed (after its fence wait)
+  TLAS[f] <- instance list (rebuilt every frame)
   dispatch rt_scene.comp:
     camera ray -> hit? fetch triangle via mesh_infos + buffer references
-                      -> world normal -> material -> sun? shadow ray -> Lambert + ambient
+                      -> world normal -> material x instance tint
+                      -> sun? shadow ray -> Lambert + ambient
                  miss? sky
     exposure + ACES -> imageStore (linear)
   blit -> swapchain (sRGB encode) -> present
@@ -228,3 +336,5 @@ engine's `RenderSnapshot.camera` into `FrameParams`.
   speckles on lit faces (no acne), faces turned away from the sun uniformly dim, the
   stair treads lit with small shadows from each riser.
 - `LIGHTGO_LEVEL=other.glb` loads any glTF/GLB (triangles only; textures ignored).
+- `LIGHTGO_DEMO_BOTS=4 LIGHTGO_SCREENSHOT=/tmp/bots.png cargo run -p client`: the bots in
+  front of you, their shadows on the floor, black visors on the side they walk toward.
