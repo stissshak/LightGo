@@ -3,7 +3,12 @@
 //! - [`InputMessage`] (client -> server, every tick): the last few inputs, so one lost
 //!   packet costs nothing (the next one repeats the inputs).
 //! - [`Snapshot`] (server -> client, every snapshot tick): the world as this client needs
-//!   it, delta-compressed against a snapshot the client has confirmed it received.
+//!   it, delta-compressed against a snapshot the client has confirmed it received. Since
+//!   milestone 6 it also carries the own combat state ([`OwnCombat`]), projectiles
+//!   ([`ProjectileState`]) and fast gameplay events ([`GameEvent`]: hit markers,
+//!   explosions).
+//! - [`ReliableMessage`] (server -> client, reliable channel): kill feed and respawns,
+//!   things that must arrive exactly once but may be a little late.
 //!
 //! Both decoders treat the bytes as hostile: every read is bounds-checked, every count is
 //! capped before allocating, unknown bits are rejected, and nothing panics (see the fuzz
@@ -20,6 +25,7 @@
 //! compression sends only the fields that changed (a player standing still costs 2 bytes).
 
 use lg_core::Tick;
+use lg_engine::combat::{MAX_HEALTH, NUM_WEAPONS, WeaponState};
 use lg_engine::{MoveState, PlayerInput};
 use lg_math::Vec3;
 
@@ -31,12 +37,20 @@ use super::quant;
 pub const MSG_INPUT: u8 = 1;
 /// See [`MSG_INPUT`].
 pub const MSG_SNAPSHOT: u8 = 2;
+/// See [`MSG_INPUT`]: a kill feed entry ([`ReliableMessage::Kill`]).
+pub const MSG_KILL: u8 = 3;
+/// See [`MSG_INPUT`]: a player (re)spawned ([`ReliableMessage::Spawn`]).
+pub const MSG_SPAWN: u8 = 4;
 
 /// Upper bound on inputs in one [`InputMessage`] (decode rejects more).
 pub const MAX_INPUTS_PER_MESSAGE: usize = 16;
 /// Upper bound on players in one [`Snapshot`] (decode rejects more). The game targets 16;
 /// the wire format allows a margin.
 pub const MAX_SNAPSHOT_PLAYERS: usize = 64;
+/// Upper bound on projectiles in one [`Snapshot`].
+pub const MAX_SNAPSHOT_PROJECTILES: usize = 64;
+/// Upper bound on events in one [`Snapshot`] (the server sends at most the newest ones).
+pub const MAX_SNAPSHOT_EVENTS: usize = 32;
 /// A delta snapshot names its baseline as `tick - baseline_tick` in one byte.
 pub const MAX_BASELINE_AGE: u32 = 255;
 
@@ -58,10 +72,11 @@ const INPUT_BODY_LEN: usize = PlayerInput::ENCODED_LEN - 4;
 /// | 4     | `newest_tick` (u32)                                         |
 /// | 4     | `last_snapshot` tick, `u32::MAX` = none yet                 |
 /// | 1     | input count `n` (0..=16)                                    |
-/// | 7 * n | inputs, oldest first; input `i` has tick `newest - (n-1-i)` |
+/// | 8 * n | inputs, oldest first; input `i` has tick `newest - (n-1-i)` |
 ///
-/// With the default 8 inputs: 10 + 56 = **66 bytes** (~4.2 KB/s at 64 Hz, before the
-/// transport's header).
+/// With the default 8 inputs: 10 + 64 = **74 bytes** (~4.7 KB/s at 64 Hz, before the
+/// transport's header). (Milestone 6 added one byte per input: `view_age`, for lag
+/// compensation; it was 66 bytes before.)
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct InputMessage {
     /// Consecutive ticks, oldest first. The encoder trusts only the newest tick and
@@ -107,7 +122,7 @@ impl InputMessage {
         w.u32(self.last_snapshot.map_or(u32::MAX, |t| t.0));
         w.u8(n as u8);
         for input in inputs {
-            // Reuse lg_engine's 11-byte input encoding, minus the tick.
+            // Reuse lg_engine's 12-byte input encoding, minus the tick.
             w.bytes(&input.to_bytes()[4..]);
         }
         w.into_bytes()
@@ -170,9 +185,19 @@ pub struct RemotePlayer {
     pub pitch: i16,
     pub crouched: bool,
     pub on_ground: bool,
+    /// Dead players stay in the list (drawn lying down) with `alive == false`.
+    pub alive: bool,
+    /// Weapon in hand (index into `lg_engine::combat::WEAPONS`, < 128).
+    pub weapon: u8,
+    /// Shots fired, wrapping. When it changes between two snapshots the player fired
+    /// (that many times): clients draw their tracers / muzzle flashes from it. One byte
+    /// instead of a "fired" event per shot.
+    pub fire_seq: u8,
 }
 
 impl RemotePlayer {
+    /// From a movement state; alive, holding weapon 0, no shots yet (see
+    /// [`RemotePlayer::with_combat`]).
     #[must_use]
     pub fn from_state(id: u32, s: &MoveState) -> Self {
         Self {
@@ -182,6 +207,20 @@ impl RemotePlayer {
             pitch: quant::quantize_pitch(s.pitch),
             crouched: s.crouched,
             on_ground: s.on_ground,
+            alive: true,
+            weapon: 0,
+            fire_seq: 0,
+        }
+    }
+
+    /// Set the public combat fields.
+    #[must_use]
+    pub fn with_combat(self, c: PublicCombat) -> Self {
+        Self {
+            alive: c.alive,
+            weapon: c.weapon & 0x7f,
+            fire_seq: c.fire_seq,
+            ..self
         }
     }
 
@@ -198,6 +237,197 @@ impl RemotePlayer {
     #[must_use]
     pub fn pitch_rad(&self) -> f32 {
         quant::dequantize_pitch(self.pitch)
+    }
+}
+
+/// What everybody may know about a player's fighting state (see [`RemotePlayer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PublicCombat {
+    pub alive: bool,
+    pub weapon: u8,
+    pub fire_seq: u8,
+}
+
+impl Default for PublicCombat {
+    fn default() -> Self {
+        Self {
+            alive: true,
+            weapon: 0,
+            fire_seq: 0,
+        }
+    }
+}
+
+/// The owning client's own combat state: lossless, because the client predicts the
+/// weapon part and compares it with this exactly (like the own [`MoveState`]).
+///
+/// Health, death and the score are *not* predicted (only the server decides damage):
+/// the client just shows them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OwnCombat {
+    pub health: u8,
+    /// `Some(t)`: dead, respawns at the start of server tick `t`. `None`: alive.
+    pub respawn_tick: Option<Tick>,
+    pub weapon: WeaponState,
+    pub kills: u16,
+    pub deaths: u16,
+}
+
+impl Default for OwnCombat {
+    fn default() -> Self {
+        Self {
+            health: MAX_HEALTH,
+            respawn_tick: None,
+            weapon: WeaponState::spawn(),
+            kills: 0,
+            deaths: 0,
+        }
+    }
+}
+
+impl OwnCombat {
+    #[must_use]
+    pub fn alive(&self) -> bool {
+        self.respawn_tick.is_none()
+    }
+}
+
+/// A projectile in a snapshot, quantized like remote players (4 mm, 1/64 m/s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProjectileState {
+    /// Server id, unique among live projectiles.
+    pub id: u16,
+    pub weapon: u8,
+    pub owner: u32,
+    /// Fired on this tick. With `owner` it matches a client's *predicted* rocket to the
+    /// server's real one.
+    pub spawn_tick: Tick,
+    pub pos: [i32; 3],
+    pub vel: [i16; 3],
+}
+
+impl ProjectileState {
+    #[must_use]
+    pub fn position(&self) -> Vec3 {
+        quant::dequantize_pos(self.pos)
+    }
+
+    #[must_use]
+    pub fn velocity(&self) -> Vec3 {
+        quant::dequantize_vel(self.vel)
+    }
+}
+
+/// What happened (see [`GameEvent`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GameEventKind {
+    /// You hit `victim` (hit marker, hit sound). `killed`: that hit killed them.
+    Hit {
+        victim: u32,
+        damage: u8,
+        headshot: bool,
+        killed: bool,
+    },
+    /// `attacker` hurt you (damage direction indicator).
+    Hurt { attacker: u32, damage: u8 },
+    /// Something exploded here (visual effect for everyone).
+    Explosion { pos: [i32; 3], weapon: u8 },
+}
+
+/// A gameplay event carried *inside* snapshots (unreliable channel).
+///
+/// Why not the reliable channel? Hit markers must be fast: a reliable message stuck behind
+/// a lost packet waits for its resend (one RTT or more), and a hit marker that shows up
+/// 200 ms late is worse than useless. Instead the server repeats each event in every
+/// snapshot until the client acks a snapshot that contained it (the delta-baseline ack we
+/// already have), so a lost packet costs at most one snapshot interval, never a resend
+/// timeout. The client drops repeats by tick (it only takes events newer than the
+/// previous newest snapshot it processed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GameEvent {
+    /// Server tick the event happened on.
+    pub tick: Tick,
+    pub kind: GameEventKind,
+}
+
+/// Messages on the reliable channel (server -> client).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReliableMessage {
+    /// Kill feed: `killer` killed `victim` with `weapon` on `tick`. `killer == victim` is a
+    /// suicide (own rocket).
+    Kill {
+        tick: Tick,
+        killer: u32,
+        victim: u32,
+        weapon: u8,
+        headshot: bool,
+    },
+    /// `player` (re)spawned on `tick`.
+    Spawn { tick: Tick, player: u32 },
+}
+
+impl ReliableMessage {
+    /// Wire format: `u8` type ([`MSG_KILL`] / [`MSG_SPAWN`]), `u32` tick, then
+    /// Kill: varint killer, varint victim, u8 weapon, u8 flags (bit0 headshot);
+    /// Spawn: varint player. 9-12 bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::with_capacity(12);
+        match *self {
+            Self::Kill {
+                tick,
+                killer,
+                victim,
+                weapon,
+                headshot,
+            } => {
+                w.u8(MSG_KILL);
+                w.u32(tick.0);
+                w.varint(killer);
+                w.varint(victim);
+                w.u8(weapon);
+                w.u8(u8::from(headshot));
+            }
+            Self::Spawn { tick, player } => {
+                w.u8(MSG_SPAWN);
+                w.u32(tick.0);
+                w.varint(player);
+            }
+        }
+        w.into_bytes()
+    }
+
+    /// # Errors
+    /// [`DecodeError`] on malformed bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(bytes);
+        let ty = r.u8()?;
+        let tick = Tick(r.u32()?);
+        let msg = match ty {
+            MSG_KILL => {
+                let killer = r.varint()?;
+                let victim = r.varint()?;
+                let weapon = r.u8()?;
+                let flags = r.u8()?;
+                if flags & !1 != 0 {
+                    return Err(DecodeError::UnknownBits(flags));
+                }
+                Self::Kill {
+                    tick,
+                    killer,
+                    victim,
+                    weapon,
+                    headshot: flags & 1 != 0,
+                }
+            }
+            MSG_SPAWN => Self::Spawn {
+                tick,
+                player: r.varint()?,
+            },
+            other => return Err(DecodeError::WrongMessageType(other)),
+        };
+        r.finish()?;
+        Ok(msg)
     }
 }
 
@@ -223,6 +453,13 @@ pub struct Snapshot {
     pub own: Option<MoveState>,
     /// Every *other* player, sorted by id, ids unique.
     pub players: Vec<RemotePlayer>,
+    /// This client's health, weapons and score. `None` before the game logic set it.
+    pub own_combat: Option<OwnCombat>,
+    /// Every live projectile, sorted by id, ids unique. Sent in full (not delta coded:
+    /// they move every tick anyway, see the size notes on [`Snapshot::encode`]).
+    pub projectiles: Vec<ProjectileState>,
+    /// Recent events for this client, oldest first (see [`GameEvent`]).
+    pub events: Vec<GameEvent>,
 }
 
 // Own-state field mask bits.
@@ -243,7 +480,8 @@ const OWN_BOOLS: u8 = 0b111;
 const SNAP_HAS_OWN: u8 = 1 << 0;
 const SNAP_INPUT_REPEATED: u8 = 1 << 1;
 const SNAP_HAS_SLACK: u8 = 1 << 2;
-const SNAP_FLAGS: u8 = 0b111;
+const SNAP_HAS_COMBAT: u8 = 1 << 3;
+const SNAP_FLAGS: u8 = 0b1111;
 
 // Remote player masks. Full form: only the two bool bits. Delta form: changed fields + bools.
 const RP_X: u8 = 1 << 0;
@@ -253,7 +491,17 @@ const RP_YAW: u8 = 1 << 3;
 const RP_PITCH: u8 = 1 << 4;
 const RP_CROUCHED: u8 = 1 << 5;
 const RP_ON_GROUND: u8 = 1 << 6;
-const RP_CHANGED: u8 = RP_X | RP_Y | RP_Z | RP_YAW | RP_PITCH;
+/// Delta form only: the two combat bytes (alive + weapon, fire_seq) follow.
+const RP_COMBAT: u8 = 1 << 7;
+/// Combat byte: bit 7 = alive, bits 0-6 = weapon.
+const RP_ALIVE: u8 = 1 << 7;
+
+// Event types.
+const EV_HIT: u8 = 1;
+const EV_HURT: u8 = 2;
+const EV_EXPLOSION: u8 = 3;
+const EV_HIT_HEADSHOT: u8 = 1 << 0;
+const EV_HIT_KILLED: u8 = 1 << 1;
 const RP_BOOLS: u8 = RP_CROUCHED | RP_ON_GROUND;
 
 /// Bitwise field equality (`==` on f32 says `0.0 == -0.0`, which is not "the same bits").
@@ -277,6 +525,10 @@ pub fn move_state_bits_eq(a: &MoveState, b: &MoveState) -> bool {
         && a.on_ground == b.on_ground
         && a.crouched == b.crouched
         && a.jump_held == b.jump_held
+}
+
+fn rp_combat(p: &RemotePlayer) -> u8 {
+    (p.weapon & 0x7f) | if p.alive { RP_ALIVE } else { 0 }
 }
 
 fn rp_bools(p: &RemotePlayer) -> u8 {
@@ -323,7 +575,21 @@ impl Snapshot {
     ///         - id in baseline (delta):        u8 mask (changed fields + bools), then
     ///           zigzag(new - old) for each changed field
     ///         players in the baseline that did not change at all are omitted.
+    ///         Full entries end with 2 combat bytes (bit7 alive + weapon, fire_seq);
+    ///         delta entries carry them only if mask bit7 is set.
+    /// [combat] (if flags bit3) u8 health, u8 dead flag, [zigzag respawn tick - tick],
+    ///         weapon: u8 slot, u8 ammo per weapon, u8 cooldown, u8 reload_left, u8 spray,
+    ///         u8 since_shot; varint kills, varint deaths
+    /// varint  projectile count, then ascending by id: u16 id, u8 weapon, varint owner,
+    ///         varint (tick - spawn tick), zigzag x y z (1/256 m), i16 vx vy vz (1/64 m/s)
+    /// varint  event count, then each: u8 type, varint (tick - event tick), payload
+    ///         (hit: varint victim, u8 damage, u8 flags; hurt: varint attacker, u8 damage;
+    ///         explosion: zigzag x y z, u8 weapon)
     /// ```
+    ///
+    /// Size budget: the whole snapshot must fit one message (1174 bytes, see
+    /// `transport::MAX_MESSAGE_SIZE`). Worst case measured in `lg_game`'s tests: 16
+    /// players + 20 rockets + events, full (no baseline).
     #[must_use]
     pub fn encode(&self, baseline: Option<&Snapshot>) -> Vec<u8> {
         let baseline =
@@ -343,6 +609,9 @@ impl Snapshot {
         if self.input_slack.is_some() {
             flags |= SNAP_HAS_SLACK;
         }
+        if self.own_combat.is_some() {
+            flags |= SNAP_HAS_COMBAT;
+        }
         w.u8(flags);
         if let Some(slack) = self.input_slack {
             w.i8(slack);
@@ -351,6 +620,9 @@ impl Snapshot {
         if let Some(own) = &self.own {
             let base = baseline.and_then(|b| b.own);
             encode_own(&mut w, own, base.as_ref());
+        }
+        if let Some(c) = &self.own_combat {
+            encode_combat(&mut w, c, self.tick);
         }
 
         // Players: removed ids, then new/changed entries. Both lists are merges of two
@@ -379,6 +651,8 @@ impl Snapshot {
                     }
                     entries.u16(p.yaw);
                     entries.i16(p.pitch);
+                    entries.u8(rp_combat(p));
+                    entries.u8(p.fire_seq);
                     n_entries += 1;
                 }
                 Some(old) if old == p => {} // unchanged: omitted
@@ -395,6 +669,9 @@ impl Snapshot {
                     if p.pitch != old.pitch {
                         mask |= RP_PITCH;
                     }
+                    if rp_combat(p) != rp_combat(old) || p.fire_seq != old.fire_seq {
+                        mask |= RP_COMBAT;
+                    }
                     entries.varint(p.id);
                     entries.u8(mask);
                     for (i, bit) in [RP_X, RP_Y, RP_Z].into_iter().enumerate() {
@@ -409,12 +686,73 @@ impl Snapshot {
                     if mask & RP_PITCH != 0 {
                         entries.zigzag(i32::from(p.pitch.wrapping_sub(old.pitch)));
                     }
+                    if mask & RP_COMBAT != 0 {
+                        entries.u8(rp_combat(p));
+                        entries.u8(p.fire_seq);
+                    }
                     n_entries += 1;
                 }
             }
         }
         w.varint(n_entries);
         w.bytes(&entries.into_bytes());
+
+        w.varint(self.projectiles.len().min(MAX_SNAPSHOT_PROJECTILES) as u32);
+        for p in self.projectiles.iter().take(MAX_SNAPSHOT_PROJECTILES) {
+            w.u16(p.id);
+            w.u8(p.weapon);
+            w.varint(p.owner);
+            w.varint(self.tick.0.saturating_sub(p.spawn_tick.0));
+            for axis in p.pos {
+                w.zigzag(axis);
+            }
+            for axis in p.vel {
+                w.i16(axis);
+            }
+        }
+
+        // The newest events if there are too many (old ones are the likeliest to have
+        // been seen already).
+        let skip = self.events.len().saturating_sub(MAX_SNAPSHOT_EVENTS);
+        w.varint((self.events.len() - skip) as u32);
+        for e in &self.events[skip..] {
+            let back = self.tick.0.saturating_sub(e.tick.0);
+            match e.kind {
+                GameEventKind::Hit {
+                    victim,
+                    damage,
+                    headshot,
+                    killed,
+                } => {
+                    w.u8(EV_HIT);
+                    w.varint(back);
+                    w.varint(victim);
+                    w.u8(damage);
+                    let mut f = 0;
+                    if headshot {
+                        f |= EV_HIT_HEADSHOT;
+                    }
+                    if killed {
+                        f |= EV_HIT_KILLED;
+                    }
+                    w.u8(f);
+                }
+                GameEventKind::Hurt { attacker, damage } => {
+                    w.u8(EV_HURT);
+                    w.varint(back);
+                    w.varint(attacker);
+                    w.u8(damage);
+                }
+                GameEventKind::Explosion { pos, weapon } => {
+                    w.u8(EV_EXPLOSION);
+                    w.varint(back);
+                    for axis in pos {
+                        w.zigzag(axis);
+                    }
+                    w.u8(weapon);
+                }
+            }
+        }
         w.into_bytes()
     }
 
@@ -474,6 +812,11 @@ impl Snapshot {
         } else {
             None
         };
+        let own_combat = if flags & SNAP_HAS_COMBAT != 0 {
+            Some(decode_combat(&mut r, tick)?)
+        } else {
+            None
+        };
 
         let empty: &[RemotePlayer] = &[];
         let base_players = baseline.map_or(empty, |b| &b.players);
@@ -502,20 +845,26 @@ impl Snapshot {
                     if bools & !RP_BOOLS != 0 {
                         return Err(DecodeError::UnknownBits(bools));
                     }
+                    let pos = [r.zigzag()?, r.zigzag()?, r.zigzag()?];
+                    let yaw = r.u16()?;
+                    let pitch = r.i16()?;
+                    let combat = r.u8()?;
                     RemotePlayer {
                         id,
-                        pos: [r.zigzag()?, r.zigzag()?, r.zigzag()?],
-                        yaw: r.u16()?,
-                        pitch: r.i16()?,
+                        pos,
+                        yaw,
+                        pitch,
                         crouched: bools & RP_CROUCHED != 0,
                         on_ground: bools & RP_ON_GROUND != 0,
+                        alive: combat & RP_ALIVE != 0,
+                        weapon: combat & !RP_ALIVE,
+                        fire_seq: r.u8()?,
                     }
                 }
                 Some(old) => {
+                    // All 8 mask bits are defined since milestone 6 (bit 7 = combat), so
+                    // there are no unknown bits left to reject here.
                     let mask = r.u8()?;
-                    if mask & !(RP_CHANGED | RP_BOOLS) != 0 {
-                        return Err(DecodeError::UnknownBits(mask));
-                    }
                     let mut p = *old;
                     for (i, bit) in [RP_X, RP_Y, RP_Z].into_iter().enumerate() {
                         if mask & bit != 0 {
@@ -530,12 +879,78 @@ impl Snapshot {
                         let d = i16::try_from(r.zigzag()?).map_err(|_| DecodeError::BadValue)?;
                         p.pitch = old.pitch.wrapping_add(d);
                     }
+                    if mask & RP_COMBAT != 0 {
+                        let combat = r.u8()?;
+                        p.alive = combat & RP_ALIVE != 0;
+                        p.weapon = combat & !RP_ALIVE;
+                        p.fire_seq = r.u8()?;
+                    }
                     p.crouched = mask & RP_CROUCHED != 0;
                     p.on_ground = mask & RP_ON_GROUND != 0;
                     p
                 }
             };
             changed.push(p);
+        }
+
+        let n_proj = r.count(MAX_SNAPSHOT_PROJECTILES, "projectiles")?;
+        let mut projectiles: Vec<ProjectileState> = Vec::with_capacity(n_proj);
+        for _ in 0..n_proj {
+            let id = r.u16()?;
+            if projectiles.last().is_some_and(|last| id <= last.id) {
+                return Err(DecodeError::BadValue);
+            }
+            let weapon = r.u8()?;
+            let owner = r.varint()?;
+            let back = r.varint()?;
+            let spawn_tick = Tick(tick.0.checked_sub(back).ok_or(DecodeError::BadTick)?);
+            let pos = [r.zigzag()?, r.zigzag()?, r.zigzag()?];
+            let vel = [r.i16()?, r.i16()?, r.i16()?];
+            projectiles.push(ProjectileState {
+                id,
+                weapon,
+                owner,
+                spawn_tick,
+                pos,
+                vel,
+            });
+        }
+
+        let n_events = r.count(MAX_SNAPSHOT_EVENTS, "events")?;
+        let mut events = Vec::with_capacity(n_events);
+        for _ in 0..n_events {
+            let ty = r.u8()?;
+            let back = r.varint()?;
+            let ev_tick = Tick(tick.0.checked_sub(back).ok_or(DecodeError::BadTick)?);
+            let kind = match ty {
+                EV_HIT => {
+                    let victim = r.varint()?;
+                    let damage = r.u8()?;
+                    let f = r.u8()?;
+                    if f & !(EV_HIT_HEADSHOT | EV_HIT_KILLED) != 0 {
+                        return Err(DecodeError::UnknownBits(f));
+                    }
+                    GameEventKind::Hit {
+                        victim,
+                        damage,
+                        headshot: f & EV_HIT_HEADSHOT != 0,
+                        killed: f & EV_HIT_KILLED != 0,
+                    }
+                }
+                EV_HURT => GameEventKind::Hurt {
+                    attacker: r.varint()?,
+                    damage: r.u8()?,
+                },
+                EV_EXPLOSION => GameEventKind::Explosion {
+                    pos: [r.zigzag()?, r.zigzag()?, r.zigzag()?],
+                    weapon: r.u8()?,
+                },
+                _ => return Err(DecodeError::BadValue),
+            };
+            events.push(GameEvent {
+                tick: ev_tick,
+                kind,
+            });
         }
         r.finish()?;
 
@@ -562,8 +977,71 @@ impl Snapshot {
             input_slack,
             own,
             players,
+            own_combat,
+            projectiles,
+            events,
         })
     }
+}
+
+fn encode_combat(w: &mut Writer, c: &OwnCombat, tick: Tick) {
+    w.u8(c.health);
+    w.u8(u8::from(c.respawn_tick.is_some()));
+    if let Some(t) = c.respawn_tick {
+        w.zigzag(t.0.wrapping_sub(tick.0) as i32);
+    }
+    let ws = &c.weapon;
+    w.u8(ws.slot);
+    for a in ws.ammo {
+        w.u8(a);
+    }
+    w.u8(ws.cooldown);
+    w.u8(ws.reload_left);
+    w.u8(ws.spray);
+    w.u8(ws.since_shot);
+    w.varint(u32::from(c.kills));
+    w.varint(u32::from(c.deaths));
+}
+
+fn decode_combat(r: &mut Reader<'_>, tick: Tick) -> Result<OwnCombat, DecodeError> {
+    let health = r.u8()?;
+    if health > MAX_HEALTH {
+        return Err(DecodeError::BadValue);
+    }
+    let dead = r.u8()?;
+    if dead > 1 {
+        return Err(DecodeError::UnknownBits(dead));
+    }
+    let respawn_tick = if dead == 1 {
+        Some(Tick(tick.0.wrapping_add(r.zigzag()? as u32)))
+    } else {
+        None
+    };
+    let slot = r.u8()?;
+    let mut ammo = [0u8; NUM_WEAPONS];
+    for a in &mut ammo {
+        *a = r.u8()?;
+    }
+    let weapon = WeaponState {
+        slot,
+        ammo,
+        cooldown: r.u8()?,
+        reload_left: r.u8()?,
+        spray: r.u8()?,
+        since_shot: r.u8()?,
+    };
+    if !weapon.is_valid() {
+        return Err(DecodeError::BadValue);
+    }
+    let kills = u16::try_from(r.varint()?).map_err(|_| DecodeError::BadValue)?;
+    let deaths = u16::try_from(r.varint()?).map_err(|_| DecodeError::BadValue)?;
+    Ok(OwnCombat {
+        health,
+        respawn_tick,
+        weapon,
+        kills,
+        deaths,
+    })
 }
 
 fn encode_own(w: &mut Writer, own: &MoveState, base: Option<&MoveState>) {
@@ -669,6 +1147,8 @@ mod tests {
             jump: t.is_multiple_of(3),
             crouch: t.is_multiple_of(2),
             buttons: Buttons::FIRE,
+            weapon_slot: (t % 3) as u8,
+            view_age: (t * 7) as u8,
         }
         .quantized()
     }
@@ -678,7 +1158,7 @@ mod tests {
         let inputs: Vec<_> = (100..108).map(input).collect();
         let msg = InputMessage::new(&inputs, Some(Tick(95)));
         let bytes = msg.encode();
-        assert_eq!(bytes.len(), 66);
+        assert_eq!(bytes.len(), 74);
         let back = InputMessage::decode(&bytes).unwrap();
         assert_eq!(back, msg);
         assert_eq!(back.newest_tick(), Some(Tick(107)));
@@ -776,15 +1256,141 @@ mod tests {
             input_repeated: true,
             own: Some(state(1)),
             players: players(&[3, 5, 9], 0),
+            ..Default::default()
         };
         now.players[1].pos[0] += 40; // id 5 moved
         now.players[1].yaw = now.players[1].yaw.wrapping_add(65_000); // and turned
         now.players[1].crouched = true;
+        now.players[0].alive = false; // id 3 died
+        now.players[0].fire_seq = 250;
         let full = now.encode(None);
         let delta = now.encode(Some(&base));
         assert!(delta.len() < full.len());
         assert_eq!(Snapshot::decode(&full, None).unwrap(), now);
         assert_eq!(Snapshot::decode(&delta, Some(&base)).unwrap(), now);
+    }
+
+    #[test]
+    fn combat_projectiles_and_events_round_trip() {
+        let mut weapon = WeaponState::spawn();
+        weapon.ammo[0] = 7;
+        weapon.cooldown = 3;
+        weapon.slot = 1;
+        let snap = Snapshot {
+            tick: Tick(5000),
+            last_processed_input: Tick(5000),
+            own: Some(state(1)),
+            own_combat: Some(OwnCombat {
+                health: 0,
+                respawn_tick: Some(Tick(5150)),
+                weapon,
+                kills: 300,
+                deaths: 2,
+            }),
+            players: vec![
+                RemotePlayer::from_state(4, &state(4)).with_combat(PublicCombat {
+                    alive: false,
+                    weapon: 1,
+                    fire_seq: 9,
+                }),
+            ],
+            projectiles: vec![
+                ProjectileState {
+                    id: 3,
+                    weapon: 1,
+                    owner: 4,
+                    spawn_tick: Tick(4990),
+                    pos: [-5000, 300, 12_000],
+                    vel: [1600, 0, -32_000],
+                },
+                ProjectileState {
+                    id: 65_000,
+                    weapon: 1,
+                    owner: 1,
+                    spawn_tick: Tick(5000),
+                    pos: [0, 0, 0],
+                    vel: [0, -1, 0],
+                },
+            ],
+            events: vec![
+                GameEvent {
+                    tick: Tick(4999),
+                    kind: GameEventKind::Hit {
+                        victim: 4,
+                        damage: 75,
+                        headshot: true,
+                        killed: true,
+                    },
+                },
+                GameEvent {
+                    tick: Tick(5000),
+                    kind: GameEventKind::Hurt {
+                        attacker: 4,
+                        damage: 12,
+                    },
+                },
+                GameEvent {
+                    tick: Tick(5000),
+                    kind: GameEventKind::Explosion {
+                        pos: [1, -2, 3],
+                        weapon: 1,
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        let bytes = snap.encode(None);
+        assert_eq!(Snapshot::decode(&bytes, None).unwrap(), snap);
+        // And as a delta against a snapshot with different combat values.
+        let base = Snapshot {
+            tick: Tick(4998),
+            players: vec![RemotePlayer::from_state(4, &state(4))],
+            ..snap.clone()
+        };
+        let delta = snap.encode(Some(&base));
+        assert_eq!(Snapshot::decode(&delta, Some(&base)).unwrap(), snap);
+    }
+
+    #[test]
+    fn hostile_combat_values_are_rejected() {
+        let snap = Snapshot {
+            tick: Tick(10),
+            own_combat: Some(OwnCombat::default()),
+            ..Default::default()
+        };
+        let bytes = snap.encode(None);
+        // Byte layout: type, tick(4), age, input back, flags, then combat: health first.
+        let health_at = 8;
+        assert_eq!(bytes[health_at], MAX_HEALTH);
+        let mut bad = bytes.clone();
+        bad[health_at] = 101;
+        assert_eq!(Snapshot::decode(&bad, None), Err(DecodeError::BadValue));
+        let mut bad = bytes;
+        bad[health_at + 2] = 9; // weapon slot out of range
+        assert_eq!(Snapshot::decode(&bad, None), Err(DecodeError::BadValue));
+    }
+
+    #[test]
+    fn reliable_messages_round_trip() {
+        for m in [
+            ReliableMessage::Kill {
+                tick: Tick(123_456),
+                killer: 3,
+                victim: 200,
+                weapon: 1,
+                headshot: true,
+            },
+            ReliableMessage::Spawn {
+                tick: Tick(9),
+                player: 15,
+            },
+        ] {
+            let b = m.encode();
+            assert!(b.len() <= 12);
+            assert_eq!(ReliableMessage::decode(&b).unwrap(), m);
+            assert!(ReliableMessage::decode(&b[..b.len() - 1]).is_err());
+        }
+        assert!(ReliableMessage::decode(&[MSG_SNAPSHOT, 0, 0, 0, 0]).is_err());
     }
 
     #[test]

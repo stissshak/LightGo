@@ -12,6 +12,8 @@ use std::time::Duration;
 use lg_engine::FrameInput;
 use lg_math::Transform;
 
+use crate::hud::HudState;
+
 /// A player to draw (not the local one: you don't see your own body in first person).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerView {
@@ -28,6 +30,24 @@ pub struct View {
     /// Vertical field of view, radians.
     pub fov_y: f32,
     pub players: Vec<PlayerView>,
+    /// Weapon effects to draw this frame (tracers, rockets, explosions).
+    pub effects: Vec<EffectView>,
+}
+
+/// What kind of effect (picks the color).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectKind {
+    Tracer,
+    Rocket,
+    Explosion,
+}
+
+/// One weapon effect: the unit cube (`lg_assets::primitives::unit_cube`) placed, rotated
+/// and stretched by `transform`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectView {
+    pub kind: EffectKind,
+    pub transform: Transform,
 }
 
 pub trait Session {
@@ -45,4 +65,8 @@ pub trait Session {
 
     /// What the window title should say.
     fn title(&self) -> String;
+
+    /// Put this frame's gameplay data (health, ammo, hit marker, kill feed, death screen)
+    /// into the HUD. The default (offline play: no weapons yet) leaves it untouched.
+    fn fill_hud(&self, _hud: &mut HudState) {}
 }

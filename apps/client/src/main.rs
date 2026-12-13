@@ -12,7 +12,8 @@
 //! window input into a `FrameInput`, asks the session for a [`View`] and draws it.
 //!
 //! Controls: click to capture the mouse, WASD to move, Space to jump, Ctrl or C to crouch,
-//! mouse to look, F3 toggles the HUD's FPS / network line. Escape releases the mouse;
+//! mouse to look, left mouse fires, R reloads, 1 / 2 select rifle / rocket launcher
+//! (online), F3 toggles the HUD's FPS / network line. Escape releases the mouse;
 //! Escape again (or closing the window) quits.
 //!
 //! Environment variables:
@@ -41,6 +42,7 @@
 //! KWin: the line then flags it, because that number says nothing about engine speed.
 
 mod bots;
+mod effects;
 mod game;
 mod hud;
 mod net_game;
@@ -60,6 +62,7 @@ use lg_render::{
 };
 
 use crate::bots::Bots;
+use crate::effects::EffectMeshes;
 use crate::game::Game;
 use crate::hud::Hud;
 use crate::net_game::NetGame;
@@ -78,6 +81,8 @@ struct Client {
     session: Option<Box<dyn Session>>,
     /// The player model, if anything needs it (network mode or demo bots).
     player_meshes: Option<PlayerMeshes>,
+    /// Weapon effect meshes (network mode only: offline has no weapons yet).
+    effect_meshes: Option<EffectMeshes>,
     /// `LIGHTGO_DEMO_BOTS` fake players (render-only), if requested.
     bots: Option<Bots>,
     /// Dynamic instances for this frame (reused, so building it doesn't allocate).
@@ -113,6 +118,7 @@ impl Client {
             renderer: None,
             session: None,
             player_meshes: None,
+            effect_meshes: None,
             bots: None,
             instances: Vec::new(),
             title: String::new(),
@@ -154,6 +160,9 @@ impl App for Client {
         let bot_count = bots::count_from_env();
         if self.connect.is_some() || bot_count.is_some() {
             self.player_meshes = Some(PlayerMeshes::new(&mut renderer)?);
+        }
+        if self.connect.is_some() {
+            self.effect_meshes = Some(EffectMeshes::new(&mut renderer)?);
         }
         if let (Some(count), Some(meshes)) = (bot_count, self.player_meshes) {
             self.bots = Some(Bots::new(meshes, count));
@@ -286,7 +295,14 @@ impl App for Client {
                 );
             }
         }
-        let overlay = self.hud.overlay(time, renderer.surface_size());
+        if let Some(effects) = &self.effect_meshes {
+            for e in &view.effects {
+                effects.push(&mut self.instances, e);
+            }
+        }
+        let overlay = self
+            .hud
+            .overlay(time, renderer.surface_size(), |h| session.fill_hud(h));
         renderer.render_frame(&FrameParams {
             camera_transform: view.camera,
             fov_y: view.fov_y,
@@ -319,6 +335,14 @@ fn frame_input(input: &InputState) -> FrameInput {
         fire: button(MouseButton::Left),
         alt_fire: button(MouseButton::Right),
         reload: key(KeyCode::KeyR),
+        // Keys 1/2 select the rifle/launcher (see `PlayerInput::weapon_slot`).
+        weapon_slot: if key(KeyCode::Digit1) {
+            1
+        } else if key(KeyCode::Digit2) {
+            2
+        } else {
+            0
+        },
     }
 }
 

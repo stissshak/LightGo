@@ -14,15 +14,18 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
 - `crates/lg_ecs`: our own archetype ECS.
 - `crates/lg_platform`: winit window + input as plain data.
 - `crates/lg_assets`: glTF loading into CPU data (no Vulkan; the server uses it too).
-- `crates/lg_engine`: `App` + stages/plugins, input mapping, deterministic movement (libm
-  only: see `clippy.toml` in that crate), player ECS glue. Never depends on render/platform.
+- `crates/lg_engine`: `App` + stages/plugins, input mapping, deterministic movement and
+  combat building blocks (`combat`: weapons as data, predicted weapon state, hitboxes, ray
+  casts, projectiles; libm only: see `clippy.toml` in that crate), player ECS glue. Never
+  depends on render/platform.
 - `crates/lg_render`: Vulkan backend + render modes.
 - `crates/lg_reflect` (+ `lg_reflect_derive`): `#[derive(Reflect)]`, `Value` trees, schemas,
   field paths, `TypeRegistry` (component name -> vtable). Headless.
 - `crates/lg_command`: Command API shared by the editor and the LLM/MCP front-end: stable
   `EntityId`/`Name`, JSON commands, undo/redo `History`, change events, JSON scene files.
-- `crates/lg_game`: rules shared by client and server (level collision, spawns) + the
-  `GameServer` tick and `NetSession` client frame. Headless.
+- `crates/lg_game`: rules shared by client and server (level collision, spawns, server
+  combat + lag compensation, client weapon prediction/effects/HUD data, aim bot) + the
+  `GameServer` tick and `NetSession` client frame. Headless; same libm `clippy.toml` guard.
 - `apps/client`: game client binary (`game.rs` = local simulation, `main.rs` = window glue).
 - `apps/server`: headless dedicated server binary (+ `examples/bot_client.rs` test bot).
 - `apps/levelgen`: writes `assets/levels/test_level.glb` (box-only test level).

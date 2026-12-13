@@ -16,19 +16,33 @@
 //! - [`NetSession`]: one client frame = transport update -> snapshots -> clock -> predict +
 //!   send inputs -> flush.
 //!
+//! And the combat rules (milestone 6): [`combat`] (server-only: damage, deaths, respawns,
+//! rockets), [`lagcomp`] (rewinding hitboxes for hitscan), the client's weapon prediction
+//! and effects inside [`NetSession`], [`CombatHud`] for the HUD, and [`AimBot`] for test
+//! bots. See `docs/learn/07-weapons-and-lag-compensation.md`.
+//!
 //! Dependency rule: this crate never depends on `lg_render`/`lg_platform` (the server is
 //! headless). `lg_engine` can't host the level conversion either, because it must not
 //! depend on `lg_assets`; this crate sits above both.
 
+pub mod bot;
 pub mod client;
+pub mod client_combat;
+pub mod combat;
+pub mod hud;
+pub mod lagcomp;
 pub mod level;
 pub mod server;
 pub mod spawn;
 
+pub use bot::{AimBot, BotConfig};
 pub use client::{NetSession, NetStatus, OwnView};
+pub use client_combat::{ClientCombat, ClientCombatStats, ExplosionView, ProjectileView, Tracer};
+pub use combat::{Combat, CombatStats, Fighter};
+pub use hud::{CombatHud, DamageTaken, HitMarker, KillFeedEntry};
 pub use level::{collision_from_scene, level_path};
 pub use server::{GameServer, PlayerReport};
-pub use spawn::spawn_point;
+pub use spawn::{respawn_point, spawn_point};
 
 use lg_engine::MoveConfig;
 

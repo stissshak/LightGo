@@ -446,7 +446,8 @@ fn delta_snapshots_equal_full_and_are_small() {
     );
     assert!(avg(&deltas) * 2.0 < avg(&fulls));
 
-    // Nobody moves at all: a delta is just the header.
+    // Nobody moves at all: a delta is just the header (+ the empty projectile and event
+    // counts, one byte each since milestone 6).
     let still = Snapshot {
         tick: Tick(200),
         last_processed_input: Tick(200),
@@ -464,7 +465,7 @@ fn delta_snapshots_equal_full_and_are_small() {
         bytes.len(),
         still.encode(None).len()
     );
-    assert!(bytes.len() <= 12);
+    assert!(bytes.len() <= 14);
     assert_eq!(Snapshot::decode(&bytes, Some(&base)).unwrap(), still);
 }
 

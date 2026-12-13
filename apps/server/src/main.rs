@@ -143,21 +143,33 @@ fn run(server: &mut GameServer, stop: &AtomicBool) {
 /// The once-per-second status line(s).
 fn report(server: &mut GameServer, ticks: u32) {
     let reports = server.reports();
+    let c = server.combat_stats();
     log::info!(
-        "tick {} | {ticks} ticks/s | {} player(s) | bad input msgs {}",
+        "tick {} | {ticks} ticks/s | {} player(s) | bad input msgs {} | combat: shots {} hits {} ({:.0}%) headshots {} rockets {} kills {} max rewind {:.1} ticks",
         server.current_tick().0,
         reports.len(),
-        server.bad_inputs()
+        server.bad_inputs(),
+        c.hitscan_shots,
+        c.hitscan_hits,
+        100.0 * c.hitscan_hits as f64 / c.hitscan_shots.max(1) as f64,
+        c.headshots,
+        c.rockets_fired,
+        c.kills,
+        c.max_rewind_ticks
     );
     for r in reports {
         log::info!(
-            "  player {}: rtt {:.1} ms | loss {:.1}% | missed inputs {} (total {}) | snapshots {:.1} kB/s",
+            "  player {}: rtt {:.1} ms | loss {:.1}% | missed inputs {} (total {}) | snapshots {:.1} kB/s, max {} B | health {} | K/D {}/{}",
             r.id.0,
             r.rtt_ms,
             r.loss_percent,
             r.missed_inputs,
             r.missed_total,
-            r.snapshot_bytes as f64 / 1000.0
+            r.snapshot_bytes as f64 / 1000.0,
+            r.max_snapshot_bytes,
+            r.health,
+            r.kills,
+            r.deaths
         );
     }
 }

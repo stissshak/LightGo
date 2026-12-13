@@ -77,7 +77,7 @@ every packet   : protocol_id u32 | packet_type u8 | ...
 message: channel u8 | message_id u16 (reliable only) | len u16 | len bytes
 ```
 
-- `protocol_id` (`0x4C470001`, "LG" + version 1): packets from other programs or from
+- `protocol_id` (`0x4C470002`, "LG" + version 1): packets from other programs or from
   an older build are rejected after reading 4 bytes. Bump it when the format changes.
 - A payload packet carries **any number of messages** back to back, until the packet ends.
   Sending one packet with five messages is much cheaper than five packets: each UDP packet

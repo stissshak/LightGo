@@ -67,6 +67,9 @@ pub struct FrameInput {
     pub fire: bool,
     pub alt_fire: bool,
     pub reload: bool,
+    /// Weapon key pressed this frame: 0 = none, `n` = the key for slot `n` (1, 2, 3).
+    /// See [`PlayerInput::weapon_slot`].
+    pub weapon_slot: u8,
 }
 
 // Internal bitmask so latching is a single `|=`.
@@ -125,6 +128,10 @@ pub struct InputMapper {
     /// Buttons down in any frame pushed since the last tick. Reset after every tick, so a
     /// button released before the next tick doesn't register again.
     latched: u16,
+    /// Newest weapon key pressed since the last tick (0 = none). Latched like a button, so
+    /// a quick tap between two ticks still switches; reset after every tick, because a
+    /// selection is a one-off request, not something held.
+    weapon_select: u8,
 }
 
 impl Default for InputMapper {
@@ -145,6 +152,7 @@ impl InputMapper {
             pending: [0.0; 2],
             held: 0,
             latched: 0,
+            weapon_select: 0,
         }
     }
 
@@ -175,6 +183,7 @@ impl InputMapper {
         self.pending = [0.0; 2];
         self.held = 0;
         self.latched = 0;
+        self.weapon_select = 0;
     }
 
     /// Record one frame of input. Call once per frame, before the frame's ticks run.
@@ -189,6 +198,9 @@ impl InputMapper {
         }
         self.held = frame.button_bits();
         self.latched |= self.held;
+        if frame.weapon_slot != 0 {
+            self.weapon_select = frame.weapon_slot;
+        }
     }
 
     /// Produce the input for `tick`. `ticks_left_in_frame` is how many ticks this frame
@@ -224,11 +236,15 @@ impl InputMapper {
             jump: b & JUMP != 0,
             crouch: b & CROUCH != 0,
             buttons,
+            weapon_slot: self.weapon_select,
+            // Filled in by the network client (it knows the interpolation render time).
+            view_age: 0,
         };
 
         // This tick consumed the taps. The next frame's `push_frame` decides what is
         // still down.
         self.latched = 0;
+        self.weapon_select = 0;
 
         // `look` is already a whole number of units and the axes are -1/0/1, so this is a
         // no-op numerically; it guarantees the "always quantized" promise.
@@ -350,6 +366,19 @@ mod tests {
             let out: Vec<_> = m.map_frame(&jump, Tick(t), 1).collect();
             assert!(out[0].jump);
         }
+    }
+
+    #[test]
+    fn weapon_select_is_a_one_tick_request() {
+        let mut m = InputMapper::default();
+        let two = FrameInput {
+            weapon_slot: 2,
+            ..FrameInput::default()
+        };
+        // Tapped in a frame that runs no tick: delivered with the next tick, once.
+        assert_eq!(m.map_frame(&two, Tick(1), 0).count(), 0);
+        let out: Vec<_> = m.map_frame(&FrameInput::default(), Tick(1), 2).collect();
+        assert_eq!((out[0].weapon_slot, out[1].weapon_slot), (2, 0));
     }
 
     #[test]

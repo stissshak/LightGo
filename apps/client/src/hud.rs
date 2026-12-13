@@ -5,9 +5,10 @@
 //! The HUD keeps no state of its own besides the F3 toggle and the FPS/status text that
 //! [`Hud`] refreshes once per second.
 //!
-//! `HudState` is a placeholder data source: gameplay (weapons, health, kills) will fill
-//! it from the simulation later. Until then the client shows the crosshair and the
-//! status line, and `LIGHTGO_HUD_DEMO=1` fills every field with demo values for
+//! Gameplay data (health, ammo, hit marker, kill feed, death screen) comes from the
+//! session each frame ([`Session::fill_hud`](crate::session::Session::fill_hud); online
+//! that's `lg_game::CombatHud` converted in `net_game.rs`). Offline there are no weapons
+//! yet, so it shows the crosshair and the status line; `LIGHTGO_HUD_DEMO=1` fills every field with demo values for
 //! screenshots (`LIGHTGO_HUD_DEMO=dead` shows the death screen instead).
 //!
 //! Layout is in screen pixels, recomputed every frame from the current window size, with
@@ -139,12 +140,22 @@ impl Hud {
         self.net_status = net_status;
     }
 
-    /// This frame's HUD for a `size` (width, height) pixel screen.
+    /// This frame's HUD for a `size` (width, height) pixel screen. `fill` adds the
+    /// game's data (not used in demo mode).
     #[must_use]
-    pub fn overlay(&self, time: f32, size: (u32, u32)) -> Overlay {
+    pub fn overlay(
+        &self,
+        time: f32,
+        size: (u32, u32),
+        fill: impl FnOnce(&mut HudState),
+    ) -> Overlay {
         let mut state = match self.demo {
             Some(dead) => HudState::demo(time, self.fps, &self.net_status, dead),
-            None => HudState::placeholder(self.fps, &self.net_status),
+            None => {
+                let mut s = HudState::placeholder(self.fps, &self.net_status);
+                fill(&mut s);
+                s
+            }
         };
         state.show_status = self.show_status;
         build_overlay(&state, size)

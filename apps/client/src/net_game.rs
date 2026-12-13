@@ -3,7 +3,8 @@
 //! The simulation of our own player runs here too, but only as a *prediction*: the server
 //! is the authority, and [`NetSession`] (in `lg_game`, shared with the headless test bot)
 //! corrects us when we disagree. This file only adds what a human player needs on top:
-//! keyboard/mouse input through [`InputMapper`], a camera, and other players to draw.
+//! keyboard/mouse input through [`InputMapper`], a camera, other players (dead ones lying
+//! down), weapon effects to draw, and the HUD data (`lg_game::CombatHud` -> [`HudState`]).
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -15,7 +16,8 @@ use lg_game::{NetSession, NetStatus};
 use lg_math::{Quat, Transform, Vec3};
 use lg_net::transport::SimConfig;
 
-use crate::session::{PlayerView, Session, View};
+use crate::hud::HudState;
+use crate::session::{EffectKind, EffectView, PlayerView, Session, View};
 
 pub struct NetGame {
     session: NetSession,
@@ -98,15 +100,26 @@ impl Session for NetGame {
             .into_iter()
             .map(|r| PlayerView {
                 id: r.id,
-                transform: Transform {
-                    translation: r.state.position,
-                    rotation: Quat::from_rotation_y(r.state.yaw),
-                    // The model is built standing; squash it to show a crouch.
-                    scale: if r.state.crouched {
-                        Vec3::new(1.0, crouch_height / stand_height, 1.0)
-                    } else {
-                        Vec3::ONE
-                    },
+                transform: if r.state.alive {
+                    Transform {
+                        translation: r.state.position,
+                        rotation: Quat::from_rotation_y(r.state.yaw),
+                        // The model is built standing; squash it to show a crouch.
+                        scale: if r.state.crouched {
+                            Vec3::new(1.0, crouch_height / stand_height, 1.0)
+                        } else {
+                            Vec3::ONE
+                        },
+                    }
+                } else {
+                    // Dead: tip the model forward onto its face around the feet, lifted
+                    // by half its depth so it lies on the floor instead of in it.
+                    Transform {
+                        translation: r.state.position + Vec3::Y * 0.18,
+                        rotation: Quat::from_rotation_y(r.state.yaw)
+                            * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                        scale: Vec3::ONE,
+                    }
                 },
             })
             .collect();
@@ -114,7 +127,49 @@ impl Session for NetGame {
             camera: self.camera,
             fov_y: self.fov_y,
             players,
+            effects: self.effects(),
         }
+    }
+
+    fn fill_hud(&self, hud: &mut HudState) {
+        if !matches!(self.session.status(), NetStatus::Playing(_)) {
+            return;
+        }
+        let c = self.session.hud();
+        let me = c.player_id;
+        let name = |id: u32| {
+            if Some(id) == me {
+                "You".to_owned()
+            } else {
+                format!("Player {id}")
+            }
+        };
+        hud.health = f32::from(c.health);
+        hud.max_health = f32::from(c.max_health);
+        hud.ammo_in_mag = u32::from(c.ammo);
+        // Reserve ammo is unlimited: show the magazine size ("23 / 30").
+        hud.ammo_reserve = u32::from(c.magazine);
+        hud.reloading = c.reloading;
+        hud.weapon_name = capitalize(c.weapon_name);
+        hud.alive = c.alive;
+        hud.respawn_in_secs = c.respawn_in_secs.unwrap_or(0.0);
+        hud.hit_marker_age = c.hit_markers.last().map(|h| h.age_secs);
+        hud.kill_feed = c
+            .kill_feed
+            .iter()
+            .map(|k| {
+                let verb = if k.killer == k.victim {
+                    format!("{} [{}] themselves", name(k.killer), k.weapon)
+                } else {
+                    format!("{} [{}] {}", name(k.killer), k.weapon, name(k.victim))
+                };
+                if k.headshot {
+                    format!("{verb} (headshot)")
+                } else {
+                    verb
+                }
+            })
+            .collect();
     }
 
     fn clear_input(&mut self) {
@@ -130,7 +185,7 @@ impl Session for NetGame {
         let net = self.session.transport_stats().unwrap_or_default();
         let clock = rep.clock();
         format!(
-            "{:?} | tick {} | server ~{:.0} | rtt {:.1} ms | loss {:.1}% | corrections {} | time scale {:.3} | players {}",
+            "{:?} | tick {} | server ~{:.0} | rtt {:.1} ms | loss {:.1}% | corrections {} | time scale {:.3} | players {} | K/D {}/{}",
             self.session.status(),
             rep.current_tick().map_or(0, |t| t.0),
             clock.server_tick_estimate().unwrap_or(0.0),
@@ -139,6 +194,8 @@ impl Session for NetGame {
             rep.stats().corrections,
             clock.time_scale(),
             self.session.remote_players().len() + 1,
+            self.session.hud().kills,
+            self.session.hud().deaths,
         )
     }
 
@@ -153,6 +210,62 @@ impl Session for NetGame {
             }
         }
     }
+}
+
+impl NetGame {
+    /// Tracers, rockets and explosions as stretched unit cubes. Rendering only, so std
+    /// trig (inside `Quat::from_rotation_arc`) is fine here.
+    fn effects(&self) -> Vec<EffectView> {
+        let mut out = Vec::new();
+        for t in self.session.tracers() {
+            let d = t.to - t.from;
+            let len = d.length();
+            if len < 0.05 {
+                continue;
+            }
+            out.push(EffectView {
+                kind: EffectKind::Tracer,
+                transform: Transform {
+                    translation: (t.from + t.to) * 0.5,
+                    rotation: Quat::from_rotation_arc(Vec3::Z, d / len),
+                    scale: Vec3::new(0.015, 0.015, len),
+                },
+            });
+        }
+        for p in self.session.projectiles() {
+            let v = p.velocity.normalize_or(Vec3::Z);
+            out.push(EffectView {
+                kind: EffectKind::Rocket,
+                transform: Transform {
+                    translation: p.position,
+                    rotation: Quat::from_rotation_arc(Vec3::Z, v),
+                    scale: Vec3::new(0.12, 0.12, 0.45),
+                },
+            });
+        }
+        for e in self.session.explosions() {
+            let t = (e.age_secs / lg_game::client_combat::EXPLOSION_SECS).clamp(0.0, 1.0);
+            // Grows fast, then shrinks away.
+            let size = 2.5 * (1.0 - (1.0 - t) * (1.0 - t)) * (1.0 - t * t) + 0.05;
+            out.push(EffectView {
+                kind: EffectKind::Explosion,
+                transform: Transform {
+                    translation: e.position,
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::splat(size),
+                },
+            });
+        }
+        out
+    }
+}
+
+/// "rifle" -> "Rifle".
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 impl Drop for NetGame {
