@@ -120,6 +120,9 @@ struct Editor {
     /// Play started or stopped since the last rendered frame: a camera cut for the
     /// denoiser (`FrameParams::reset_history`).
     camera_cut: bool,
+    /// A cut requested last frame, applied to the frame about to be rendered (the first
+    /// one that shows the new camera).
+    camera_cut_due: bool,
     /// The fly camera holds (locks) the mouse.
     fly_captured: bool,
     title: String,
@@ -169,6 +172,7 @@ impl Editor {
             play_camera: None,
             play_captured: false,
             camera_cut: false,
+            camera_cut_due: false,
             fly_captured: false,
             title: String::new(),
             start: now,
@@ -645,7 +649,16 @@ impl App for Editor {
         renderer.set_denoise_settings(&denoise_settings(doc.world()));
         renderer.set_post_settings(&post_settings(doc.world()));
         let ppp = self.egui_ctx.pixels_per_point();
-        let cut = std::mem::take(&mut self.camera_cut) | self.ui.take_camera_cut();
+        // Camera cuts requested *during* this frame (Play/Stop, Focus, Reset camera: UI
+        // and remote requests run after `view` was computed above) change what the
+        // *next* frame shows, so they reset the history on the next rendered frame.
+        // Resetting now would throw away history for a frame that still shows the old
+        // camera, and the next frame would blend the old view into the new one (only the
+        // renderer's own 2.5 m jump detector caught that before).
+        let cut = std::mem::replace(
+            &mut self.camera_cut_due,
+            std::mem::take(&mut self.camera_cut) | self.ui.take_camera_cut(),
+        );
         renderer.render_frame(&FrameParams {
             time: running.as_secs_f32(),
             viewport: viewport_pixels(self.ui.viewport.rect, ppp),
