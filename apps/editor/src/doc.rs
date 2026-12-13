@@ -126,6 +126,16 @@ impl Doc {
         self.history.end_merge();
     }
 
+    /// Abort the drag in progress (Escape): back to the value from before it, without an
+    /// undo entry. See `History::cancel_merge`.
+    ///
+    /// # Errors
+    /// If the revert fails (the entity is gone).
+    pub fn cancel_merge(&mut self) -> Result<bool, CommandError> {
+        let (world, history, _) = self.split();
+        history.cancel_merge(world)
+    }
+
     /// # Errors
     /// `nothing_to_undo`, or the revert failed.
     pub fn undo(&mut self) -> Result<Response, CommandError> {

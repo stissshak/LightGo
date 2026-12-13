@@ -1128,6 +1128,34 @@ fn merge_only_joins_the_same_field_and_is_closed_by_other_steps() {
     assert_eq!(crate_x(&w), 6.0);
 }
 
+/// Cancelling a drag (Escape in the editor) restores the value from before it and leaves
+/// no undo or redo entry; with no drag open it does nothing.
+#[test]
+fn cancelled_merge_leaves_no_trace() {
+    let (mut w, mut h) = (world(), History::new());
+    run(&mut h, &mut w, CRATE);
+    let steps = h.undo_labels().count();
+    assert!(!h.cancel_merge(&mut w).unwrap(), "nothing open");
+    for x in [2.0, 3.5, 4.0] {
+        merge(&mut h, &mut w, &set_x(x));
+    }
+    h.drain_events();
+    assert!(h.cancel_merge(&mut w).unwrap());
+    assert_eq!(crate_x(&w), 1.0, "back to the value before the drag");
+    assert_eq!(h.undo_labels().count(), steps, "no undo entry");
+    assert!(!h.can_redo(), "a cancelled drag cannot be redone");
+    assert!(!h.is_merging());
+    assert!(
+        !h.drain_events().is_empty(),
+        "the restore is reported like any change"
+    );
+    // A closed drag is not cancellable.
+    merge(&mut h, &mut w, &set_x(5.0));
+    h.end_merge();
+    assert!(!h.cancel_merge(&mut w).unwrap());
+    assert_eq!(crate_x(&w), 5.0);
+}
+
 /// A rejected merge (the app's check fails) leaves the open step and world untouched.
 #[test]
 fn rejected_merge_changes_nothing() {

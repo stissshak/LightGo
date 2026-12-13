@@ -198,6 +198,16 @@ pub trait RemoteHost {
         Err(RemoteError::unsupported("step"))
     }
 
+    /// Leave play mode: the editor drops the play copy of the scene and goes back to the
+    /// world as it was before `play` (like its Stop button). Hosts without a separate play
+    /// mode either refuse or map it onto something close (the demo host pauses).
+    ///
+    /// # Errors
+    /// `unsupported` by default.
+    fn stop(&mut self, _world: &mut World) -> Result<Value, RemoteError> {
+        Err(RemoteError::unsupported("stop"))
+    }
+
     /// Gate *before* a command runs. Return an error to refuse it without touching the
     /// world, e.g. a client in online play refuses everything that
     /// [`changes_world`](lg_command::Command::changes_world): its world mirrors the
@@ -427,6 +437,7 @@ impl RemoteEndpoint {
             "screenshot" => host.screenshot(world, reply),
             "play" => reply.send_result(host.play(world)),
             "pause" => reply.send_result(host.pause(world)),
+            "stop" => reply.send_result(host.stop(world)),
             "step" => {
                 let ticks = match params.get("ticks") {
                     None | Some(Value::Null) => Some(1),

@@ -20,7 +20,7 @@
 //! for programs, `message` is written for LLMs.
 //!
 //! Methods: `hello` (auth + app name), `execute` (a Command), `status`, `screenshot`,
-//! `logs`, `play`, `pause`, `step`.
+//! `logs`, `play`, `pause`, `step`, `stop`.
 
 use serde_json::{Value, json};
 
@@ -46,6 +46,7 @@ pub const METHODS: &[&str] = &[
     "play",
     "pause",
     "step",
+    "stop",
 ];
 
 /// A failed request: machine-readable `kind` plus a message for humans and LLMs.

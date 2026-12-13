@@ -25,8 +25,9 @@ cargo run --release -p editor -- scenes/my_level.json  # a scene file
 ```
 
 Controls: hold the right mouse button + WASD/QE to fly (wheel = speed), left click to
-select, drag an arrow to move (Ctrl snaps to 0.5 m), F to focus, Ctrl+Z / Ctrl+Y, Ctrl+S,
-Ctrl+D, Del, Ctrl+P to play. Help > Controls lists them all.
+select, W / E / R for the move / rotate / scale gizmo, X for world/local space, drag a
+handle (Ctrl snaps, Esc cancels), F to focus, Ctrl+Z / Ctrl+Y, Ctrl+S, Ctrl+D, Del, Ctrl+P
+to play. Help > Controls lists them all.
 
 ## 1. Why a separate binary
 
@@ -151,19 +152,84 @@ Entities use their `BoxCollider` (in world space), or the mesh's bounds if they 
 collider. The nearest hit wins. This is a CPU test with no GPU readback, enough for
 hundreds of entities. (A large scene would use the TLAS or a BVH.)
 
-### The translate gizmo
+### The gizmo: move, rotate, scale
 
-Three arrows (X red, Y green, Z blue) drawn by egui's painter over the image. To keep
-them the same size on screen however far the object is, their world length is
-`distance * 0.18`.
+Handles drawn by egui's painter over the image (X red, Y green, Z blue), always on top:
+a gizmo hidden behind the thing it moves would be useless. To keep them the same size on
+screen however far the object is, their world size is `distance * 0.18`. W / E / R (or
+the toolbar) switch between **move** (arrows), **rotate** (rings) and **scale** (lines
+with cube tips, plus a center square). The math is pure functions in `gizmo.rs`, tested
+with the real camera projection.
 
-Dragging an arrow moves the entity **along that axis only**. Each frame we have the
-mouse ray and the axis line through the object. The new position is the **closest point
-on the axis to the mouse ray** (closest points between two lines, a 2x2 linear solve).
-We remember where on the axis the drag started (`grab_t`), so the object does not jump
-to the cursor: it moves by the difference. Ctrl rounds the coordinate to 0.5 m. If the
-axis points straight at the camera the solve is ill-conditioned, so the drag stops
-following until it is usable again.
+**Move.** Dragging an arrow moves the entity **along that axis only**. Each frame we have
+the mouse ray and the axis line through the object. The new position is the **closest
+point on the axis to the mouse ray** (closest points between two lines, a 2x2 linear
+solve). We remember where on the axis the drag started (`grab_t`), so the object does not
+jump to the cursor: it moves by the difference. If the axis points straight at the camera
+the solve is ill-conditioned, so the drag stops following until it is usable again.
+
+**Rotate: the angle between two screen vectors.** Each axis has a ring, the circle around
+the object in the plane perpendicular to that axis, projected to the screen. Grab a ring
+and move the mouse *around* the object's projected center `c`. Two vectors from `c`: to
+where the drag started (`a`) and to the cursor now (`b`). The angle between them:
+
+```text
+angle = atan2(a.x b.y - a.y b.x,  a.x b.x + a.y b.y)
+              (2D cross: ~ sin)   (dot: ~ cos)
+```
+
+`atan2(sin-ish, cos-ish)` gives a *signed* angle in (-180°, 180°], unlike `acos(dot)`,
+which forgets the direction. The editor adds up the small angle of each frame, so you can
+spin more than one full turn. Then the sign: screen y points down, so a positive angle is
+clockwise on screen. Look at an axis from its tip and a positive (right-handed) rotation
+about it goes *counter*-clockwise; look from behind and it goes clockwise. So the angle
+is negated when the axis points towards the camera. The new rotation is
+`Quat::from_axis_angle(axis, angle) * start`.
+
+The far half of each ring is drawn faint and cannot be grabbed, so where two rings cross
+on screen you get the one in front. A tilted ring is an ellipse on screen, and the angle
+swept on an ellipse is not exactly the 3D angle (a full turn is still a full turn); for
+exact values hold Ctrl (15° steps) or type into the inspector. A ring seen exactly edge-on
+is a line through the center: rotate it from another viewpoint.
+
+**Scale: along a local axis.** A `Transform` scales first, in the object's own frame
+(`world = T * R * S * local`), so `scale.x` always stretches along the object's *own* X
+axis, wherever rotation turned it. That is why the scale handles always follow the local
+axes. Dragging a cube reuses the move math on that local axis line: grabbed at distance
+`t0` from the center, now at `t`, the scale becomes `start * t / t0` (drag the tip twice
+as far out: twice the size). It stops at 0.01: through the center it would turn negative
+and mirror the object. The center square scales all three axes by `2^(pixels right-and-up
+/ 120)`; exponential, so a given mouse move feels the same at any size and never reaches
+zero.
+
+Because `BoxCollider` is in local space too (`center`, `half_extents` before the
+Transform), scaling an entity scales its collision box with it; there is nothing to
+update. Rotation is different: the collision world only has axis-aligned boxes, so a
+rotated collider becomes the axis-aligned box *around* the rotated box (exact for 90°
+turns, too fat in between). The selection outline shows exactly that box; the component's
+docs (inspector tooltip) say so too.
+
+**World vs local space** (X, or the toolbar button). World: the handles are the world
+axes. Local: the object's rotated axes, `rotation * X` and so on. For moving, only the
+line changes. For rotating, one formula serves both: rotating about a *world* axis `a` is
+`q' = R(a, θ) q`; about the object's *local* axis `e` it is `q' = q R(e, θ)`, and because
+`q R(e, θ) q⁻¹ = R(q e, θ)` (a rotation seen from a rotated frame is a rotation about the
+rotated axis), that is `R(q e, θ) q`: the same pre-multiplication, with the local axis as
+it points in the world. Scale ignores the toggle (always local, see above).
+
+**Snapping** (hold Ctrl): world-space moves round the coordinate to the grid; local-space
+moves round the *distance* moved (a rotated object has no grid of its own); rotation
+rounds the angle turned; scale rounds the scale value (cube) or the multiplier (center).
+The steps (0.5 m, 15°, 0.1 by default) are set in View > Snapping and saved to
+`editor_settings.json` in the user's config folder (`%APPDATA%\LightGo` on Windows,
+`~/.config/lightgo` on Linux): a personal preference, not part of a level.
+
+**Escape cancels a drag.** A drag is one merged undo step (next section). Cancelling must
+leave *no* trace, so it is not an undo (that would put the drag on the redo stack):
+`History::cancel_merge` applies the open step's revert command and drops the step. While
+dragging, the cursor position used for the math is clamped to the viewport, so dragging
+off the window or over a panel cannot throw the object kilometers away; the cursor shows
+a grab hand over handles and while dragging.
 
 ## 5. Every edit is a command, and a drag is one undo step
 
@@ -223,7 +289,9 @@ While playing:
   Stop never tries to undo something that happened in the discarded world;
 - click the view to control the player (the mouse is captured; Esc releases it);
 - MCP `pause` / `step` / `play` control the simulation. `play` while editing enters play
-  mode.
+  mode, `stop` leaves it (the same code path as the Stop button; `status` reports
+  `is_playing`). `stop` is a `RemoteHost` hook with an "unsupported" default, so the game
+  client, which has no edit world to go back to, simply refuses it.
 
 ## 7. Files
 
@@ -235,7 +303,8 @@ import the scene with its ids), so Ctrl+Z after an accidental Open brings your w
 ## 8. Testing an editor without clicking
 
 Most of the editor is pure functions that tests call directly: the inspector's
-value-to-command mapping, merge/undo, ray picking, the gizmo's axis math, the egui
+value-to-command mapping, merge/undo, ray picking, the gizmo math (move/rotate/scale,
+snapping, local/world, one undo step per drag, Escape cancel), the egui
 texture-delta planning, and play/stop restore. The rest is checked by running the real
 binary with environment variables:
 
@@ -244,11 +313,12 @@ LIGHTGO_SMOKE_TEST_SECS=6 LIGHTGO_EDITOR_SELECT=crate_a \
 LIGHTGO_SCREENSHOT=target/screenshots/editor.png cargo run -p editor
 ```
 
-`LIGHTGO_EDITOR_PLAY=1` starts play mode. And a script can drive `lightgo-mcp` over stdio
+`LIGHTGO_EDITOR_PLAY=1` starts play mode; `LIGHTGO_EDITOR_GIZMO=rotate` (or `scale`,
+`translate`) and `LIGHTGO_EDITOR_SPACE=local` pick the gizmo for a screenshot. And a script can drive `lightgo-mcp` over stdio
 while the editor runs: that is how the "LLM edits, inspector updates" screenshot was made.
 
 ## 9. Not done yet
 
-Rotate/scale gizmos, multi-selection, an entity hierarchy with parents, a real file
+Multi-selection, an entity hierarchy with parents, a real file
 dialog, adding *new* meshes at runtime (only meshes loaded at startup can be used), and
 undo of play-mode edits after Stop (by design they are gone).

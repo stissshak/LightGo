@@ -72,7 +72,7 @@ pub fn demo_app(tick_hz: u32) -> App {
     app
 }
 
-/// The demo's hooks: pause/play/step, status with fps, deferred screenshots.
+/// The demo's hooks: pause/play/step/stop, status with fps, deferred screenshots.
 #[derive(Debug)]
 pub struct DemoHost {
     pub paused: bool,
@@ -120,6 +120,15 @@ impl RemoteHost for DemoHost {
     fn pause(&mut self, _world: &mut World) -> Result<Value, RemoteError> {
         self.paused = true;
         Ok(json!({"paused": true}))
+    }
+
+    /// The demo has no edit world to go back to, so `stop` just pauses (and drops queued
+    /// steps): the closest thing, and it lets tools test the call.
+    fn stop(&mut self, _world: &mut World) -> Result<Value, RemoteError> {
+        self.paused = true;
+        self.pending_steps = 0;
+        Ok(json!({"stopped": true, "paused": true,
+                  "note": "headless demo: no play mode, so stop pauses the simulation"}))
     }
 
     fn step(&mut self, world: &mut World, ticks: u32) -> Result<Value, RemoteError> {

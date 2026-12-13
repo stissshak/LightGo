@@ -11,6 +11,9 @@
 //!   paused one. The hooks only *record* the request; `main.rs` applies it right after the
 //!   pump (entering play mode swaps the world, which must not happen in the middle of a
 //!   pump that borrows it).
+//! - `stop` leaves play mode, exactly like the toolbar's Stop button: the play copy is
+//!   dropped and the scene is back to how it was before Play. Stopping while already
+//!   editing is not an error (the caller gets what it asked for: the editor is editing).
 //! - `status` reports the editor's mode, selection, scene file and dirty flag.
 
 use lg_command::Command;
@@ -26,6 +29,8 @@ pub enum SimRequest {
     Resume,
     Pause,
     Step(u32),
+    /// Leave play mode (the toolbar's Stop).
+    Stop,
 }
 
 /// What the editor tells and lets the endpoint do. `main.rs` refreshes the read-only
@@ -56,6 +61,7 @@ impl RemoteHost for EditorHooks {
             (true, true) => "playing (paused)",
         };
         m.insert("mode".into(), json!(mode));
+        m.insert("is_playing".into(), json!(self.playing));
         m.insert("paused".into(), json!(self.paused));
         m.insert(
             "fps".into(),
@@ -91,7 +97,7 @@ impl RemoteHost for EditorHooks {
             self.sim_requests.push(SimRequest::StartPlay);
             Ok(
                 json!({"playing": true, "note": "entering play mode: the scene is copied and \
-                the game runs in the copy; the editor's Stop button discards it"}),
+                the game runs in the copy; Stop (the editor's button or the stop tool) discards it"}),
             )
         }
     }
@@ -116,6 +122,17 @@ impl RemoteHost for EditorHooks {
         }
         self.sim_requests.push(SimRequest::Step(ticks));
         Ok(json!({"queued_ticks": ticks, "from_tick": self.tick}))
+    }
+
+    fn stop(&mut self, _world: &mut World) -> Result<Value, RemoteError> {
+        if !self.playing {
+            return Ok(json!({"playing": false, "note": "already editing (not in play mode)"}));
+        }
+        self.sim_requests.push(SimRequest::Stop);
+        Ok(
+            json!({"playing": false, "note": "left play mode: the scene is back to how it \
+            was before play; edits made while playing are discarded"}),
+        )
     }
 
     fn check_command(&mut self, _command: &Command) -> Result<(), RemoteError> {
@@ -154,5 +171,19 @@ mod tests {
             ]
         );
         assert_eq!(h.status(&w)["mode"], "playing (paused)");
+        assert_eq!(h.status(&w)["is_playing"], true);
+    }
+
+    #[test]
+    fn stop_request_only_while_playing() {
+        let mut h = EditorHooks::default();
+        let mut w = World::new();
+        assert_eq!(h.status(&w)["is_playing"], false);
+        let r = h.stop(&mut w).unwrap();
+        assert_eq!(r["playing"], false);
+        assert!(h.sim_requests.is_empty(), "nothing to stop while editing");
+        h.playing = true;
+        h.stop(&mut w).unwrap();
+        assert_eq!(h.sim_requests, [SimRequest::Stop]);
     }
 }

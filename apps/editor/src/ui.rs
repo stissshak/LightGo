@@ -26,15 +26,16 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Pos2, Stroke};
 use lg_command::{Command, EntityRef};
 use lg_math::{Transform, Vec2, Vec3};
-use lg_reflect::{Reflect, ReflectWorldExt};
+use lg_reflect::ReflectWorldExt;
 
 use crate::camera::{FlyCamera, ViewCamera, from_ndc, to_ndc};
 use crate::console::{ConsoleState, console_ui};
 use crate::doc::Doc;
-use crate::gizmo::{self, AxisDrag};
+use crate::gizmo::{self, GizmoState};
 use crate::hierarchy::{self, HierarchyAction, HierarchyState};
 use crate::inspector::{self, InspectorAction, InspectorState};
 use crate::picking;
+use crate::settings::{self, EditorSettings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BottomTab {
@@ -102,7 +103,10 @@ pub struct EditorUi {
     pub console: ConsoleState,
     pub tab: BottomTab,
     pub dialog: Option<Dialog>,
-    pub drag: Option<AxisDrag>,
+    /// Transform gizmo: mode (move/rotate/scale), space, the drag in progress.
+    pub gizmo: GizmoState,
+    /// Persisted preferences (snap steps), see `settings.rs`.
+    pub settings: EditorSettings,
     /// The last message for the status bar (errors in red), and when it was shown.
     message: Option<(String, bool, Instant)>,
     pub viewport: ViewportFrame,
@@ -126,7 +130,8 @@ impl Default for EditorUi {
             console: ConsoleState::default(),
             tab: BottomTab::Console,
             dialog: None,
-            drag: None,
+            gizmo: GizmoState::default(),
+            settings: EditorSettings::default(),
             message: None,
             viewport: ViewportFrame::default(),
             flying: false,
@@ -142,11 +147,6 @@ impl Default for EditorUi {
 /// Tint of the toolbar while playing (Unity-style "you are in play mode" reminder).
 const PLAY_TINT: Color32 = Color32::from_rgb(40, 70, 110);
 const SELECTION_COLOR: Color32 = Color32::from_rgb(255, 170, 40);
-const AXIS_COLORS: [Color32; 3] = [
-    Color32::from_rgb(235, 75, 75),
-    Color32::from_rgb(110, 210, 80),
-    Color32::from_rgb(80, 140, 255),
-];
 
 impl EditorUi {
     /// Show a message in the status bar for a few seconds (and log it).
@@ -164,7 +164,7 @@ impl EditorUi {
     pub fn select(&mut self, id: Option<u64>) {
         if id != self.selected {
             self.inspector.clear();
-            self.drag = None;
+            self.gizmo.drag = None;
             self.hierarchy.scroll_to_selected = true;
         }
         self.selected = id;
@@ -475,6 +475,12 @@ impl EditorUi {
                         self.camera = FlyCamera::default();
                         ui.close();
                     }
+                    ui.separator();
+                    ui.menu_button("Snapping", |ui| {
+                        if settings::snap_menu(ui, &mut self.settings) {
+                            self.settings.save();
+                        }
+                    });
                 });
                 ui.menu_button("Help", |ui| {
                     if ui.button("Controls").clicked() {
@@ -529,10 +535,12 @@ impl EditorUi {
                         req.toggle_play = true;
                     }
                     ui.separator();
+                    self.gizmo.toolbar_ui(ui);
+                    ui.separator();
                     ui.label(
                         egui::RichText::new(
                             "Right mouse + WASD/QE to fly, wheel = speed. Click to select, drag \
-                             the arrows to move (Ctrl snaps).",
+                             a handle (Ctrl snaps, Esc cancels).",
                         )
                         .weak(),
                     );
@@ -793,89 +801,47 @@ impl EditorUi {
         let selected = self
             .selected
             .and_then(|id| lg_command::identity::find_by_id(world, id).map(|e| (id, e)));
-        let mut arrows = [None; 3];
-        let mut origin = None;
-        if let Some((_, e)) = selected {
-            if let Some(b) = picking::entity_box(world, e, &doc.mesh_bounds) {
-                draw_box(
-                    &painter,
-                    &view,
-                    &b,
-                    Stroke::new(2.0, SELECTION_COLOR),
-                    to_screen,
-                );
-            }
-            if let Some(t) = world.get::<Transform>(e) {
-                origin = Some(t.translation);
-                arrows = gizmo::handles(&view, t.translation).map(|seg| {
-                    seg.map(|(a, b)| (vec2_from(to_screen(a)), vec2_from(to_screen(b))))
-                });
-            }
+        if let Some((_, e)) = selected
+            && let Some(b) = picking::entity_box(world, e, &doc.mesh_bounds)
+        {
+            draw_box(
+                &painter,
+                &view,
+                &b,
+                Stroke::new(2.0, SELECTION_COLOR),
+                to_screen,
+            );
         }
-        let pointer = response.hover_pos().map(vec2_from);
-        let hovered_axis = pointer
-            .and_then(|p| gizmo::hovered_axis(p, &arrows, gizmo::GRAB_DISTANCE))
-            .filter(|_| self.drag.is_none());
-        for (axis, seg) in arrows.iter().enumerate() {
-            if let Some((a, b)) = seg {
-                let active =
-                    self.drag.is_some_and(|d| d.axis == axis) || hovered_axis == Some(axis);
-                let color = if active {
-                    Color32::from_rgb(255, 240, 120)
-                } else {
-                    AXIS_COLORS[axis]
-                };
-                let (a, b) = (egui::pos2(a.x, a.y), egui::pos2(b.x, b.y));
-                painter.line_segment([a, b], Stroke::new(if active { 4.0 } else { 3.0 }, color));
-                painter.circle_filled(b, if active { 6.5 } else { 5.0 }, color);
-                painter.text(
-                    b + egui::vec2(8.0, -8.0),
-                    egui::Align2::LEFT_BOTTOM,
-                    ["X", "Y", "Z"][axis],
-                    egui::FontId::proportional(13.0),
-                    color,
-                );
-            }
+        let selected_transform =
+            selected.and_then(|(id, e)| world.get::<Transform>(e).map(|t| (id, *t)));
+        if !self.flying && !ui.ctx().egui_wants_keyboard_input() {
+            self.gizmo.shortcuts(ui.ctx());
         }
-
-        // Gizmo drag: begin on a drag that started over an arrow.
         let ray_at = |p: Pos2| view.ray(to_ndc(vec2_from(p), min, size));
-        if response.drag_started_by(egui::PointerButton::Primary) {
-            let press = ui.input(|i| i.pointer.press_origin());
-            let axis = press
-                .and_then(|p| gizmo::hovered_axis(vec2_from(p), &arrows, gizmo::GRAB_DISTANCE));
-            if let (Some(axis), Some((id, _)), Some(start), Some(p)) =
-                (axis, selected, origin, press)
-            {
-                self.drag = AxisDrag::begin(id, axis, start, ray_at(p));
-            }
+        let gizmo_out = self.gizmo.viewport_ui(
+            ui,
+            &gizmo::ViewportCtx {
+                response: &response,
+                painter: &painter,
+                view: &view,
+                to_screen: &to_screen,
+                ray_at: &ray_at,
+            },
+            doc,
+            selected_transform,
+            &self.settings.snap,
+        );
+        if let Some(e) = gizmo_out.error {
+            self.message(e, true);
         }
-        if let Some(drag) = self.drag {
-            if response.dragged_by(egui::PointerButton::Primary) {
-                let snap = ui
-                    .input(|i| i.modifiers.command)
-                    .then_some(gizmo::SNAP_STEP);
-                if let Some(p) = response.interact_pointer_pos()
-                    && let Some(pos) = drag.position(ray_at(p), snap)
-                {
-                    let cmd = Command::SetField {
-                        entity: EntityRef::Id(drag.entity),
-                        component: "Transform".into(),
-                        path: "translation".into(),
-                        value: pos.to_value(),
-                    };
-                    if let Err(e) = doc.execute_merge(&cmd) {
-                        self.message(format!("move: {e}"), true);
-                        self.drag = None;
-                    }
-                }
-            }
-            if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
-                self.drag = None;
-                doc.end_merge();
-            }
-        } else if response.clicked_by(egui::PointerButton::Primary) {
-            // Click (no drag): pick.
+        if let Some(i) = gizmo_out.info {
+            self.message(i, false);
+        }
+        if !gizmo_out.busy
+            && self.gizmo.drag.is_none()
+            && response.clicked_by(egui::PointerButton::Primary)
+        {
+            // Click (no drag, not on a handle): pick.
             if let Some(p) = response.interact_pointer_pos() {
                 let (o, d) = ray_at(p);
                 let hit = picking::pick(doc.world(), o, d, &doc.mesh_bounds).map(|(id, _)| id);
@@ -1010,9 +976,23 @@ const HELP: &[(&str, &str)] = &[
     ("Mouse wheel", "fly speed"),
     ("Left click", "select (in the view or the hierarchy)"),
     (
-        "Drag an arrow",
-        "move along that axis; hold Ctrl to snap to 0.5 m",
+        "W / E / R",
+        "gizmo: move / rotate / scale (also in the toolbar)",
     ),
+    (
+        "X",
+        "gizmo space: world axes or the entity's own (local) axes",
+    ),
+    (
+        "Drag a handle",
+        "arrow: move along it; ring: rotate about its axis; cube: scale along it; center \
+         square: scale uniformly",
+    ),
+    (
+        "Ctrl while dragging",
+        "snap (steps in View > Snapping: 0.5 m, 15°, 0.1 by default)",
+    ),
+    ("Esc while dragging", "cancel the drag (no undo entry)"),
     ("F / double-click", "focus the selection"),
     ("F2", "rename the selection"),
     ("Ctrl+D / Del", "duplicate / delete the selection"),

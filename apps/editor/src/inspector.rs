@@ -283,7 +283,10 @@ pub fn inspector_ui(
             .default_open(true)
             .show(ui, |ui| {
                 if let Some(docs) = &schema.docs {
-                    ui.label(egui::RichText::new(first_sentence(docs)).weak().small());
+                    // The full docs on hover: limitations live there (e.g. BoxCollider's
+                    // "a rotated box collides as the axis-aligned box around it").
+                    ui.label(egui::RichText::new(first_sentence(docs)).weak().small())
+                        .on_hover_text(docs.replace("**", "").replace('`', ""));
                 }
                 let mut cx = Cx {
                     state,
