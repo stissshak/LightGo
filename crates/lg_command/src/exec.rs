@@ -122,6 +122,21 @@ fn apply_inner(
                         .map_err(|error| invalid(name, error))?;
                 }
             }
+            // Remember the scene's mesh libraries (merged with any already listed), so a
+            // later save writes them back. Not undone either: the list only says which
+            // files provide meshes; the app decides what to upload.
+            if !scene.mesh_libraries.is_empty() {
+                let mut list = world
+                    .resource::<crate::scene::MeshLibraries>()
+                    .cloned()
+                    .unwrap_or_default();
+                for path in &scene.mesh_libraries {
+                    if !list.0.contains(path) {
+                        list.0.push(path.clone());
+                    }
+                }
+                world.insert_resource(list);
+            }
             batch(world, reg, &scene.to_spawn_commands(*keep_ids))
         }
         Command::SetResource {
@@ -200,6 +215,9 @@ fn apply_inner(
                     if let Some(value) = r.get(world) {
                         scene.resources.insert(r.name(), value);
                     }
+                }
+                if let Some(libraries) = world.resource::<crate::scene::MeshLibraries>() {
+                    scene.mesh_libraries.clone_from(&libraries.0);
                 }
             }
             Ok(Applied::query(Response::Scene { scene }))

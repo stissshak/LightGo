@@ -140,6 +140,10 @@ impl RemoteHost for ClientHooks {
         }
         map.insert("level".into(), json!(self.level));
         map.insert("meshes".into(), json!(self.library.names()));
+        map.insert(
+            "mesh_libraries".into(),
+            lg_game::level::libraries_json(&self.library),
+        );
         map
     }
 

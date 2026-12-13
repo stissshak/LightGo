@@ -20,6 +20,8 @@ lg_ecs.workspace = true
 lg_reflect.workspace = true
 anyhow.workspace = true
 log.workspace = true
+# `status` replies listing the mesh libraries (level.rs `libraries_json`).
+serde_json.workspace = true
 
 [lints]
 workspace = true

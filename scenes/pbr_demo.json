@@ -1,0 +1,1495 @@
+{
+  "format": "lightgo.scene",
+  "version": 1,
+  "entities": [
+    {
+      "id": 1,
+      "name": "damaged_helmet",
+      "components": {
+        "StaticMesh": {
+          "mesh": "DamagedHelmet/mesh_helmet_LP_13930damagedHelmet/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 1.55,
+            "z": -3.0
+          },
+          "rotation": {
+            "x": 0.70710677,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 0.70710677
+          },
+          "scale": {
+            "x": 0.45,
+            "y": 0.45,
+            "z": 0.45
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "metal_rough_spheres_0",
+      "components": {
+        "StaticMesh": {
+          "mesh": "MetalRoughSpheres/Spheres/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 2.9,
+            "z": -10.0
+          },
+          "rotation": {
+            "x": -0.70710677,
+            "y": -0.0,
+            "z": -0.0,
+            "w": 0.70710677
+          },
+          "scale": {
+            "x": 0.45,
+            "y": 0.45,
+            "z": 0.45
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "metal_rough_spheres_1",
+      "components": {
+        "StaticMesh": {
+          "mesh": "MetalRoughSpheres/Spheres.001/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 2.9,
+            "z": -10.0
+          },
+          "rotation": {
+            "x": -0.70710677,
+            "y": -0.0,
+            "z": -0.0,
+            "w": 0.70710677
+          },
+          "scale": {
+            "x": 0.45,
+            "y": 0.45,
+            "z": 0.45
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "metal_rough_spheres_2",
+      "components": {
+        "StaticMesh": {
+          "mesh": "MetalRoughSpheres/Spheres.002/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 2.9,
+            "z": -10.0
+          },
+          "rotation": {
+            "x": -0.70710677,
+            "y": -0.0,
+            "z": -0.0,
+            "w": 0.70710677
+          },
+          "scale": {
+            "x": 0.45,
+            "y": 0.45,
+            "z": 0.45
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "metal_rough_spheres_3",
+      "components": {
+        "StaticMesh": {
+          "mesh": "MetalRoughSpheres/Spheres.003/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 2.9,
+            "z": -10.0
+          },
+          "rotation": {
+            "x": -0.70710677,
+            "y": -0.0,
+            "z": -0.0,
+            "w": 0.70710677
+          },
+          "scale": {
+            "x": 0.45,
+            "y": 0.45,
+            "z": 0.45
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "metal_rough_spheres_4",
+      "components": {
+        "StaticMesh": {
+          "mesh": "MetalRoughSpheres/Spheres.004/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 2.9,
+            "z": -10.0
+          },
+          "rotation": {
+            "x": -0.70710677,
+            "y": -0.0,
+            "z": -0.0,
+            "w": 0.70710677
+          },
+          "scale": {
+            "x": 0.45,
+            "y": 0.45,
+            "z": 0.45
+          }
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "alpha_TestOpaque",
+      "components": {
+        "StaticMesh": {
+          "mesh": "AlphaBlendModeTest/TestOpaqueMesh/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -7.3,
+            "y": 0.0,
+            "z": -6.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.6,
+            "y": 0.6,
+            "z": 0.6
+          }
+        }
+      }
+    },
+    {
+      "id": 8,
+      "name": "alpha_TestBlend",
+      "components": {
+        "StaticMesh": {
+          "mesh": "AlphaBlendModeTest/TestBlendMesh/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -6.4,
+            "y": 0.0,
+            "z": -6.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.6,
+            "y": 0.6,
+            "z": 0.6
+          }
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "alpha_TestCutoff25",
+      "components": {
+        "StaticMesh": {
+          "mesh": "AlphaBlendModeTest/TestCutoff25Mesh/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -5.5,
+            "y": 0.0,
+            "z": -6.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.6,
+            "y": 0.6,
+            "z": 0.6
+          }
+        }
+      }
+    },
+    {
+      "id": 10,
+      "name": "alpha_TestCutoffDefault",
+      "components": {
+        "StaticMesh": {
+          "mesh": "AlphaBlendModeTest/TestCutoffDefaultMesh/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -4.6,
+            "y": 0.0,
+            "z": -6.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.6,
+            "y": 0.6,
+            "z": 0.6
+          }
+        }
+      }
+    },
+    {
+      "id": 11,
+      "name": "alpha_TestCutoff75",
+      "components": {
+        "StaticMesh": {
+          "mesh": "AlphaBlendModeTest/TestCutoff75Mesh/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -3.6999998,
+            "y": 0.0,
+            "z": -6.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.6,
+            "y": 0.6,
+            "z": 0.6
+          }
+        }
+      }
+    },
+    {
+      "id": 12,
+      "name": "flight_helmet_Hose_low",
+      "components": {
+        "StaticMesh": {
+          "mesh": "FlightHelmet/Hose_low/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 3.2,
+            "y": 0.0,
+            "z": -4.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 3.0,
+            "y": 3.0,
+            "z": 3.0
+          }
+        }
+      }
+    },
+    {
+      "id": 13,
+      "name": "flight_helmet_RubberWood_low",
+      "components": {
+        "StaticMesh": {
+          "mesh": "FlightHelmet/RubberWood_low/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 3.2,
+            "y": 0.0,
+            "z": -4.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 3.0,
+            "y": 3.0,
+            "z": 3.0
+          }
+        }
+      }
+    },
+    {
+      "id": 14,
+      "name": "flight_helmet_GlassPlastic_low",
+      "components": {
+        "StaticMesh": {
+          "mesh": "FlightHelmet/GlassPlastic_low/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 3.2,
+            "y": 0.0,
+            "z": -4.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 3.0,
+            "y": 3.0,
+            "z": 3.0
+          }
+        }
+      }
+    },
+    {
+      "id": 15,
+      "name": "flight_helmet_MetalParts_low",
+      "components": {
+        "StaticMesh": {
+          "mesh": "FlightHelmet/MetalParts_low/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 3.2,
+            "y": 0.0,
+            "z": -4.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 3.0,
+            "y": 3.0,
+            "z": 3.0
+          }
+        }
+      }
+    },
+    {
+      "id": 16,
+      "name": "flight_helmet_LeatherParts_low",
+      "components": {
+        "StaticMesh": {
+          "mesh": "FlightHelmet/LeatherParts_low/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 3.2,
+            "y": 0.0,
+            "z": -4.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 3.0,
+            "y": 3.0,
+            "z": 3.0
+          }
+        }
+      }
+    },
+    {
+      "id": 17,
+      "name": "flight_helmet_Lenses_low",
+      "components": {
+        "StaticMesh": {
+          "mesh": "FlightHelmet/Lenses_low/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 3.2,
+            "y": 0.0,
+            "z": -4.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 3.0,
+            "y": 3.0,
+            "z": 3.0
+          }
+        }
+      }
+    },
+    {
+      "id": 18,
+      "name": "floor",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "floor_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": -0.25,
+            "z": 0.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 40.0,
+            "y": 0.5,
+            "z": 40.0
+          }
+        }
+      }
+    },
+    {
+      "id": 19,
+      "name": "wall_north",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "wall_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 2.0,
+            "z": -19.75
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 40.0,
+            "y": 4.0,
+            "z": 0.5
+          }
+        }
+      }
+    },
+    {
+      "id": 20,
+      "name": "wall_south",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "wall_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 2.0,
+            "z": 19.75
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 40.0,
+            "y": 4.0,
+            "z": 0.5
+          }
+        }
+      }
+    },
+    {
+      "id": 21,
+      "name": "wall_west",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "wall_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -19.75,
+            "y": 2.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.5,
+            "y": 4.0,
+            "z": 39.0
+          }
+        }
+      }
+    },
+    {
+      "id": 22,
+      "name": "wall_east",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "wall_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 19.75,
+            "y": 2.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.5,
+            "y": 4.0,
+            "z": 39.0
+          }
+        }
+      }
+    },
+    {
+      "id": 23,
+      "name": "platform",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "platform_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 8.75,
+            "y": 0.75,
+            "z": -13.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 4.5,
+            "y": 1.5,
+            "z": 5.0
+          }
+        }
+      }
+    },
+    {
+      "id": 24,
+      "name": "ledge",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "ledge_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -9.0,
+            "y": 0.3,
+            "z": -13.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 4.0,
+            "y": 0.6,
+            "z": 3.0
+          }
+        }
+      }
+    },
+    {
+      "id": 25,
+      "name": "step_5",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 6.25,
+            "y": 0.75,
+            "z": -13.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.5,
+            "y": 1.5,
+            "z": 3.0
+          }
+        }
+      }
+    },
+    {
+      "id": 26,
+      "name": "step_4",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 5.75,
+            "y": 0.6,
+            "z": -13.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.5,
+            "y": 1.2,
+            "z": 3.0
+          }
+        }
+      }
+    },
+    {
+      "id": 27,
+      "name": "crate_c",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "crate_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -1.5,
+            "y": 1.3,
+            "z": 8.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.5999999,
+            "y": 0.6,
+            "z": 0.6000004
+          }
+        }
+      }
+    },
+    {
+      "id": 28,
+      "name": "crate_d",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "crate_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 3.6,
+            "y": 0.6,
+            "z": 5.6
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 1.1999998,
+            "y": 1.2,
+            "z": 1.1999998
+          }
+        }
+      }
+    },
+    {
+      "id": 29,
+      "name": "crate_e",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "crate_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -14.25,
+            "y": 0.75,
+            "z": 12.75
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 1.5,
+            "y": 1.5,
+            "z": 1.5
+          }
+        }
+      }
+    },
+    {
+      "id": 30,
+      "name": "corridor_wall_w",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "corridor_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 12.15,
+            "y": 1.5,
+            "z": 6.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.3000002,
+            "y": 3.0,
+            "z": 16.0
+          }
+        }
+      }
+    },
+    {
+      "id": 31,
+      "name": "corridor_wall_e",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "corridor_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 14.450001,
+            "y": 1.5,
+            "z": 6.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.3000002,
+            "y": 3.0,
+            "z": 16.0
+          }
+        }
+      }
+    },
+    {
+      "id": 32,
+      "name": "corridor_roof",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "corridor_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 13.3,
+            "y": 3.1,
+            "z": 6.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 2.6000004,
+            "y": 0.20000005,
+            "z": 6.0
+          }
+        }
+      }
+    },
+    {
+      "id": 33,
+      "name": "pillar_0",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "pillar_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -12.0,
+            "y": 2.0,
+            "z": -4.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.79999924,
+            "y": 4.0,
+            "z": 0.8000002
+          }
+        }
+      }
+    },
+    {
+      "id": 34,
+      "name": "pillar_1",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "pillar_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -12.0,
+            "y": 2.0,
+            "z": 4.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.79999924,
+            "y": 4.0,
+            "z": 0.8000002
+          }
+        }
+      }
+    },
+    {
+      "id": 35,
+      "name": "pillar_2",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "pillar_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -6.0,
+            "y": 2.0,
+            "z": -4.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.8000002,
+            "y": 4.0,
+            "z": 0.8000002
+          }
+        }
+      }
+    },
+    {
+      "id": 36,
+      "name": "pillar_3",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "pillar_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -6.0,
+            "y": 2.0,
+            "z": 4.0
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.8000002,
+            "y": 4.0,
+            "z": 0.8000002
+          }
+        }
+      }
+    },
+    {
+      "id": 37,
+      "name": "step_1",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 4.25,
+            "y": 0.15,
+            "z": -13.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.5,
+            "y": 0.3,
+            "z": 3.0
+          }
+        }
+      }
+    },
+    {
+      "id": 38,
+      "name": "step_2",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 4.75,
+            "y": 0.3,
+            "z": -13.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.5,
+            "y": 0.6,
+            "z": 3.0
+          }
+        }
+      }
+    },
+    {
+      "id": 39,
+      "name": "step_3",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 5.25,
+            "y": 0.45000002,
+            "z": -13.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.5,
+            "y": 0.90000004,
+            "z": 3.0
+          }
+        }
+      }
+    },
+    {
+      "id": 40,
+      "name": "Sun",
+      "components": {
+        "DirectionalLight": {
+          "color": {
+            "x": 1.0,
+            "y": 0.9423078,
+            "z": 0.8461539
+          },
+          "illuminance": 8.16814,
+          "angular_radius_deg": 0.27,
+          "cast_shadows": true
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 8.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "x": -0.4119253,
+            "y": 0.3236556,
+            "z": 0.0,
+            "w": 0.8518008
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          }
+        }
+      }
+    },
+    {
+      "id": 41,
+      "name": "crate_a",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "MaterialOverride": {
+          "base_color": {
+            "x": 0.95,
+            "y": 0.95,
+            "z": 0.95,
+            "w": 1.0
+          },
+          "roughness": 0.15,
+          "metallic": 1.0,
+          "emissive": null
+        },
+        "StaticMesh": {
+          "mesh": "crate_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -1.5,
+            "y": 0.5,
+            "z": 8.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          }
+        }
+      }
+    },
+    {
+      "id": 42,
+      "name": "crate_b",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "MaterialOverride": {
+          "base_color": {
+            "x": 1.0,
+            "y": 0.78,
+            "z": 0.34,
+            "w": 1.0
+          },
+          "roughness": 0.3,
+          "metallic": 1.0,
+          "emissive": null
+        },
+        "StaticMesh": {
+          "mesh": "crate_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -0.4,
+            "y": 0.4,
+            "z": 8.6
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.8,
+            "y": 0.8,
+            "z": 0.8000002
+          }
+        }
+      }
+    }
+  ],
+  "resources": {
+    "Environment": {
+      "zenith_color": {
+        "x": 0.1,
+        "y": 0.25,
+        "z": 0.65
+      },
+      "horizon_color": {
+        "x": 0.65,
+        "y": 0.72,
+        "z": 0.8
+      },
+      "ground_color": {
+        "x": 0.25,
+        "y": 0.23,
+        "z": 0.2
+      },
+      "ambient_sky_color": {
+        "x": 0.3,
+        "y": 0.36,
+        "z": 0.48
+      },
+      "ambient_ground_color": {
+        "x": 0.14,
+        "y": 0.13,
+        "z": 0.11
+      },
+      "ambient_intensity": 1.0,
+      "exposure": 0.6,
+      "shadow_samples": 4
+    }
+  },
+  "mesh_libraries": [
+    "assets/external/DamagedHelmet/glTF-Binary/DamagedHelmet.glb",
+    "assets/external/MetalRoughSpheres/glTF-Binary/MetalRoughSpheres.glb",
+    "assets/external/AlphaBlendModeTest/glTF-Binary/AlphaBlendModeTest.glb",
+    "assets/external/FlightHelmet/glTF/FlightHelmet.gltf"
+  ]
+}

@@ -94,6 +94,12 @@ pub struct UiRequests {
     pub toggle_play: bool,
     pub toggle_pause: bool,
     pub exit: bool,
+    /// Assets > "Import glTF": load this project-relative glTF file as a mesh library
+    /// (needs the renderer, so `main.rs` does it).
+    pub import_gltf: Option<String>,
+    /// File > Open of a scene whose mesh libraries are not loaded: import these, then
+    /// open the scene.
+    pub open_after_import: Option<(Vec<String>, String)>,
 }
 
 pub struct EditorUi {
@@ -123,6 +129,10 @@ pub struct EditorUi {
     environment_state: InspectorState,
     /// Mesh selected in the Assets tab.
     asset: Option<String>,
+    /// Assets tab: the glTF path typed or picked for "Import glTF".
+    import_path: String,
+    /// glTF files found in the allowed folders (refreshed when the tab opens a picker).
+    import_candidates: Vec<String>,
 }
 
 impl Default for EditorUi {
@@ -147,6 +157,8 @@ impl Default for EditorUi {
             show_environment: false,
             environment_state: InspectorState::default(),
             asset: None,
+            import_path: String::new(),
+            import_candidates: Vec::new(),
         }
     }
 }
@@ -237,7 +249,7 @@ impl EditorUi {
             egui::Panel::bottom("bottom")
                 .resizable(true)
                 .default_size(170.0)
-                .show(ui, |ui| self.bottom_panel(ui, doc));
+                .show(ui, |ui| self.bottom_panel(ui, doc, &mut req));
         }
         if self.show_hierarchy {
             egui::Panel::left("hierarchy")
@@ -266,7 +278,7 @@ impl EditorUi {
                 });
         }
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport_ui(ui, doc, info));
-        self.dialogs(ui.ctx(), doc);
+        self.dialogs(ui.ctx(), doc, &mut req);
         self.environment_window(ui.ctx(), doc);
         req
     }
@@ -627,7 +639,7 @@ impl EditorUi {
         });
     }
 
-    fn bottom_panel(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
+    fn bottom_panel(&mut self, ui: &mut egui::Ui, doc: &mut Doc, req: &mut UiRequests) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, BottomTab::Console, "Console");
             ui.selectable_value(&mut self.tab, BottomTab::Assets, "Assets");
@@ -635,13 +647,57 @@ impl EditorUi {
         ui.separator();
         match self.tab {
             BottomTab::Console => console_ui(ui, &mut self.console),
-            BottomTab::Assets => self.assets_ui(ui, doc),
+            BottomTab::Assets => self.assets_ui(ui, doc, req),
         }
     }
 
-    /// The meshes loaded at startup (the renderer can only draw those), and "spawn at
-    /// camera".
-    fn assets_ui(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
+    /// The meshes the renderer has (level file + mesh libraries), "spawn at camera", and
+    /// "Import glTF" to add another file's meshes while running.
+    fn assets_ui(&mut self, ui: &mut egui::Ui, doc: &mut Doc, req: &mut UiRequests) {
+        ui.horizontal(|ui| {
+            let folders: Vec<String> = doc
+                .paths
+                .allowed()
+                .iter()
+                .map(|a| format!("{a}/"))
+                .collect();
+            ui.label("glTF:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.import_path)
+                    .hint_text("assets/external/DamagedHelmet/glTF-Binary/DamagedHelmet.glb")
+                    .desired_width(320.0),
+            );
+            let combo = egui::ComboBox::from_id_salt("gltf_candidates")
+                .selected_text("found…")
+                .show_ui(ui, |ui| {
+                    for c in &self.import_candidates {
+                        if ui.selectable_label(self.import_path == *c, c).clicked() {
+                            self.import_path = c.clone();
+                        }
+                    }
+                    if self.import_candidates.is_empty() {
+                        ui.label("no .glb/.gltf files in the allowed folders");
+                    }
+                });
+            if combo.response.clicked() {
+                self.import_candidates = find_gltf_files(doc.paths.root(), doc.paths.allowed());
+            }
+            if ui
+                .add_enabled(
+                    !self.import_path.trim().is_empty(),
+                    egui::Button::new("Import glTF…"),
+                )
+                .on_hover_text(format!(
+                    "Load the file's meshes, materials and textures as a mesh library (names \
+                     \"<file stem>/<mesh>/<primitive>\"), without restarting. Allowed folders: {}. \
+                     The scene remembers it (mesh_libraries) when saved.",
+                    folders.join(", ")
+                ))
+                .clicked()
+            {
+                req.import_gltf = Some(self.import_path.trim().to_owned());
+            }
+        });
         ui.horizontal(|ui| {
             let can = self.asset.is_some();
             if ui
@@ -955,7 +1011,7 @@ impl EditorUi {
         }
     }
 
-    fn dialogs(&mut self, ctx: &egui::Context, doc: &mut Doc) {
+    fn dialogs(&mut self, ctx: &egui::Context, doc: &mut Doc, req: &mut UiRequests) {
         let Some(dialog) = self.dialog.clone() else {
             return;
         };
@@ -1002,7 +1058,19 @@ impl EditorUi {
                                         self.select(None);
                                         close = true;
                                     }
-                                    Err(e) => self.message(format!("Open failed: {e:#}"), true),
+                                    Err(e) => {
+                                        if let Some(m) =
+                                            e.downcast_ref::<crate::doc::MissingLibraries>()
+                                        {
+                                            // Import them first (needs the renderer),
+                                            // then open again: see main.rs.
+                                            req.open_after_import =
+                                                Some((m.libraries.clone(), path.clone()));
+                                            close = true;
+                                        } else {
+                                            self.message(format!("Open failed: {e:#}"), true);
+                                        }
+                                    }
                                 }
                             }
                             if ui.button("Cancel").clicked() {
@@ -1170,4 +1238,36 @@ mod tests {
         let p = spawn_position(&level, None);
         assert!((p - (level.position + Vec3::NEG_Z * 5.0)).length() < 1e-4);
     }
+}
+
+/// Project-relative `.glb`/`.gltf` files under the `allowed` folders of `root` (a few
+/// levels deep, sorted), for the Assets tab's import picker.
+pub fn find_gltf_files(root: &std::path::Path, allowed: &[String]) -> Vec<String> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, depth: u32, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if depth < 5 {
+                    walk(&path, root, depth + 1, out);
+                }
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("glb") || e.eq_ignore_ascii_case("gltf"))
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                // Forward slashes on every OS: the same string works in scene files.
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for folder in allowed {
+        walk(&root.join(folder), root, 0, &mut out);
+    }
+    out.sort();
+    out
 }

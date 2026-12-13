@@ -560,6 +560,8 @@ fn gather_level_instances(
                 emissive: color.and_then(|c| c.emissive),
                 ..LevelInstance::new(index, *transform)
             }),
+            // A mesh of a library missing on this machine: known, silently not drawn.
+            None if library.is_unavailable(&mesh.mesh) => {}
             None => {
                 if warned.insert(mesh.mesh.clone()) {
                     log::warn!(
