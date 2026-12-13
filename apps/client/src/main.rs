@@ -13,6 +13,14 @@
 //! - `LIGHTGO_LEVEL=path/to/level.glb` loads another glTF/GLB file.
 //! - `LIGHTGO_SENSITIVITY=0.05` mouse sensitivity in degrees per pixel (default ≈ 0.044,
 //!   like CS:GO's `sensitivity 2` × `m_yaw 0.022`).
+//! - `LIGHTGO_PRESENT_MODE=mailbox` renders uncapped (MAILBOX) instead of vsync (FIFO, the
+//!   default; `vsync` selects it explicitly). Handy for measuring raw render speed, which
+//!   vsync hides.
+//!
+//! The once-per-second FPS log line also says where the CPU waited (GPU fence, swapchain
+//! acquire, present). On Wayland a window that nobody can see (hidden behind others,
+//! minimized, or the screen is locked) is throttled by the compositor, about 20 FPS on
+//! KWin: the line then flags it, because that number says nothing about engine speed.
 
 mod game;
 
@@ -23,7 +31,7 @@ use anyhow::{Context, Result};
 use lg_engine::FrameInput;
 use lg_math::Vec2;
 use lg_platform::{App, AppControl, InputState, KeyCode, MouseButton, Window, WindowConfig};
-use lg_render::{FrameParams, Renderer};
+use lg_render::{FrameParams, PresentModePreference, Renderer, RendererOptions, WaitStats};
 
 use crate::game::Game;
 
@@ -80,7 +88,10 @@ impl Client {
 
 impl App for Client {
     fn init(&mut self, window: &Window) -> Result<()> {
-        let mut renderer = Renderer::new(window)?;
+        let options = RendererOptions {
+            present_mode: present_mode_from_env(),
+        };
+        let mut renderer = Renderer::with_options(window, options)?;
         log::info!("Rendering on {}", renderer.gpu_name());
         let level = level_path();
         let scene = lg_assets::load_gltf(&level)
@@ -172,13 +183,16 @@ impl App for Client {
         let elapsed = now - self.stats_since;
         if elapsed >= Duration::from_secs(1) {
             let eye = camera.transform.translation;
+            let fps = f64::from(self.frames_since) / elapsed.as_secs_f64();
+            let waits = renderer.take_wait_stats();
             log::info!(
-                "tick {} | {:.1} FPS | eye ({:.2}, {:.2}, {:.2})",
+                "tick {} | {fps:.1} FPS | {} | eye ({:.2}, {:.2}, {:.2}){}",
                 game.current_tick(),
-                f64::from(self.frames_since) / elapsed.as_secs_f64(),
+                format_waits(&waits),
                 eye.x,
                 eye.y,
-                eye.z
+                eye.z,
+                throttle_note(fps, &waits, elapsed)
             );
             self.frames_since = 0;
             self.stats_since = now;
@@ -219,6 +233,51 @@ fn frame_input(input: &InputState) -> FrameInput {
         fire: button(MouseButton::Left),
         alt_fire: button(MouseButton::Right),
         reload: key(KeyCode::KeyR),
+    }
+}
+
+/// Average blocking time per frame, e.g. `wait/frame: gpu 0.2 acquire 50.4 present 0.0 ms`.
+fn format_waits(waits: &WaitStats) -> String {
+    let per_frame_ms = |d: Duration| d.as_secs_f64() * 1e3 / f64::from(waits.frames.max(1));
+    format!(
+        "wait/frame: gpu {:.1} acquire {:.1} present {:.1} ms",
+        per_frame_ms(waits.fence),
+        per_frame_ms(waits.acquire),
+        per_frame_ms(waits.present)
+    )
+}
+
+/// A warning suffix for the FPS line when the frame rate is low *because the compositor is
+/// holding our swapchain images*, not because rendering is slow.
+///
+/// With vsync (FIFO) on Wayland, `vkAcquireNextImageKHR` blocks until the compositor lets
+/// the previous frame through. For a window that is not visible (behind other windows,
+/// minimized, or under the lock screen) KWin only does that at a slow fallback rate
+/// (measured: every ~50 ms, i.e. 19.7 FPS). That is the compositor saving power, not a
+/// bug: a visible window runs at the display refresh rate.
+fn throttle_note(fps: f64, waits: &WaitStats, period: Duration) -> &'static str {
+    let blocked = (waits.acquire + waits.present).as_secs_f64();
+    // Below 30 FPS and more than 3/4 of the time spent waiting on presentation.
+    if fps < 30.0 && blocked > 0.75 * period.as_secs_f64() {
+        " | throttled by the compositor (window hidden or screen locked?), not render speed"
+    } else {
+        ""
+    }
+}
+
+/// `LIGHTGO_PRESENT_MODE`: `mailbox` for uncapped rendering, otherwise vsync.
+fn present_mode_from_env() -> PresentModePreference {
+    match std::env::var("LIGHTGO_PRESENT_MODE")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "vsync" | "fifo" => PresentModePreference::Vsync,
+        "mailbox" => PresentModePreference::Mailbox,
+        other => {
+            log::warn!("Unknown LIGHTGO_PRESENT_MODE '{other}', using vsync");
+            PresentModePreference::Vsync
+        }
     }
 }
 
