@@ -42,7 +42,7 @@ pub fn spawn_point(slot: usize, world: &AabbWorld, cfg: &MoveConfig) -> (Vec3, f
 /// Radii tried for *respawns*: the whole 40 x 40 m test level, not just the middle.
 const RESPAWN_RADII: [f32; 4] = [3.0, 8.0, 13.0, 17.0];
 
-/// Where a dead player respawns: the free spot (16 angles x [`RESPAWN_RADII`]) farthest
+/// Where a dead player respawns: the free spot (16 angles x `RESPAWN_RADII`: 3, 8, 13 and 17 m) farthest
 /// from the nearest living enemy, facing the center. Spawning next to the player who just
 /// killed you (or in front of their crosshair) feels terrible, so "maximize the distance
 /// to the closest enemy" is the classic rule. Ties keep the first candidate (deterministic).

@@ -12,6 +12,17 @@
 //!   be tested without sockets.
 //!
 //! See the Networking section of the architecture doc and `docs/learn/06-netcode.md`.
+//!
+//! A small taste of the transport: packet sequence numbers are 16 bits and wrap around,
+//! so "newer than" is decided modulo 2^16.
+//!
+//! ```
+//! use lg_net::transport::sequence_greater_than;
+//!
+//! assert!(sequence_greater_than(5, 3));
+//! assert!(sequence_greater_than(1, 65_535), "1 comes right after 65535");
+//! assert!(!sequence_greater_than(65_535, 1));
+//! ```
 
 pub mod replication;
 pub mod transport;

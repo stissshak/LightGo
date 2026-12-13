@@ -1,4 +1,19 @@
 //! Math types for LightGo. Re-exports [`glam`] so every crate uses the same version.
+//!
+//! Conventions: meters, right-handed, +Y up; cameras and players look down their local -Z.
+//!
+//! ```
+//! use lg_math::{Transform, Vec3};
+//!
+//! let t = Transform {
+//!     translation: Vec3::new(0.0, 1.5, -4.0),
+//!     scale: Vec3::new(2.0, 3.0, 0.5),
+//!     ..Transform::IDENTITY
+//! };
+//! // The unit cube's corner (0.5, 0.5, 0.5) after scale, then translation.
+//! let corner = t.to_matrix().transform_point3(Vec3::splat(0.5));
+//! assert_eq!(corner, Vec3::new(1.0, 3.0, -3.75));
+//! ```
 
 pub use glam::*;
 

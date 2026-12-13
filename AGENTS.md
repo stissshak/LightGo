@@ -1,0 +1,182 @@
+# AGENTS.md: working on LightGo as a coding agent
+
+LightGo is a 3D engine for online shooters: Rust (edition 2024, MSRV 1.87) + Vulkan (`ash`)
+with hardware ray tracing, our own archetype ECS, and an authoritative dedicated server with
+client-side prediction. The owner is a solo developer *learning* Rust, Vulkan and netcode
+through it. This file is self-contained; `CLAUDE.md` holds the same rules for Claude Code,
+and `docs/learn/*.md` explain each subsystem (read the page for the area you touch).
+
+## Commands
+
+```sh
+cargo build                                    # whole workspace (needs glslc for lg_render)
+cargo test                                     # all unit, integration and doc tests
+cargo clippy --all-targets -- -D warnings      # lints are errors
+cargo fmt --check                              # rustfmt.toml: max_width = 100
+cargo doc --no-deps --workspace                # must build without warnings
+cargo +nightly miri test -p lg_ecs             # when lg_ecs (or any storage `unsafe`) changes
+cargo test -p <crate> <name> -- --nocapture    # one test with output
+```
+
+**Merge gate** (all must pass): build, test, clippy `-D warnings`, `fmt --check`, doc
+without warnings, no Vulkan validation-layer errors in a debug run of the client
+(`LIGHTGO_SMOKE_TEST_SECS=4 cargo run -p client`, then read the log), and Miri for `lg_ecs`
+or any crate whose `unsafe` code changed.
+
+## Workspace map
+
+| path | what | depends on render/platform? |
+|---|---|---|
+| `crates/lg_core` | logging (+ in-memory log ring for remote `logs`), `FixedClock`, `Tick` | no |
+| `crates/lg_math` | glam re-export + `Transform` | no |
+| `crates/lg_ecs` | archetype ECS (`World`, queries, resources, `Schedule`); contains `unsafe` | no |
+| `crates/lg_reflect`, `lg_reflect_derive` | `#[derive(Reflect)]`, `Value`, JSON Schema, `TypeRegistry` | no |
+| `crates/lg_command` | Command API: ids/names, commands, undo `History`, scene files, schemas, type catalog | no |
+| `crates/lg_engine` | `App` + fixed 64 Hz loop, deterministic movement, combat, level components, `sim_math` | no |
+| `crates/lg_assets` | glTF loading into CPU data | no |
+| `crates/lg_net` | UDP transport, snapshots, prediction, interpolation | no |
+| `crates/lg_game` | game rules shared by server and client: level loading, spawns, combat, server/client loops, bots | no |
+| `crates/lg_remote` | loopback TCP endpoint so tools drive a running app | no |
+| `crates/lg_platform` | winit window + input as plain data | yes (is platform) |
+| `crates/lg_render` | Vulkan renderer (ray traced scene, overlay/HUD) | yes (is render) |
+| `apps/client` | game client (offline, `--connect`, `--remote`) | yes |
+| `apps/server` | headless dedicated server; `examples/bot_client.rs` | no |
+| `apps/mcp` | `lightgo-mcp`, MCP server for LLMs (tools, resources, prompts) | no |
+| `apps/levelgen` | writes `assets/levels/test_level.glb` | no |
+| `apps/editor` | egui level editor (in development) | yes |
+| `shaders/` | GLSL compiled to SPIR-V by `crates/lg_render/build.rs` | |
+| `docs/learn/` | explainer per milestone; `docs/llm/`: docs for LLMs operating the engine | |
+
+## Hard rules
+
+1. **Simulation crates never depend on `lg_render` or `lg_platform`** (`lg_ecs`,
+   `lg_engine`, `lg_net`, `lg_game`, `lg_command`, `lg_reflect`, `lg_remote`, and later
+   `lg_physics`): the dedicated server is headless and links them.
+2. **Gameplay never reads wall-clock time.** Use `Tick` / `CurrentTick` and
+   `FixedClock::dt()` / `FixedDt`. Systems in `Stage::FixedUpdate` must be deterministic;
+   `Stage::Update` / `Extract` must not change server-relevant state.
+3. **Bit-exact simulation.** Client prediction compares states with `==`. In simulation code
+   only `+ - * /`, `sqrt`, `abs/min/max/clamp/floor/round/%` and glam ops built from them;
+   trig and transcendental functions come from `lg_engine::sim_math` (pure-Rust `libm`);
+   no `mul_add`, no glam helpers with hidden trig (`Quat::from_rotation_y`, `slerp`, ...).
+   Enforced by `disallowed-methods` in `crates/lg_engine/clippy.toml` and
+   `crates/lg_game/clippy.toml` (keep the two in sync). Simulate with `input.quantized()`.
+   Details: `docs/learn/04-game-loop-and-movement.md`, "Determinism rules".
+4. **The golden test** `lg_engine::demo::tests::golden_demo_final_position` pins the bits of
+   a scripted movement run. If it fails after your change, you changed simulation results:
+   that is a determinism/compatibility event, not a number to update casually. Update
+   `GOLDEN` only for an intended movement change, and say so in the commit.
+5. **Every `unsafe` block has a `// SAFETY:` comment** saying why it is sound. Storage
+   `unsafe` (mostly `lg_ecs`) must pass Miri.
+6. **Prefer the discrete GPU** (the dev machine has an RTX 4060 Laptop plus an Intel iGPU).
+   Ray tracing is required (RTX 20+ class).
+7. **Explain the why.** Comment every non-obvious concept (Vulkan objects, sync, ECS
+   storage, netcode) for a learner, and add a page under `docs/learn/` when a milestone
+   introduces a new topic.
+8. Commit only on a branch; the owner merges after review.
+
+## How to
+
+**Add a component** (editable by tools, saved in scenes):
+1. Define it next to the system that uses it with
+   `#[derive(Debug, Clone, PartialEq, lg_reflect::Reflect)]`, `#[reflect(default)]` plus a
+   `Default` impl so partial JSON works; `///` docs on the type and fields become the
+   schema docs tools show; `#[reflect(readonly)]`, `#[reflect(range(min, max))]`,
+   `#[reflect(skip)]` as needed (see `crates/lg_reflect/src/lib.rs`).
+2. Register it in `crates/lg_engine/src/reflect.rs` (`register_types`, or
+   `register_resource` for a resource), or in the app that owns it.
+3. Update the registered-type lists asserted in `crates/lg_command/src/tests.rs` and
+   `crates/lg_engine/src/reflect.rs`; it then appears in `list_component_types` and in the
+   MCP `lightgo://catalog` automatically (`crates/lg_command/src/catalog.rs` test checks
+   its minimal example works).
+
+**Add a system:** a `fn(&mut World)`; add it with
+`app.add_system(Stage::FixedUpdate, my_system)` (order of `add_system` = run order within
+a stage) or bundle it in a `Plugin` (`crates/lg_engine/src/app.rs`, `player.rs` for an
+example). Read `FixedDt` / `CurrentTick` resources, never `Instant`. If the server must
+run it too, it goes into `lg_engine`/`lg_game`, not an app.
+
+**Add a weapon:** append a `WeaponDef` row to `WEAPONS` in
+`crates/lg_engine/src/combat/weapon.rs` and bump `NUM_WEAPONS`. Then: the snapshot carries
+one ammo byte per weapon (`crates/lg_net/src/replication/messages.rs`, `encode_combat`),
+so this is a wire change (bump `PROTOCOL_ID`, see below); `PlayerInput::weapon_slot` has 2
+bits (slots 1..=3, so at most 3 weapons without changing `crates/lg_engine/src/input.rs`);
+map a key in `apps/client/src/main.rs` (`Digit1`/`Digit2`); HUD names come from
+`WeaponDef::name`. Tests: `crates/lg_engine/src/combat/`, `crates/lg_game/tests/combat.rs`.
+Background: `docs/learn/07-weapons-and-lag-compensation.md`.
+
+**Extend the snapshot / any wire format safely:**
+1. Change encode and decode together (`crates/lg_net/src/replication/messages.rs`; input
+   bytes in `crates/lg_engine/src/input.rs`), and the format comment above `encode`.
+2. Bump the low byte of `PROTOCOL_ID` in `crates/lg_net/src/transport/mod.rs` so old and
+   new builds ignore each other.
+3. Respect the size limits: one packet is at most `MAX_PACKET_SIZE` = 1200 B, a snapshot
+   must fit one message (`MAX_MESSAGE_SIZE` = 1174 B, no fragmentation). Re-check the
+   worst case (`crates/lg_game/tests/combat.rs`, 16 players + 20 rockets + 32 events) and
+   `cargo test -p lg_net bandwidth -- --nocapture`; bound every new list (`MAX_SNAPSHOT_*`).
+4. Tests: round trip full and delta (`delta_snapshots_equal_full_and_are_small`),
+   prediction stays bit-exact (`rtt_100ms_with_loss_reconciles_bit_exact`), and
+   `malformed_bytes_never_panic` (decoders must reject, never panic, on any input).
+
+**Add an MCP tool** (`apps/mcp/src/tools.rs`):
+- A new Command API op: add the `Command` variant (`crates/lg_command/src/command.rs`),
+  execute it in `exec.rs` (a mutation also returns its inverse command, which is how undo works), add it to `OPS`
+  and `op_params` in `crates/lg_command/src/schema.rs` (a compile-time match reminds you),
+  then one row in `COMMAND_TOOLS`. The schema test deserializes a sample built from it.
+- An app-side action (like `screenshot`): add the method to `crates/lg_remote`
+  (`protocol.rs` method list, a `RemoteHost` hook with a default in `endpoint.rs`,
+  implement it in `apps/client/src/remote.rs` / `crates/lg_remote/src/demo.rs`), then an
+  `Action` variant and a `Tool` entry in `tools.rs`, handled in `McpServer::run`
+  (`apps/mcp/src/lib.rs`).
+- Write descriptions for an LLM (when to use it, what returns), keep `readOnlyHint` honest,
+  and add tests to `apps/mcp/tests/mcp.rs` (in-process JSON-RPC; live tests use the demo
+  host). If tool behavior or numbers change, update `docs/llm/mcp-guide.md` /
+  `level-conventions.md`; `apps/mcp/tests/guide.rs` runs the guide's recipes verbatim.
+
+**Add a shader:** put `name.<stage>` (`.comp`, `.vert`, `.frag`, `.rgen`, ...) in
+`shaders/`; `crates/lg_render/build.rs` compiles every stage file with `glslc
+--target-env=vulkan1.3 -Werror` into `OUT_DIR`, and the renderer embeds it with
+`include_bytes!` (`crates/lg_render/src/vulkan/shader.rs`). Shared code goes in `.glsl`
+include files. `GLSLC=/path/to/glslc` overrides the compiler.
+
+**Run things:**
+```sh
+cargo run -p client                                    # offline
+cargo run -p server                                    # UDP 0.0.0.0:27015 (LIGHTGO_PORT)
+cargo run -p client -- --connect 127.0.0.1:27015       # online client
+cargo run -p server --example bot_client -- --connect 127.0.0.1:27015 --script shoot --secs 20
+cargo run -p client -- --remote                        # client + loopback control port 27016
+cargo run -p lg_remote --example headless_host         # live target for lightgo-mcp, no GPU
+cargo run -q --release -p mcp                          # the MCP server (what .mcp.json runs)
+cargo run -p levelgen                                  # regenerate the test level
+LIGHTGO_LEVEL=scenes/x.json cargo run --release -p client   # play a scene file (offline)
+LIGHTGO_NETSIM="latency=40,jitter=5,loss=2" ...       # simulate a bad network
+```
+Client env vars are listed at the top of `apps/client/src/main.rs`.
+
+**Where tests live:** unit tests in `#[cfg(test)] mod tests` (or `src/tests.rs`) of each
+crate; integration tests in `crates/lg_game/tests/` (online play, combat),
+`crates/lg_net/tests/transport.rs`, `crates/lg_remote/tests/endpoint.rs`,
+`apps/mcp/tests/` (MCP protocol, guide recipes and world numbers); the movement suite is
+`crates/lg_engine/src/movement/tests.rs`. Renderer changes have no automated test: run
+the client (smoke test, `LIGHTGO_SCREENSHOT=out.png`) and check validation output.
+
+## Pitfalls learned
+
+- **Wayland throttles hidden windows:** a minimized, covered or screen-locked client runs
+  at ~20 FPS on KWin (vsync blocks in acquire/present). The FPS log line flags it; do not
+  read it as a performance regression. While minimized nothing renders, so a remote
+  `screenshot` waits (MCP gives up after 20 s).
+- **KDE/KWin may ignore window resize requests:** the smoke test's
+  `request_inner_size(960, 540)` is not guaranteed to resize, so it does not prove
+  swapchain recreation; resize by hand to test that.
+- **The golden determinism test** fails on any change to movement math, libm, glam or a
+  disallowed std call slipping in; treat it as a compatibility alarm (rule 4).
+- Clippy's determinism guard only covers `lg_engine` and `lg_game` (nearest
+  `clippy.toml`); simulation code placed elsewhere is unguarded.
+- `Name` is not a reflected component: tools set names through `spawn {name}` / `rename`.
+- `assets/levels/test_level.glb` is generated: change `apps/levelgen`, then re-run it;
+  scene-file levels use it as their mesh library, so mesh names (`crate_cube/0`, ...) are an
+  interface (MCP guide, saved scenes).
+- `serde_json` has `preserve_order` on: field order in JSON follows declaration order,
+  and tests compare against that.

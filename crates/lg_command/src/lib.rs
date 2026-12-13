@@ -19,6 +19,7 @@
 //! - [`scene`]: JSON scene files with a version field; loading = a batch of spawns.
 //!   [`ScenePaths`] confines file access by tools to allowed project folders.
 //! - [`schema`]: JSON Schema of every command (tool input schemas for the MCP server).
+//! - [`catalog`]: every registered type with its schema and example values (read-only).
 //! - [`History::execute_value`]: the JSON-in/JSON-out entry point used by tools.
 //!
 //! Component types come from the world's [`TypeRegistry`](lg_reflect::TypeRegistry)
@@ -29,9 +30,35 @@
 //! name uniqueness, undo, events, scene format. Keeping them apart keeps `lg_reflect`
 //! small and lets the policy evolve with the editor without touching the type layer.
 //!
+//! ```
+//! use lg_command::History;
+//! use lg_ecs::World;
+//! use serde_json::json;
+//!
+//! let mut world = World::new();
+//! lg_engine::reflect::register_world_types(&mut world); // Transform, StaticMesh, ...
+//! let mut history = History::new();
+//! let spawned = history
+//!     .execute_value(&mut world, &json!({"op": "spawn", "name": "Crate",
+//!         "components": {"Transform": {"translation": [0, 0.5, 0]}}}))
+//!     .unwrap();
+//! assert_eq!(spawned["name"], "Crate");
+//! history
+//!     .execute_value(&mut world, &json!({"op": "set_field", "entity": "Crate",
+//!         "component": "Transform", "path": "translation.y", "value": 2.5}))
+//!     .unwrap();
+//! history.execute_value(&mut world, &json!({"op": "undo"})).unwrap();
+//! let y = history
+//!     .execute_value(&mut world, &json!({"op": "get_field", "entity": "Crate",
+//!         "component": "Transform", "path": "translation.y"}))
+//!     .unwrap();
+//! assert_eq!(y["value"], 0.5);
+//! ```
+//!
 //! Walkthrough: `docs/learn/09-reflection-and-commands.md`. Try it:
 //! `cargo run -p lg_command --example cli`.
 
+pub mod catalog;
 mod command;
 mod error;
 mod event;

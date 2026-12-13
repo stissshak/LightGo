@@ -20,6 +20,14 @@
 //! [`primitives`] generates simple meshes in code (the stand-in player model).
 //!
 //! Ignored for now: textures, UVs, cameras, lights, skins, animations, morph targets.
+//!
+//! ```no_run
+//! let level = lg_assets::load_gltf("assets/levels/test_level.glb")?;
+//! for node in &level.nodes {
+//!     println!("{}: mesh {}, bounds {:?}", node.name, node.mesh, node.aabb);
+//! }
+//! # Ok::<(), anyhow::Error>(())
+//! ```
 
 pub mod primitives;
 

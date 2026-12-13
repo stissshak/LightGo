@@ -1,0 +1,309 @@
+# LightGo MCP guide: operating a game world as an LLM
+
+Served by `lightgo-mcp` as `lightgo://guide`. Companion resources:
+`lightgo://level-conventions` (the numbers and rules in one page) and `lightgo://catalog`
+(every component and resource type with its JSON Schema, a minimal example and its full
+default value, plus the mesh names). Read this once before building or fixing a level.
+
+## 1. Mental model
+
+- **World** = entities + resources. An **entity** is an id with a set of typed
+  **components** (plain data: `Transform`, `StaticMesh`, ...). A **resource** is a
+  world-wide singleton (`MoveConfig`: player movement tuning).
+- **Addressing entities:** every entity has a stable numeric **id** (kept in scene files)
+  and may have a **unique name** (`"wall_north"`). Wherever a tool takes `entity`, pass
+  either the id (number) or the name (string). Prefer names: give every piece you create
+  one. The player entity has no name: find it with
+  `list_entities {"filter": {"with": ["Player"]}}`.
+- **Tools are commands.** Each edit tool (`spawn`, `set_field`, `add_component`, ...) is
+  validated (types, ranges, read-only fields) and all-or-nothing: if it fails, nothing
+  changed. `batch` runs several commands as one all-or-nothing step.
+- **Undo:** every change (including a whole `batch` or `load_scene`) is one `undo` step;
+  `redo` re-applies. In a live app the history is shared with everyone editing that app.
+- **Two modes** (call `status` first; it tells you which):
+  - **live**: connected to a running LightGo app (the game client started with `--remote`,
+    or the headless demo host). Edits appear in the game immediately; `screenshot`,
+    `get_logs`, `pause`, `play`, `step` work. In an **online** client (connected to a
+    server) the world is **read-only**: queries, screenshots, status and logs only.
+  - **offline**: no app; the tools edit an in-memory world that starts **empty** (not the
+    test level). Build, then `save_scene` to a file. App tools answer `no_live_app`.
+- **Value shapes:** vectors are `[x, y, z]` (or `{"x":..,"y":..,"z":..}`), colors
+  `[r, g, b, a]`, rotations `{"yaw_pitch_roll_deg": [yaw, pitch, roll]}` (or a quaternion
+  `[x, y, z, w]`). Partial objects are fine where a type is marked partial: missing fields
+  take their defaults, and `set_component` changes only the fields you give. Ask
+  `describe_type {"component": "Transform"}` or read `lightgo://catalog` when unsure.
+
+## 2. World conventions
+
+All numbers are `MoveConfig` defaults, measured with the real movement code (64 ticks/s).
+
+- Meters; **+Y up**; the floor's top surface is **y = 0**.
+- **Yaw 0 looks toward -Z**, positive yaw turns left (counter-clockwise from above), so at
+  yaw 0 +X is to the right. Describe directions as -Z = north/forward, +X = east.
+- **Player:** box 0.8 x 1.8 x 0.8 m (half width 0.4), position = feet (bottom center);
+  crouched 1.2 m tall. **Eye 1.65 m above the feet** (1.66 m above the floor, since the
+  feet hover 0.01 m above it); crouched 1.05 m.
+- **Movement:** run 7 m/s, gravity 20 m/s², jump take-off 6.32 m/s, **jump apex 1.0 m**,
+  air time of a flat jump 0.625 s.
+- **Reach:** steps up to **0.45 m** are walked up automatically (0.46 m blocks); a running
+  jump climbs ledges up to **1.0 m** and crosses gaps up to **5.2 m** edge to edge. Design
+  margins: 0.3 m steps, ledges at most 0.9 m, gaps at most 4 m.
+- **Headroom:** a standing player needs **1.81 m** between floor top and ceiling bottom
+  (crouched 1.21 m); use 2.2 m doors and 3 m rooms. Corridors at least 1.2 m wide.
+- **Collision is axis-aligned boxes only** (`BoxCollider`, in the entity's local space,
+  moved and scaled by its `Transform`). No slopes, no mesh collision, no physics for
+  objects: boxes never fall, an unsupported box just floats.
+- **Lighting:** one sun with ray traced shadows (no editable lights). A roof puts
+  everything under it in shadow, so leave rooms open-topped or partly roofed.
+
+## 3. Level-building rules
+
+A level piece is one entity with `Transform`, `StaticMesh`, `BoxCollider` and a unique
+name; optionally `MaterialOverride` for its color.
+
+1. **Meshes:** only these (the default mesh library; all are unit cubes -0.5..0.5 with
+   their own color): `floor_cube/0` grey, `wall_cube/0` sand, `pillar_cube/0` blue,
+   `stairs_cube/0` orange, `platform_cube/0` yellow, `ledge_cube/0` red, `crate_cube/0`
+   brown, `corridor_cube/0` green. Live, `status` lists what the app loaded. Any other
+   name is rejected (`rejected`, with the valid list).
+2. **Placing a box** with corners `min`..`max`: `translation = (min + max) / 2`,
+   `scale = max - min`, rotation identity, `BoxCollider {}`. The default collider (center
+   0, half extents 0.5) is the unit cube, so it **matches the visual** at any scale. Never
+   give a visible piece a different collider (invisible walls, or sinking into it), and
+   never leave a solid-looking piece without one (the player walks through it).
+3. **Floor top at y = 0**, covering the play area, 0.5 m thick: translation
+   `[0, -0.25, 0]`, scale `[size_x, 0.5, size_z]`.
+4. **Keep within x, z -20..20** and below ~10 m.
+5. **Spawn area:** keep x, z within 5 m of the origin free of anything solid from y = 0 to
+   2 m, with floor under it. The offline client spawns the player at the origin facing -Z;
+   online spawns use a ring of radius 1.25 to 4.5 m around it.
+6. **Walls around the edge**: there is no kill plane; walking off the floor means falling
+   forever.
+7. **Reachability:** every raised area needs stairs (rise at most 0.45 m per step, use
+   0.3 m) or a jump of at most 1.0 m (use 0.9 m). Stairs are solid boxes from y = 0, each
+   one step higher than the last (step `i` is `0.3 * i` m tall).
+8. **Rotations:** avoid them; only multiples of 90° about Y keep collision exact.
+
+## 4. Recipes
+
+Each block lists tool calls in order, one JSON object per call:
+`{"name": <tool>, "arguments": {...}}` (exactly what goes into an MCP `tools/call`). They
+work offline as written, and live on an empty area of a level. Replies are shown after
+`->` where useful.
+
+### 4.1 Start: where am I?
+
+```json recipe=start
+{"name": "status", "arguments": {}}
+```
+
+-> offline: `{"mode": "offline", "entities": 0, "meshes": ["floor_cube/0", ...], ...}`;
+live: `{"mode": "live", "app": "client", "status": {"mode": "offline", "read_only": false,
+"paused": false, "tick": 1234, "fps": 144.0, "level": "...", "meshes": [...]}}`.
+`status.status.mode` is the *game's* network mode: `"online"` means read-only.
+
+To build in a running game, the human starts `cargo run --release -p client -- --remote`;
+the MCP server connects when it starts, or call `connect` (`{}` = default port 27016).
+
+### 4.2 Build a room (floor + 4 walls)
+
+A 24 x 24 m room (x, z -12..12), walls 3 m high and 0.5 m thick. One `batch` = one undo.
+
+```json recipe=build_room
+{"name": "batch", "arguments": {"commands": [
+  {"op": "spawn", "name": "floor", "components": {
+    "Transform": {"translation": [0, -0.25, 0], "scale": [24, 0.5, 24]},
+    "StaticMesh": {"mesh": "floor_cube/0"}, "BoxCollider": {}}},
+  {"op": "spawn", "name": "wall_north", "components": {
+    "Transform": {"translation": [0, 1.5, -11.75], "scale": [24, 3, 0.5]},
+    "StaticMesh": {"mesh": "wall_cube/0"}, "BoxCollider": {}}},
+  {"op": "spawn", "name": "wall_south", "components": {
+    "Transform": {"translation": [0, 1.5, 11.75], "scale": [24, 3, 0.5]},
+    "StaticMesh": {"mesh": "wall_cube/0"}, "BoxCollider": {}}},
+  {"op": "spawn", "name": "wall_west", "components": {
+    "Transform": {"translation": [-11.75, 1.5, 0], "scale": [0.5, 3, 23]},
+    "StaticMesh": {"mesh": "wall_cube/0"}, "BoxCollider": {}}},
+  {"op": "spawn", "name": "wall_east", "components": {
+    "Transform": {"translation": [11.75, 1.5, 0], "scale": [0.5, 3, 23]},
+    "StaticMesh": {"mesh": "wall_cube/0"}, "BoxCollider": {}}}
+]}}
+```
+
+-> `{"result": "batch", "results": [{"result": "spawned", "id": 1, "name": "floor"}, ...]}`
+
+### 4.3 A platform reachable by stairs (0.3 m steps)
+
+Platform x 6..10, y 0..1.5, z -10..-6 (far from the spawn area). Five solid steps of
+0.3 m rise and 0.5 m depth climb from x = 3.5 to the platform edge at x = 6 (the top step
+is level with the platform), 2.5 m wide (z -10..-7.5). Step `i` spans
+x `3.5 + 0.5 (i - 1)` .. `+0.5`, y `0` .. `0.3 i`.
+
+```json recipe=platform_with_stairs
+{"name": "batch", "arguments": {"commands": [
+  {"op": "spawn", "name": "platform", "components": {
+    "Transform": {"translation": [8, 0.75, -8], "scale": [4, 1.5, 4]},
+    "StaticMesh": {"mesh": "platform_cube/0"}, "BoxCollider": {}}},
+  {"op": "spawn", "name": "step_1", "components": {
+    "Transform": {"translation": [3.75, 0.15, -8.75], "scale": [0.5, 0.3, 2.5]},
+    "StaticMesh": {"mesh": "stairs_cube/0"}, "BoxCollider": {}}},
+  {"op": "spawn", "name": "step_2", "components": {
+    "Transform": {"translation": [4.25, 0.3, -8.75], "scale": [0.5, 0.6, 2.5]},
+    "StaticMesh": {"mesh": "stairs_cube/0"}, "BoxCollider": {}}},
+  {"op": "spawn", "name": "step_3", "components": {
+    "Transform": {"translation": [4.75, 0.45, -8.75], "scale": [0.5, 0.9, 2.5]},
+    "StaticMesh": {"mesh": "stairs_cube/0"}, "BoxCollider": {}}},
+  {"op": "spawn", "name": "step_4", "components": {
+    "Transform": {"translation": [5.25, 0.6, -8.75], "scale": [0.5, 1.2, 2.5]},
+    "StaticMesh": {"mesh": "stairs_cube/0"}, "BoxCollider": {}}},
+  {"op": "spawn", "name": "step_5", "components": {
+    "Transform": {"translation": [5.75, 0.75, -8.75], "scale": [0.5, 1.5, 2.5]},
+    "StaticMesh": {"mesh": "stairs_cube/0"}, "BoxCollider": {}}}
+]}}
+```
+
+Moving a finished piece later: change only `translation` (and keep its collider default),
+e.g. `{"name": "set_field", "arguments": {"entity": "platform", "component": "Transform",
+"path": "translation.y", "value": 0.75}}`. Remember that moving a platform does not move
+its stairs: move the group in one `batch`.
+
+### 4.4 Recolor
+
+`MaterialOverride` replaces one entity's color (linear RGBA; alpha is ignored). Add it the
+first time, then change it with `set_field`; `remove_component` restores the mesh color.
+
+```json recipe=recolor
+{"name": "add_component", "arguments": {"entity": "platform", "component": "MaterialOverride", "value": {"base_color": [0.1, 0.5, 0.9, 1]}}}
+{"name": "set_field", "arguments": {"entity": "platform", "component": "MaterialOverride", "path": "base_color", "value": [0.9, 0.2, 0.2, 1]}}
+```
+
+`add_component` on an entity that already has one fails with `component_exists`: use
+`set_field` (one field) or `set_component` (partial object) instead.
+
+### 4.5 Crates, then duplicate a group with `batch`
+
+There is no "clone" command: read the originals, then spawn copies with new names and
+shifted translations in one `batch`.
+
+```json recipe=duplicate_group
+{"name": "batch", "arguments": {"commands": [
+  {"op": "spawn", "name": "crate_1", "components": {
+    "Transform": {"translation": [-5.5, 0.5, 6.5], "scale": [1, 1, 1]},
+    "StaticMesh": {"mesh": "crate_cube/0"}, "BoxCollider": {}}},
+  {"op": "spawn", "name": "crate_2", "components": {
+    "Transform": {"translation": [-4.3, 0.4, 6.4], "scale": [0.8, 0.8, 0.8]},
+    "StaticMesh": {"mesh": "crate_cube/0"}, "BoxCollider": {}}}
+]}}
+{"name": "list_entities", "arguments": {"filter": {"name_contains": "crate_"}, "include_values": true}}
+{"name": "batch", "arguments": {"commands": [
+  {"op": "spawn", "name": "crate_1_copy", "components": {
+    "Transform": {"translation": [-5.5, 0.5, 9.5], "scale": [1, 1, 1]},
+    "StaticMesh": {"mesh": "crate_cube/0"}, "BoxCollider": {}}},
+  {"op": "spawn", "name": "crate_2_copy", "components": {
+    "Transform": {"translation": [-4.3, 0.4, 9.4], "scale": [0.8, 0.8, 0.8]},
+    "StaticMesh": {"mesh": "crate_cube/0"}, "BoxCollider": {}}}
+]}}
+```
+
+The copies are the `list_entities` values with `translation.z + 3` and a `_copy` suffix.
+Alternative for big groups: `export_scene {"filter": {...}}`, rename the entities in the
+returned document, then `import_scene {"scene": ..., "keep_ids": false}` (one undo step;
+names must still be unique).
+
+### 4.6 Verify
+
+```json recipe=verify
+{"name": "list_entities", "arguments": {"filter": {"with": ["StaticMesh"], "without": ["BoxCollider"]}}}
+{"name": "list_entities", "arguments": {"filter": {"where": [{"component": "Transform", "path": "translation.y", "op": "gt", "value": 5}]}}}
+{"name": "get_entity", "arguments": {"entity": "platform"}}
+```
+
+The first two should return `"count": 0` (no walk-through pieces, nothing floating high).
+Live, also look and read the log:
+
+```json
+{"name": "screenshot", "arguments": {}}
+{"name": "get_logs", "arguments": {"level": "warn", "lines": 50}}
+{"name": "status", "arguments": {}}
+```
+
+The screenshot is what the player sees (HUD included). To look elsewhere, move the player:
+`pause`, then `set_field` on the player's `MoveState` (`position` = feet, `yaw` in
+radians), `step {"ticks": 1}` so the camera follows, `screenshot`, and `play` (or `undo`
+the move). `Transform` of the player is overwritten from `MoveState` every tick.
+
+### 4.7 Save, and how a human plays it
+
+```json recipe=save
+{"name": "save_scene", "arguments": {"path": "scenes/llm_test.json"}}
+```
+
+-> `{"saved": "scenes/llm_test.json", "entities": 15}`. Paths are project-relative `.json`
+files inside `scenes/` or `assets/`. Then tell the human:
+
+```sh
+LIGHTGO_LEVEL=scenes/llm_test.json cargo run --release -p client
+# add `-- --remote` to keep editing it live
+```
+
+Scene levels are offline only (the dedicated server loads glTF levels). Loading skips saved
+`Player` entities and checks every mesh name first. `load_scene {"path": ...}` adds a
+file's entities to the current world (one undo step; `keep_ids: false` if its ids are
+taken); offline, `"replace": true` starts over from the file.
+
+### 4.8 Tune movement (resource)
+
+```json
+{"name": "set_resource", "arguments": {"resource": "MoveConfig", "path": "jump_height", "value": 1.4}}
+```
+
+Live it takes effect on the next tick; `undo` restores it. Resources are not saved in
+scene files, and the limits in section 2 assume the defaults.
+
+## 5. Troubleshooting
+
+Tool failures come back as `error (<kind>): <message>`; the message says what would be
+valid. Nothing changed when a call fails.
+
+| kind | cause | fix |
+|---|---|---|
+| `entity_not_found` | wrong id or name | use the suggested name ("did you mean"), or `list_entities` |
+| `name_taken` | names are unique | pick another name, or `rename` the old entity |
+| `missing_component` | the entity lacks that component | `add_component` |
+| `component_exists` | `add_component` on an existing one | `set_field` / `set_component` |
+| `unknown_component` | not a registered type | names in `list_component_types` / catalog (`Name` is not a component: use the `name` argument or `rename`) |
+| `invalid_value` | wrong type, out of range, read-only field, unknown field | follow the message; `describe_type` shows the schema |
+| `rejected` | the app refused the result, e.g. `StaticMesh` names an unknown mesh | use a listed mesh name; the edit was rolled back |
+| `batch_failed` | command `index` of the batch failed | fix that command; the whole batch was rolled back |
+| `read_only` | the live client is online (server-authoritative) | inspect only; edit with an offline client |
+| `no_live_app`, `not_connected` | `screenshot`/`pause`/... need a running app | human runs `cargo run --release -p client -- --remote`; then `connect` |
+| `connection_lost` | the app quit | now offline; `connect` again once it runs |
+| `path_not_allowed` | scene path outside `scenes/`/`assets/` or not `.json` | e.g. `scenes/my_level.json` |
+| `id_taken` / "already exists" on `load_scene` | the file's ids are in use | `keep_ids: false`, or offline `replace: true` |
+| `not_paused` | `step` while running | `pause` first |
+| `nothing_to_undo` | history empty (after `replace` loads too) | nothing to revert |
+| screenshot timeout | the game window is minimized (nothing renders) | ask the human to restore the window |
+
+Level symptoms:
+
+- **Player falls through a piece:** it has no `BoxCollider`, or the collider was changed.
+  `list_entities {"filter": {"with": ["StaticMesh"], "without": ["BoxCollider"]}}`.
+- **Invisible wall:** an entity with `BoxCollider` but no `StaticMesh`, or a collider
+  larger than its mesh.
+- **Stuck or falling at start:** something solid within 5 m of the origin, or no floor
+  with its top at y = 0 under the origin.
+- **Cannot climb:** a step higher than 0.45 m or a ledge higher than 1.0 m; insert steps.
+- **Dark area:** it is under a roof (only the sun lights the level).
+- **Piece in the wrong place:** remember translation is the box *center*; a 3 m wall on
+  the floor has `translation.y = 1.5`.
+- **Changes vanished after restart:** offline edits live in memory until `save_scene`;
+  live edits live in the running game until `save_scene`.
+
+## 6. Limits
+
+- Only the preloaded meshes (section 3); no new meshes, textures or materials beyond the
+  per-entity color.
+- Collision: axis-aligned boxes for player movement; no physics for objects, no slopes.
+- Online clients are read-only; editing the server's level is not supported.
+- Scene files hold entities only (no resources); scene levels are offline only.
+- No lights, sky or camera tools; the camera is the player's eyes.
+- `pause`/`step` freeze the whole simulation, the player included.

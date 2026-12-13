@@ -1075,11 +1075,14 @@ name = "mcp"
 version = "0.1.0"
 dependencies = [
  "image",
+ "lg_assets",
  "lg_command",
  "lg_core",
  "lg_ecs",
  "lg_engine",
+ "lg_game",
  "lg_math",
+ "lg_reflect",
  "lg_remote",
  "log",
  "serde_json",
