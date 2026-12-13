@@ -32,4 +32,5 @@ Two audiences: an LLM operating a world through the MCP tools should read the MC
 - [PBR materials](docs/learn/13-pbr-materials.md): glTF metal/rough materials, GGX/Smith/Fresnel, normal maps, sRGB, mip maps and ray cone LOD, bindless textures, mesh libraries
 - [Denoising](docs/learn/14-denoising.md): SVGF over a G-buffer: demodulation, motion vectors, history validation, variance, a-trous
 - [Anti-aliasing and upscaling](docs/learn/15-anti-aliasing-and-upscaling.md): FXAA, SMAA, TAA/TAAU (Halton jitter, variance clipping in YCoCg), render scale, CAS, where DLSS/FSR plug in
+- [Audio](docs/learn/17-audio.md): the audio thread and callback, mixing, decibels, distance attenuation and constant-power panning, latency, why audio stays out of the deterministic simulation
 - [Overlay and HUD](docs/learn/08-overlay-and-hud.md): the rasterized overlay

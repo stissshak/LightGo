@@ -97,6 +97,11 @@ upscaled (TAAU or bicubic) and sharpened (CAS); `docs/learn/15-anti-aliasing-and
 Editor: View > Anti-aliasing. Client: `LIGHTGO_AA=smaa LIGHTGO_RENDER_SCALE=0.67` for one
 run.
 
+Sound: shots, explosions, hit markers, footsteps and jumps, positioned in 3D
+(`crates/lg_audio`, `docs/learn/17-audio.md`). Volumes: `{"audio": {"master": 0.8, "sfx": 1.0}}`
+in `client_settings.json`; `LIGHTGO_MUTE=1` disables audio. Without a sound device the game
+runs silently. Placeholder sounds are generated: `cargo run -p lg_audio --example gen_sounds`.
+
 ## LLM interface (MCP)
 
 `lightgo-mcp` is an [MCP](https://modelcontextprotocol.io) server: it lets an LLM client
