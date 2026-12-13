@@ -341,7 +341,10 @@ impl ServerReplication {
     }
 
     /// Client `id` has received the snapshot of `tick` (the transport saw the packet acked,
-    /// or the client said so in its input message). Future snapshots may be deltas against
+    /// or the client said so in its input message). Integration: record the snapshot tick
+    /// returned by [`ServerReplication::build_snapshot`] next to the transport's
+    /// `SendTicket`, and call this for each ticket `drain_acked()` returns. Optional: the
+    /// `last_snapshot` field of input messages already acks implicitly, just ~RTT/2 later. Future snapshots may be deltas against
     /// it. Unknown ticks (never sent, or forgotten) are ignored, so a lying client can only
     /// make its own snapshots bigger, never undecodable for someone else.
     pub fn on_snapshot_acked(&mut self, id: ClientId, tick: Tick) {

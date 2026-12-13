@@ -664,9 +664,10 @@ fn bandwidth_for_2_8_16_players() {
              {delta_avg:.0} B avg = {:.1} KB/s per client at 64 Hz",
             delta_avg * 64.0 / 1000.0
         );
+        // 1174 B: the transport's max unfragmented payload (no fragmentation).
         assert!(
-            full_max <= 1200,
-            "{n} players: full snapshot {full_max} B > 1200"
+            full_max <= 1174,
+            "{n} players: full snapshot {full_max} B > 1174"
         );
     }
 }
