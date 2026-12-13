@@ -169,30 +169,46 @@ Equivalence, RT vs raster, same view, final image after denoise + TAA (screensho
 |---|---|---|---|
 | default level | 0.72 | 0.19 | 0.04% |
 | lights_demo | 0.35 | 0.07 | 0.00% |
-| pbr_demo | 0.73 | 0.21 | 0.06% |
+| pbr_demo (with the sample models) | 1.22 | 0.26 | 0.28% (> 32: 0.015%) |
 
-The amplified diff images (`*_diff_x8.png`) show the residue along tile grout and brick
-edges and silhouettes: texture-detail edges where a different float rounding of the hit
-point moves a sample across a texel, plus the noise of the denoiser's history (the runs
-are separate processes; temporal accumulation never converges to identical bits).
+The amplified diff images (`*_diff_x8.png`, `pbr2_diff_x8.png`) show the residue along
+tile grout and brick edges and silhouettes: texture-detail edges where a different float
+rounding of the hit point moves a sample across a texel, plus the noise of the denoiser's
+history (the runs are separate processes; temporal accumulation never converges to
+identical bits). The largest differences are the alpha-tested cards of
+AlphaBlendModeTest: there the raster pass decides coverage with hardware-derivative LOD
+and the ray tracer with the ray cone LOD, so the cutout edges differ by a texel or so
+(expected, section 5). Debug views on arena_demo with 4 moving bots: motion vectors
+RMSE 0.04, depth 0.73, normals 1.78 (silhouette pixels); the A-SVGF `gradient` view of a
+static scene is the same in both modes (mean 6.1 vs 6.2, same count of hot pixels); with
+moving bots both light up at the moving shadows, raster slightly more at their edges
+(section 6).
 
-GPU time per pass (ms, timestamp queries, averaged over 3 s after warm-up; "trace" in RT
-mode is primary ray + shading; "raster" + "shade" in raster mode):
+GPU time per pass (ms, timestamp queries, release build, mailbox present, averaged over
+2 runs x 3 s after warm-up, modes interleaved; "trace" in RT mode is primary ray +
+shading, "raster" + "shade" in raster mode):
 
-| Scene | RT: trace | Raster: raster + shade | denoise + TAA (both) |
+| Scene | RT: trace | Raster: raster + shade | gradient + denoise + TAA (RT / raster) |
 |---|---|---|---|
-| default level | 0.70 | 0.06 + 0.75 | ~1.9 / ~2.3 |
-| lights_demo | 1.90 | 0.05 + 1.16 | ~2.4 / ~1.7 |
-| pbr_demo | 0.89 | 0.06 + 0.81 | ~2.3 / ~2.4 |
+| default level | 1.02 | 0.07 + 0.84 = 0.91 | 2.79 / 2.69 |
+| lights_demo | 1.97 | 0.07 + 1.91 = 1.98 | 2.79 / 2.85 |
+| pbr_demo, sample models missing (= default level + lights) | 1.01 | 0.07 + 0.90 = 0.97 | 2.80 / 2.78 |
+| pbr_demo with the sample models (helmets, spheres, alpha cards) | 2.23 (2.0-2.6) | 0.33 + 1.36 = 1.69 | ~2.8 / ~2.8 |
 
-Honest reading: the laptop GPU's clocks vary by ±20% between runs at this load (the
-denoise passes, identical work in both modes, swing as much), so single differences are
-noise. Normalized by the à-trous pass time (same work in both modes), raster + shade is
-3-5% cheaper than trace on all three scenes. The raster pass itself costs 0.05 ms; the
-primary ray it replaces is cheap too on these box levels. Shadow rays and the denoiser
-dominate the frame. Because the images match and raster is never slower here, `Raster` is
-the default; `RayTraced` stays one click away for comparisons and debugging (switching
-costs nothing at run time: both pipelines exist, no rebuild).
+Honest reading: on the box levels the raster path is 4-11% cheaper (default level) or the
+same (lights_demo, where many lights with soft shadows make the shading, i.e. shadow rays,
+dominate). The raster pass costs 0.07 ms there; the primary ray it replaces was cheap too
+(~0.1-0.15 ms). With real meshes (pbr_demo with the downloaded sample models: tens of
+thousands of triangles, alpha-tested geometry that makes primary rays run the any-hit
+style candidate loop) primary visibility gets expensive for rays and the raster path is
+~25% cheaper (1.69 vs 2.23 ms, 6 samples each from interleaved runs). The laptop GPU's clocks vary by up to ±20%
+between runs at this load (an earlier single run measured 0.70 vs 0.81 ms on the default
+level, the other way round), so treat differences under ~5% as noise. The real wins need
+heavier scenes (many triangles and instances, where BVH traversal per pixel gets
+expensive) and are what makes raster-only techniques possible later. Because the images
+match and raster is never slower here, `Raster` is the default; `RayTraced` stays one
+click away for comparisons and debugging (switching costs nothing at run time: both
+pipelines exist, no rebuild).
 
 ## Further reading
 
