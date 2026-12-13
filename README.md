@@ -89,7 +89,9 @@ cargo run -p lg_remote --example headless_host     # a 64 Hz headless app with a
 then ask the LLM for `status` (it connects automatically on start, or call `connect`).
 Settings: `LIGHTGO_REMOTE_PORT`, `LIGHTGO_REMOTE_TOKEN` (shared secret, both sides),
 `LIGHTGO_PROJECT_ROOT`, `LIGHTGO_MCP_ALLOW` (scene folders). How it works:
-`docs/learn/10-mcp-and-remote-control.md`.
+`docs/learn/10-mcp-and-remote-control.md`. The manual written for the LLM itself
+(conventions, level rules, recipes) is `docs/llm/mcp-guide.md`, also served as the MCP
+resource `lightgo://guide`; coding agents start at `AGENTS.md` (index: `llms.txt`).
 
 ## Requirements
 

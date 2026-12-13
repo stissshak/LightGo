@@ -26,7 +26,12 @@ the call and gives the result back to the model, which decides what to do next.
 
 The **Model Context Protocol** standardizes the plumbing between an LLM client and the
 programs that provide tools (*MCP servers*), so one server works with every client. A server
-can offer tools, resources and prompts; we only need tools.
+can offer tools, resources and prompts. Tools do the work; since the LLM documentation
+milestone we also serve **resources** (documents the model reads: the operating manual
+`lightgo://guide`, the cheat sheet `lightgo://level-conventions`, and `lightgo://catalog`,
+generated from the type registry with an example value per component) and **prompts**
+(task templates: `build_level`, `inspect_and_fix`, `tour_level`). See
+`apps/mcp/src/resources.rs` and `docs/llm/`.
 
 The transport we use is **stdio**: the client starts `lightgo-mcp` as a child process and
 writes requests to its stdin, reading replies from its stdout. That is why the server must
