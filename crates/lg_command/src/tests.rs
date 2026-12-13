@@ -798,7 +798,7 @@ fn resources_get_set_and_undo() {
         panic!()
     };
     let names: Vec<&str> = resources.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(names, ["Environment", "MoveConfig"]);
+    assert_eq!(names, ["Environment", "MoveConfig", "RenderSettings"]);
     assert!(resources.iter().all(|r| !r.present));
 
     w.insert_resource(MoveConfig::default());

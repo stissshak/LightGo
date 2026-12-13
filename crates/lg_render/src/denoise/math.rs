@@ -604,7 +604,10 @@ mod tests {
         assert_eq!(atrous_kernel_weight(-1, 1), atrous_kernel_weight(1, -1));
         // Steps double; each pass reaches one step on each side, so five passes cover
         // 2 * (1 + 2 + 4 + 8 + 16) + 1 = 63 pixels across.
-        assert_eq!((0..5).map(atrous_step).collect::<Vec<_>>(), [1, 2, 4, 8, 16]);
+        assert_eq!(
+            (0..5).map(atrous_step).collect::<Vec<_>>(),
+            [1, 2, 4, 8, 16]
+        );
         assert_eq!(atrous_footprint(5), 63);
         assert_eq!(atrous_footprint(1), 3);
     }
