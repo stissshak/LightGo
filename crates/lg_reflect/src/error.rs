@@ -102,8 +102,11 @@ pub fn did_you_mean<'a>(
         }
     }
     // Allow ~1 typo per 3 characters, at least 2.
-    let limit = (input.chars().count() / 3).max(2);
-    best.filter(|(d, _)| *d <= limit).map(|(_, c)| c)
+    // Never suggest when the "typo" would be the whole word (`w` -> `x`).
+    let len = input.chars().count();
+    let limit = (len / 3).max(2);
+    best.filter(|(d, _)| *d <= limit && *d < len)
+        .map(|(_, c)| c)
 }
 
 /// Levenshtein distance: the number of single-character insertions, deletions or

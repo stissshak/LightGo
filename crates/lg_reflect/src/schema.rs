@@ -210,7 +210,10 @@ impl Schema {
 }
 
 impl FieldSchema {
-    fn to_json_schema(&self) -> serde_json::Value {
+    /// JSON Schema of the field: its type's schema plus the field's docs, range and
+    /// read-only flag.
+    #[must_use]
+    pub fn to_json_schema(&self) -> serde_json::Value {
         let mut out = self.schema.to_json_schema();
         if let serde_json::Value::Object(obj) = &mut out {
             // The field's own docs describe its meaning here; prefer them over the type's.
