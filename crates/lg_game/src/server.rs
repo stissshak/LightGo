@@ -298,6 +298,12 @@ impl GameServer {
         out
     }
 
+    /// Use the level's gameplay volumes (jump pads, teleporters; see
+    /// [`crate::level_simulation`]). Clients must get the same ones from the same file.
+    pub fn set_volumes(&mut self, volumes: lg_engine::GameplayVolumes) {
+        self.replication.set_volumes(volumes);
+    }
+
     /// The newest simulated tick.
     #[must_use]
     pub fn current_tick(&self) -> Tick {

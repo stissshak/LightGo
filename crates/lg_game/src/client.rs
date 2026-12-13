@@ -182,6 +182,13 @@ impl NetSession {
         }
     }
 
+    /// Use the level's gameplay volumes for prediction. Must be the server's (both sides
+    /// call [`crate::level_simulation`] on the same level file), or every jump pad use is
+    /// a misprediction.
+    pub fn set_volumes(&mut self, volumes: lg_engine::GameplayVolumes) {
+        self.replication.set_volumes(volumes);
+    }
+
     /// Run one rendered frame (see the module docs). `input(tick, ticks_left)` must return
     /// the input for `tick`; `ticks_left` counts the ticks this frame still predicts,
     /// including this one (what [`lg_engine::InputMapper::next_tick`] wants, to split mouse
@@ -406,6 +413,13 @@ impl NetSession {
         let current = prediction.current_state();
         let previous = Tick(now_tick.0.saturating_sub(1));
         let prev = prediction.state_at(previous).unwrap_or(current);
+        // Across a teleport there is nothing to blend: draw the new place right away
+        // (otherwise one frame shows the camera halfway, possibly inside a wall).
+        let prev = if prev.teleport_seq == current.teleport_seq {
+            prev
+        } else {
+            current
+        };
         let alpha = self
             .replication
             .clock()
