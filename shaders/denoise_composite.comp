@@ -46,6 +46,46 @@ vec3 heat(float t) {
     return vec3(min(2.0 - 2.0 * t, 1.0), min(2.0 * t, 1.0), 0.1);
 }
 
+// Small roughness-aware spatial filter of the accumulated specular (docs/learn/19).
+// Temporal accumulation alone leaves mid-rough reflections grainy: their history is kept
+// short (a reflection moves with the view) and clamped. A rough reflection is blurry
+// anyway, so a small blur hides the remaining noise without visible loss; a mirror
+// (radius 0) is left alone. Taps must be the same surface (normal, depth within the
+// local slope) with a similar roughness. Runs here, at read time, so the blurred result
+// never feeds back into the history (which would blur more every frame).
+// CPU copies + tests: denoise/math.rs `specular_filter_radius`, `specular_filter_weight`.
+vec3 filtered_specular(ivec2 p, float z, vec3 n, float roughness) {
+    vec3 center = imageLoad(hist_specular[pc.cur], p).rgb;
+    int radius = roughness < 0.08 ? 0 : (roughness < 0.3 ? 1 : 2);
+    if (radius == 0 || z <= 0.0) {
+        return center;
+    }
+    float slope = imageLoad(gb_motion, p).w;
+    vec3 sum = center;
+    float weight = 1.0;
+    for (int y = -radius; y <= radius; ++y) {
+        for (int x = -radius; x <= radius; ++x) {
+            ivec2 q = p + ivec2(x, y);
+            if ((x == 0 && y == 0) || !inside(q)) {
+                continue;
+            }
+            uvec2 dn = imageLoad(gb_depth_normal[pc.cur], q).xy;
+            float z_q = decode_depth(dn);
+            if (z_q <= 0.0) {
+                continue;
+            }
+            float d2 = float(x * x + y * y);
+            float w = exp(-d2 / 4.0)
+                    * normal_weight(n, decode_normal(dn), pc.phi_normal)
+                    * exp(-depth_exponent(z, z_q, slope, sqrt(d2), pc.phi_depth))
+                    * exp(-abs(roughness - imageLoad(gb_albedo, q).a) * 10.0);
+            sum += w * imageLoad(hist_specular[pc.cur], q).rgb;
+            weight += w;
+        }
+    }
+    return sum / weight;
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (!inside(p)) {
@@ -60,7 +100,8 @@ void main() {
     vec3 raw_specular = imageLoad(lit_specular, p).rgb;
     bool denoised = pc.enabled != 0u;
     vec3 diffuse = denoised ? imageLoad(filter_img[pc.src], p).rgb : raw_diffuse;
-    vec3 specular = denoised ? imageLoad(hist_specular[cur], p).rgb : raw_specular;
+    vec3 specular = denoised ? filtered_specular(p, z, decode_normal(dn), albedo.a)
+                             : raw_specular;
 
     vec3 color;
     switch (pc.debug_view) {

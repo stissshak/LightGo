@@ -158,6 +158,10 @@ const float PI = 3.14159265358979;
 // the hit point, which speckles lit surfaces with dark dots ("shadow acne").
 const float SHADOW_BIAS = 0.002;
 const float FAR = 10000.0;
+// Hit distance stored for a reflection ray that saw the sky. The sky is "infinitely" far,
+// but 1 km already makes the virtual point move like a direction (the parallax of the
+// camera's few meters of motion is negligible), and stays well inside f16 range.
+const float REFLECTION_MISS_DISTANCE = 1000.0;
 
 // Must match pbr.rs.
 const float MIN_ROUGHNESS = 0.03;
@@ -787,8 +791,12 @@ vec3 sample_ggx_vndf(vec3 ve, float alpha, vec2 u) {
 // mirror seen in a mirror shows the sky approximation.
 // `cone_width`: the footprint (meters) of the ray cone where the reflection starts;
 // `cone_spread`: how fast it widens along the reflected ray (radians).
+// `hit_t`: how far the reflected ray went (meters; REFLECTION_MISS_DISTANCE for the sky).
+// The denoiser needs it to find where the *reflected* point was last frame (virtual
+// motion, docs/learn/19).
 vec3 trace_reflection(vec3 origin, vec3 rdir, float cone_width, float cone_spread,
-                      ivec2 pixel) {
+                      ivec2 pixel, out float hit_t) {
+    hit_t = REFLECTION_MISS_DISTANCE;
     rayQueryEXT q;
     rayQueryInitializeEXT(q, u_tlas, gl_RayFlagsNoneEXT, 0xFF, origin, 0.0, rdir, FAR);
     while (rayQueryProceedEXT(q)) {
@@ -812,6 +820,7 @@ vec3 trace_reflection(vec3 origin, vec3 rdir, float cone_width, float cone_sprea
     int prim = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
     vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
     float t = rayQueryGetIntersectionTEXT(q, true);
+    hit_t = t;
     mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(q, true);
     mat3 w2o = mat3(rayQueryGetIntersectionWorldToObjectEXT(q, true));
 
@@ -1090,6 +1099,8 @@ void main() {
         // noise-free sky part stays in lit_base.
         float blend = reflection_blend(s.roughness, pc.reflection_cutoff);
         vec3 reflection = vec3(0.0);
+        // 0 = "no traced reflection here": the denoiser then uses the surface's motion.
+        float reflection_distance = 0.0;
         if (blend > 0.0) {
             // Tangent frame around the shading normal; the view direction in it.
             vec3 rt, rb;
@@ -1110,7 +1121,8 @@ void main() {
             // plus the lobe's width (alpha, in radians roughly): rougher = blurrier
             // texture fetches at the reflected hit.
             vec3 incoming = trace_reflection(hit + g * SHADOW_BIAS, rdir, cone_width,
-                                             pc.pixel_spread + s.roughness * s.roughness, pixel);
+                                             pc.pixel_spread + s.roughness * s.roughness, pixel,
+                                             reflection_distance);
             // Firefly clamp: one sample hitting the sun's reflection or an emitter can be
             // 1000x its neighbors; the temporal average would smear it for many frames.
             float l = luminance(incoming);
@@ -1123,7 +1135,9 @@ void main() {
 
         // --- Outputs: split lighting + G-buffer (gbuffer.glsl) ---
         imageStore(lit_diffuse, pixel, vec4(direct_diffuse, 1.0));
-        imageStore(lit_specular, pixel, vec4(direct_specular + reflection, 1.0));
+        // Alpha carries the reflection's hit distance (was an unused 1.0): the temporal
+        // pass reprojects specular history through the *mirror image* of the scene.
+        imageStore(lit_specular, pixel, vec4(direct_specular + reflection, reflection_distance));
         imageStore(lit_base, pixel, vec4(ambient + emissive, 1.0));
         imageStore(gb_albedo, pixel, vec4(s.base_color * (1.0 - s.metallic), s.roughness));
         // Linear view depth (distance along the camera's forward axis, not along the ray):

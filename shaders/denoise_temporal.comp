@@ -69,6 +69,51 @@ void add_tap(ivec2 q, float w, float expected_depth, float slope, vec3 n, uint i
     h_weight += w;
 }
 
+// Specular history fetched along the *virtual* motion (docs/learn/19). The tap lies where
+// last frame saw the reflection, which is generally a different spot of the reflecting
+// surface than this pixel's, so the depth test above does not apply: we only ask "same
+// object, facing the same way" (a flat mirror's normal is the same everywhere on it).
+vec3 v_specular = vec3(0.0);
+float v_weight = 0.0;
+
+void add_virtual_tap(ivec2 q, float w, vec3 n, uint id) {
+    uint prev = 1u - pc.cur;
+    if (w <= 0.0 || !inside(q)) {
+        return;
+    }
+    uvec2 dn = imageLoad(gb_depth_normal[prev], q).xy;
+    if (decode_depth(dn) <= 0.0 || imageLoad(gb_object[prev], q).x != id ||
+        dot(n, decode_normal(dn)) < HISTORY_NORMAL_COS) {
+        return;
+    }
+    v_specular += w * imageLoad(hist_specular[prev], q).rgb;
+    v_weight += w;
+}
+
+// Where last frame's camera saw the reflection at this pixel, in pixel units (centers at
+// +0.5); false if behind that camera. CPU copy + test: `reflection_virtual_point`.
+bool virtual_position(ivec2 p, float z, float hit_distance, out vec2 pos) {
+    vec2 size = vec2(pc.render_size);
+    vec2 ndc = (vec2(p) + 0.5) / size * 2.0 - 1.0;
+    // A point on this pixel's view ray (any depth works: z = 0.5 in NDC), and the camera
+    // axis (the ray through the image center), both from the unjittered inverse matrix.
+    vec4 on_ray = pc.inv_view_proj * vec4(ndc, 0.5, 1.0);
+    vec4 on_axis = pc.inv_view_proj * vec4(0.0, 0.0, 0.5, 1.0);
+    vec3 cam = pc.camera_position.xyz;
+    vec3 dir = normalize(on_ray.xyz / on_ray.w - cam);
+    vec3 forward = normalize(on_axis.xyz / on_axis.w - cam);
+    // The G-buffer stores linear depth (along `forward`), not the distance along the ray.
+    float distance = z / max(dot(dir, forward), 1e-3);
+    // The mirror image of the reflected point: hit_distance *behind* the surface.
+    vec3 virtual_point = cam + dir * (distance + hit_distance);
+    vec4 clip = pc.prev_view_proj * vec4(virtual_point, 1.0);
+    if (clip.w <= 1e-6) {
+        return false;
+    }
+    pos = (clip.xy / clip.w * 0.5 + 0.5) * size;
+    return true;
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (!inside(p)) {
@@ -89,7 +134,9 @@ void main() {
     uint id = imageLoad(gb_object[cur], p).x;
     vec4 motion = imageLoad(gb_motion, p);
     vec3 diffuse = imageLoad(lit_diffuse, p).rgb;
-    vec3 specular = imageLoad(lit_specular, p).rgb;
+    vec4 specular_hit = imageLoad(lit_specular, p);
+    vec3 specular = specular_hit.rgb;
+    float hit_distance = specular_hit.a;  // 0 = no traced reflection (scene_shading.glsl)
     float slope = depth_slope(p, z);
 
     if ((pc.flags & FLAG_RESET) == 0u) {
@@ -167,6 +214,29 @@ void main() {
     // highlight. Rough surfaces behave like diffuse: long history, loose clamp.
     float roughness = imageLoad(gb_albedo, p).a;
     float t = smoothstep(0.15, 0.5, roughness);
+    // Virtual motion (docs/learn/19): a reflection moves on screen like the reflected
+    // object's mirror image *behind* the surface, not like the surface. Fetch the
+    // specular history where last frame saw that virtual point too, and blend the two
+    // histories by roughness: mirrors follow the virtual point, rough surfaces (whose
+    // blurry reflection mostly sticks to the surface) the surface motion.
+    // CPU copy: `specular_virtual_weight`.
+    float w_virtual = 1.0 - smoothstep(0.1, 0.6, roughness);
+    vec2 vpos;
+    if (valid && hit_distance > 0.0 && w_virtual > 0.0 &&
+        virtual_position(p, z, hit_distance, vpos)) {
+        vec2 b = vpos - 0.5;
+        ivec2 base = ivec2(floor(b));
+        vec2 f = b - vec2(base);
+        add_virtual_tap(base, (1.0 - f.x) * (1.0 - f.y), n, id);
+        add_virtual_tap(base + ivec2(1, 0), f.x * (1.0 - f.y), n, id);
+        add_virtual_tap(base + ivec2(0, 1), (1.0 - f.x) * f.y, n, id);
+        add_virtual_tap(base + ivec2(1, 1), f.x * f.y, n, id);
+        if (v_weight > 0.01) {
+            // Partial footprints are renormalized; if the virtual fetch failed entirely
+            // (the reflector was not visible there last frame), keep the surface history.
+            h_specular = mix(h_specular, v_specular / v_weight, w_virtual);
+        }
+    }
     vec3 mean = vec3(0.0);
     vec3 mean_sq = vec3(0.0);
     float count = 0.0;
@@ -189,11 +259,11 @@ void main() {
     alpha_s = valid ? max(max(alpha_s, pc.temporal_alpha), 1.0 / len) : 1.0;
     alpha_s = mix(alpha_s, 1.0, lambda);
     vec3 out_specular = mix(clamped, specular, alpha_s);
+    imageStore(hist_specular[cur], p, vec4(out_specular, len));
 
     imageStore(filter_img[pc.dst], p, vec4(out_diffuse, 0.0));
     imageStore(hist_moments[cur], p, vec4(out_moments, 0.0, 0.0));
     // Keep the depth slope for the variance and a-trous passes (gb_motion.w is free):
     // computing it costs 4 extra loads per pixel, once per frame instead of per pass.
     imageStore(gb_motion, p, vec4(motion.xyz, slope));
-    imageStore(hist_specular[cur], p, vec4(out_specular, len));
 }

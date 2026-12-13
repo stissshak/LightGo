@@ -1060,6 +1060,11 @@ impl Renderer {
                 max_history: MAX_HISTORY,
                 debug_view: settings.debug_view.index(),
                 enabled: u32::from(settings.enabled),
+                // Specular virtual motion (docs/learn/19): the temporal pass rebuilds each
+                // pixel's view ray and reprojects the reflected point.
+                prev_view_proj,
+                inv_view_proj: view_proj.inverse(),
+                camera_position: params.camera_transform.translation.extend(0.0).to_array(),
                 ..DenoisePush::default()
             },
             traced,

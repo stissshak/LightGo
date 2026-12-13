@@ -21,6 +21,7 @@
 
 use anyhow::{Context, Result};
 use ash::vk;
+use lg_math::Mat4;
 
 use crate::vulkan::device::Device;
 use crate::vulkan::memory::{GpuAllocator, Image, one_time_submit};
@@ -71,7 +72,10 @@ pub const PING: u32 = 2;
 pub const PONG: u32 = 3;
 
 /// Push constants of every denoiser pass (`DenoisePush` in `denoise_common.glsl`),
-/// std430: sixteen 4-byte values, 64 bytes.
+/// std430: sixteen 4-byte values (64 bytes), then the camera for specular virtual
+/// motion (docs/learn/19): two matrices and the camera position, 208 bytes in all.
+/// Above the 128 bytes Vulkan guarantees, but the trace pass already needs 220 and every
+/// ray tracing GPU we target offers 256.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct DenoisePush {
     pub render_size: [u32; 2],
@@ -89,6 +93,12 @@ pub struct DenoisePush {
     pub phi_depth: f32,
     pub max_history: f32,
     pub enabled: u32,
+    /// World -> clip of *last* frame's camera (unjittered), as in the trace pass.
+    pub prev_view_proj: Mat4,
+    /// Clip -> world of *this* frame's unjittered camera: turns a pixel into its view ray.
+    pub inv_view_proj: Mat4,
+    /// This frame's camera position (xyz; w unused, padding to 16 bytes).
+    pub camera_position: [f32; 4],
 }
 
 /// `flags` bit: ignore all history this frame.
@@ -97,7 +107,7 @@ pub const FLAG_RESET: u32 = 1;
 pub const FLAG_GRADIENT: u32 = 2;
 
 impl DenoisePush {
-    pub const SIZE: u32 = 64;
+    pub const SIZE: u32 = 64 + 64 + 64 + 16;
 
     /// Serialize in the shader's layout (no `unsafe` casting, see `trace_pass.rs`).
     pub fn to_bytes(self) -> Vec<u8> {
@@ -119,7 +129,18 @@ impl DenoisePush {
             self.max_history.to_bits(),
             self.enabled,
         ];
-        words.iter().flat_map(|w| w.to_ne_bytes()).collect()
+        // Matrices column-major, like GLSL's mat4 (and glam's to_cols_array).
+        let floats = self
+            .prev_view_proj
+            .to_cols_array()
+            .into_iter()
+            .chain(self.inv_view_proj.to_cols_array())
+            .chain(self.camera_position);
+        words
+            .iter()
+            .flat_map(|w| w.to_ne_bytes())
+            .chain(floats.flat_map(f32::to_ne_bytes))
+            .collect()
     }
 }
 
@@ -545,6 +566,9 @@ mod tests {
             phi_depth: 1.0,
             max_history: 32.0,
             enabled: 1,
+            prev_view_proj: Mat4::from_cols_array(&std::array::from_fn(|i| i as f32)),
+            inv_view_proj: Mat4::from_cols_array(&std::array::from_fn(|i| 100.0 + i as f32)),
+            camera_position: [7.0, 8.0, 9.0, 0.0],
         };
         let bytes = push.to_bytes();
         assert_eq!(bytes.len(), DenoisePush::SIZE as usize);
@@ -556,6 +580,10 @@ mod tests {
         assert_eq!((f(32), f(36), f(40)), (0.1, 0.2, 0.6));
         assert_eq!((f(44), f(48), f(52), f(56)), (4.0, 64.0, 1.0, 32.0));
         assert_eq!(u(60), 1);
+        // mat4 at 64 and 128 (column-major), vec4 at 192.
+        assert_eq!((f(64), f(68), f(124)), (0.0, 1.0, 15.0));
+        assert_eq!((f(128), f(188)), (100.0, 115.0));
+        assert_eq!((f(192), f(196), f(200)), (7.0, 8.0, 9.0));
     }
 
     #[test]
