@@ -40,6 +40,8 @@
 //!   `LIGHTGO_EDITOR_SPACE=local|world`: and that space.
 //! - `LIGHTGO_EDITOR_SETTINGS=file.json`: where the editor settings live (see `settings.rs`).
 //! - `LIGHTGO_EDITOR_PLAY=1`: enter play mode right after startup.
+//! - `LIGHTGO_EDITOR_IMPORT=assets/x/model.glb`: Assets > Import glTF that file on the
+//!   first frame (scripted tests of the run-time import).
 //! - `LIGHTGO_REMOTE=0` disables the endpoint; `LIGHTGO_REMOTE_PORT` / `LIGHTGO_REMOTE_TOKEN`
 //!   as for the client. `LIGHTGO_PROJECT_ROOT`: where `scenes/` and `assets/` are;
 //!   `LIGHTGO_MCP_ALLOW`: which folders File > Open/Save may use (same as lightgo-mcp).
@@ -125,6 +127,8 @@ struct Editor {
     smoke: Option<SmokeTest>,
     screenshot: Option<(PathBuf, Duration)>,
     preselect: Option<String>,
+    /// `LIGHTGO_EDITOR_IMPORT`: glTF to import (Assets > Import glTF) on the first frame.
+    pending_import: Option<String>,
     auto_play: bool,
 }
 
@@ -180,6 +184,7 @@ impl Editor {
                 (PathBuf::from(p), Duration::from_secs_f32(delay))
             }),
             preselect: env("LIGHTGO_EDITOR_SELECT"),
+            pending_import: env("LIGHTGO_EDITOR_IMPORT"),
             auto_play: env("LIGHTGO_EDITOR_PLAY").is_some_and(|v| v != "0"),
         }
     }
@@ -568,7 +573,7 @@ impl App for Editor {
                 }
             }
         }
-        if let Some(path) = requests.import_gltf {
+        if let Some(path) = requests.import_gltf.or_else(|| self.pending_import.take()) {
             match self.import_library(&path) {
                 Ok(n) => self
                     .ui
