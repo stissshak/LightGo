@@ -290,7 +290,9 @@ name = "client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "lg_assets",
  "lg_core",
+ "lg_math",
  "lg_platform",
  "lg_render",
  "log",
@@ -877,6 +879,7 @@ dependencies = [
  "ash-window",
  "gpu-allocator",
  "image",
+ "lg_assets",
  "lg_core",
  "lg_math",
  "lg_platform",

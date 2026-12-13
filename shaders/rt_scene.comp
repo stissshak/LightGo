@@ -1,0 +1,198 @@
+// Milestone 3: ray traced scene with sun shadows.
+//
+// One compute shader invocation per pixel:
+// 1. Primary ray from the camera into the TLAS (ray query, closest hit).
+// 2. On a hit: find the triangle's vertices through buffer references (GPU pointers),
+//    interpolate the normal, move it to world space, look up the material.
+// 3. Shadow ray from the hit point toward the sun: any hit at all means "in shadow".
+// 4. Lambert (diffuse) lighting from the sun + a hemisphere sky ambient term.
+// 5. On a miss: sky gradient with a sun disk.
+// 6. Exposure + ACES-style tonemap, write linear [0, 1] color. The blit to the sRGB
+//    swapchain image does the sRGB encoding, so we must NOT gamma-correct here.
+//
+// See docs/learn/05-scenes-and-shadows.md for the why of each step.
+#version 460
+#extension GL_EXT_ray_query : require
+// Buffer references: declare a buffer *type*, then turn a 64-bit device address into a
+// "pointer" of that type at run time. `_uvec2` lets the address be a uvec2 (low, high
+// halves), so we do not need 64-bit integer support (shaderInt64) in the shader.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// --- Descriptors (must match trace_pass.rs) ---
+layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_output;
+
+// Per-mesh info, indexed by the instance's custom index (= mesh index). Layout must match
+// `GpuMeshInfo` in scene.rs: std430 puts uvec2 on 8-byte boundaries, 24 bytes per entry.
+struct MeshInfo {
+    uvec2 vertex_address;  // -> Vertices
+    uvec2 index_address;   // -> Indices
+    uint material;         // index into u_materials
+    uint pad;
+};
+layout(set = 0, binding = 2, std430) readonly buffer MeshInfos { MeshInfo mesh_infos[]; };
+
+struct Material {
+    vec4 base_color;  // linear RGBA
+};
+layout(set = 0, binding = 3, std430) readonly buffer Materials { Material materials[]; };
+
+// Vertex data: 6 floats per vertex (position xyz, normal xyz). Declared as a float array,
+// not vec3, because std430 would pad each vec3 to 16 bytes and mismatch our 24-byte stride.
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Vertices {
+    float v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Indices {
+    uint i[];
+};
+
+// --- Push constants (must match TracePushConstants in trace_pass.rs) ---
+layout(push_constant) uniform PushConstants {
+    mat4 inv_view;   // camera space -> world space (the camera's own transform)
+    mat4 inv_proj;   // clip space -> camera space
+    vec4 sun_dir;    // xyz: unit vector pointing TOWARD the sun
+    vec4 sun_color;  // rgb: sun intensity (linear, already includes the 1/pi of Lambert)
+    float time;      // seconds since start (unused for now; handy for debugging)
+    float exposure;  // scene brightness multiplier before tonemapping
+} pc;
+
+// How far (meters) shadow rays start off the surface, along the geometric normal. Without
+// it the shadow ray can re-hit the very triangle it starts on, due to float rounding of
+// the hit point, which speckles lit surfaces with dark dots ("shadow acne").
+const float SHADOW_BIAS = 0.002;
+const float FAR = 10000.0;
+
+vec3 sky(vec3 dir) {
+    // Blue zenith fading to a pale horizon; below the horizon a dim ground tone.
+    float up = clamp(dir.y, -1.0, 1.0);
+    vec3 zenith = vec3(0.10, 0.25, 0.65);
+    vec3 horizon = vec3(0.65, 0.72, 0.80);
+    vec3 ground = vec3(0.25, 0.23, 0.20);
+    vec3 color = up >= 0.0 ? mix(horizon, zenith, pow(up, 0.5)) : mix(horizon, ground, min(-up * 4.0, 1.0));
+    // Sun disk (about 1 degree across) plus a soft glow around it.
+    float cos_angle = dot(dir, pc.sun_dir.xyz);
+    color += pc.sun_color.rgb * 20.0 * smoothstep(0.99985, 0.99995, cos_angle);
+    color += pc.sun_color.rgb * 0.15 * pow(max(cos_angle, 0.0), 64.0);
+    return color;
+}
+
+// Light arriving from the sky dome onto a surface with world normal n, approximated as a
+// blend between "sky color" (normal points up) and "bounce from the ground" (points down).
+// This is the classic hemisphere light: two colors and a lerp, no rays.
+vec3 hemisphere_ambient(vec3 n) {
+    vec3 sky_light = vec3(0.20, 0.27, 0.40);
+    vec3 ground_light = vec3(0.10, 0.09, 0.08);
+    return mix(ground_light, sky_light, n.y * 0.5 + 0.5);
+}
+
+// Narkowicz's fit of the ACES filmic curve: maps [0, inf) to [0, 1) with a gentle toe and
+// shoulder, so bright sunlit surfaces roll off instead of clipping to flat white.
+vec3 tonemap_aces(vec3 x) {
+    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+vec3 load_position(Vertices vb, uint index) {
+    return vec3(vb.v[6 * index + 0], vb.v[6 * index + 1], vb.v[6 * index + 2]);
+}
+
+vec3 load_normal(Vertices vb, uint index) {
+    return vec3(vb.v[6 * index + 3], vb.v[6 * index + 4], vb.v[6 * index + 5]);
+}
+
+// True if nothing blocks the way from `origin` toward the sun.
+bool sun_visible(vec3 origin) {
+    rayQueryEXT shadow;
+    // TerminateOnFirstHit: we only need "is there anything?", not the closest hit, so the
+    // hardware may stop at the first triangle it finds. Much cheaper than a closest hit.
+    rayQueryInitializeEXT(
+        shadow, u_tlas,
+        gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+        0xFF, origin, 0.0, pc.sun_dir.xyz, FAR);
+    while (rayQueryProceedEXT(shadow)) {
+    }
+    return rayQueryGetIntersectionTypeEXT(shadow, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(u_output);
+    if (pixel.x >= size.x || pixel.y >= size.y) {
+        return;
+    }
+
+    // Pixel center -> NDC -> camera space -> world space (see docs/learn/03).
+    vec2 ndc = (vec2(pixel) + 0.5) / vec2(size) * 2.0 - 1.0;
+    vec3 origin = (pc.inv_view * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+    vec4 target = pc.inv_proj * vec4(ndc, 1.0, 1.0);
+    vec3 dir = normalize((pc.inv_view * vec4(normalize(target.xyz / target.w), 0.0)).xyz);
+
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, u_tlas, gl_RayFlagsOpaqueEXT, 0xFF, origin, 0.001, dir, FAR);
+    while (rayQueryProceedEXT(query)) {
+    }
+
+    vec3 color;
+    if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        // --- Which triangle, of which mesh? ---
+        int mesh = rayQueryGetIntersectionInstanceCustomIndexEXT(query, true);
+        int prim = rayQueryGetIntersectionPrimitiveIndexEXT(query, true);
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, true);
+        float t = rayQueryGetIntersectionTEXT(query, true);
+        MeshInfo info = mesh_infos[mesh];
+
+        // --- Fetch the three vertices through buffer references ---
+        Indices ib = Indices(info.index_address);
+        Vertices vb = Vertices(info.vertex_address);
+        uint i0 = ib.i[3 * prim + 0];
+        uint i1 = ib.i[3 * prim + 1];
+        uint i2 = ib.i[3 * prim + 2];
+        vec3 p0 = load_position(vb, i0);
+        vec3 p1 = load_position(vb, i1);
+        vec3 p2 = load_position(vb, i2);
+        // Barycentrics (b1, b2) weight vertices 1 and 2; vertex 0 gets the rest.
+        vec3 w = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+        vec3 n_obj = load_normal(vb, i0) * w.x + load_normal(vb, i1) * w.y + load_normal(vb, i2) * w.z;
+        // Geometric (true face) normal: used to orient and to offset the shadow ray.
+        vec3 g_obj = cross(p1 - p0, p2 - p0);
+
+        // --- Object space -> world space for normals ---
+        // Points transform with the object-to-world matrix M, but normals need the
+        // inverse transpose of M's 3x3 part, or non-uniform scale (our boxes are scaled
+        // 40 x 0.5 x 40!) would tilt them. The world-to-object matrix IS M's inverse, and
+        // `v * A` (row vector times matrix) computes transpose(A) * v, so `n * W2O` is
+        // exactly inverse-transpose(M) * n, with no matrix inverse in the shader.
+        mat3 world_to_object = mat3(rayQueryGetIntersectionWorldToObjectEXT(query, true));
+        vec3 n = normalize(n_obj * world_to_object);
+        vec3 g = normalize(g_obj * world_to_object);
+        // We see both faces of every triangle (culling is disabled per instance). If we hit
+        // a back face, flip so the normals face the viewer.
+        if (dot(g, dir) > 0.0) {
+            g = -g;
+        }
+        if (dot(n, g) < 0.0) {
+            n = -n;
+        }
+
+        // --- Lighting ---
+        vec3 albedo = materials[info.material].base_color.rgb;
+        vec3 hit = origin + t * dir;
+        vec3 light = hemisphere_ambient(n);
+        float n_dot_l = dot(n, pc.sun_dir.xyz);
+        // Only surfaces facing the sun can be lit by it; for those, ask the TLAS whether
+        // the sun is visible (offset along the face normal to avoid self-hits).
+        if (n_dot_l > 0.0 && dot(g, pc.sun_dir.xyz) > 0.0 && sun_visible(hit + g * SHADOW_BIAS)) {
+            light += pc.sun_color.rgb * n_dot_l;  // Lambert: proportional to cos(angle)
+        }
+        color = albedo * light;
+    } else {
+        color = sky(dir);
+    }
+
+    color = tonemap_aces(color * pc.exposure);
+    // Linear color in [0, 1]; the blit to the sRGB swapchain encodes it.
+    imageStore(u_output, pixel, vec4(color, 1.0));
+}

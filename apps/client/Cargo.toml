@@ -10,6 +10,8 @@ license.workspace = true
 lg_core.workspace = true
 lg_platform.workspace = true
 lg_render.workspace = true
+lg_assets.workspace = true
+lg_math.workspace = true
 log.workspace = true
 anyhow.workspace = true
 

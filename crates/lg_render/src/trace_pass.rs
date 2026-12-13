@@ -1,5 +1,5 @@
 //! The ray tracing compute pass: pipeline, descriptor sets and push constants for
-//! `shaders/rt_triangle.comp`.
+//! `shaders/rt_scene.comp`.
 //!
 //! How a shader gets at its resources in Vulkan:
 //! - A **descriptor** is a small record pointing at one resource (an image, a buffer, an
@@ -18,7 +18,7 @@
 
 use anyhow::{Context, Result};
 use ash::vk;
-use lg_math::Mat4;
+use lg_math::{Mat4, Vec4};
 
 use crate::vulkan::device::Device;
 use crate::vulkan::shader;
@@ -36,16 +36,30 @@ pub const STORAGE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const GROUP_SIZE: u32 = 8;
 
 /// Push constant block, laid out exactly like the GLSL `PushConstants` block
-/// (std430 rules: mat4 = 64 bytes, then a float at offset 128).
+/// (std430 rules: mat4 = 64 bytes; vec4 = 16 bytes on a 16-byte boundary; float = 4):
+///
+/// | offset | field     |
+/// |--------|-----------|
+/// | 0      | inv_view  |
+/// | 64     | inv_proj  |
+/// | 128    | sun_dir   |
+/// | 144    | sun_color |
+/// | 160    | time      |
+/// | 164    | exposure  |
 pub struct TracePushConstants {
     pub inv_view: Mat4,
     pub inv_proj: Mat4,
+    /// xyz: unit vector pointing toward the sun; w unused.
+    pub sun_dir: Vec4,
+    /// rgb: sun intensity (linear); a unused.
+    pub sun_color: Vec4,
     pub time: f32,
+    pub exposure: f32,
 }
 
 impl TracePushConstants {
-    /// Size in bytes: two 4x4 float matrices plus one float.
-    const SIZE: u32 = 2 * 64 + 4;
+    /// Size in bytes: two 4x4 float matrices, two vec4, two floats.
+    const SIZE: u32 = 2 * 64 + 2 * 16 + 2 * 4;
 
     /// Serialize in the shader's layout. Built field by field rather than by casting the
     /// struct to bytes, so no `unsafe` (and no padding surprises) are involved.
@@ -54,10 +68,24 @@ impl TracePushConstants {
             .to_cols_array() // column-major, which is also GLSL's default for mat4
             .iter()
             .chain(self.inv_proj.to_cols_array().iter())
-            .chain(std::iter::once(&self.time))
+            .chain(self.sun_dir.to_array().iter())
+            .chain(self.sun_color.to_array().iter())
+            .chain([self.time, self.exposure].iter())
             .flat_map(|f| f.to_ne_bytes())
             .collect()
     }
+}
+
+/// What every descriptor set points at. Rewritten when any of them is replaced (new
+/// swapchain size -> new output image; new scene -> new tables).
+pub struct TraceResources<'a> {
+    pub image_view: vk::ImageView,
+    /// Mesh-info table (storage buffer, binding 2).
+    pub mesh_infos: vk::Buffer,
+    /// Material table (storage buffer, binding 3).
+    pub materials: vk::Buffer,
+    /// One TLAS per frame in flight, index = descriptor set index.
+    pub tlases: &'a [vk::AccelerationStructureKHR],
 }
 
 pub struct TracePass {
@@ -72,7 +100,7 @@ pub struct TracePass {
 
 impl TracePass {
     pub fn new(device: &Device, frames_in_flight: usize) -> Result<Self> {
-        // Vulkan only guarantees 128 bytes of push constants; our block is 132. Every GPU
+        // Vulkan only guarantees 128 bytes of push constants; our block is 168. Every GPU
         // with hardware ray tracing offers at least 256, but check instead of assuming.
         anyhow::ensure!(
             device.limits.max_push_constants_size >= TracePushConstants::SIZE,
@@ -104,6 +132,18 @@ impl TracePass {
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            // Bindings 2 and 3: the mesh-info and material tables (read-only storage
+            // buffers: large, std430 layout, indexed with a run-time index).
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
         // SAFETY: valid device and create info. Every handle created below is stored in
         // `this` immediately, so `Drop` cleans up if a later step fails (null handles are
@@ -127,7 +167,7 @@ impl TracePass {
             )?;
         }
 
-        let module = shader::create_module(d, shader::RT_TRIANGLE_COMP, "rt_triangle.comp")?;
+        let module = shader::create_module(d, shader::RT_SCENE_COMP, "rt_scene.comp")?;
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
@@ -152,6 +192,9 @@ impl TracePass {
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_IMAGE)
                 .descriptor_count(count),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(2 * count),
         ];
         let layouts = vec![this.set_layout; frames_in_flight];
         // SAFETY: valid device and create infos; the pool is sized for exactly these sets.
@@ -171,42 +214,57 @@ impl TracePass {
         Ok(this)
     }
 
-    /// Point frame `frame`'s descriptor set at `tlas` and the output `image_view`.
+    /// Point every frame's descriptor set at `res` (set `i` gets `res.tlases[i]`).
     ///
-    /// Must not be called while a submitted frame may still use that set: at startup, or
-    /// after the device went idle (swapchain recreation).
-    pub fn write_set(
-        &self,
-        frame: usize,
-        tlas: vk::AccelerationStructureKHR,
-        image_view: vk::ImageView,
-    ) {
-        let set = self.sets[frame];
-        let tlases = [tlas];
-        // AS descriptors are not an image or buffer, so their info goes in an extension
-        // struct chained onto the write (and the count must be set explicitly).
-        let mut as_info = vk::WriteDescriptorSetAccelerationStructureKHR::default()
-            .acceleration_structures(&tlases);
+    /// Must not be called while a submitted frame may still use the sets: at startup, or
+    /// after the device went idle (swapchain recreation, scene loading).
+    pub fn write_sets(&self, res: &TraceResources<'_>) {
         let image_info = [vk::DescriptorImageInfo::default()
-            .image_view(image_view)
+            .image_view(res.image_view)
             // Storage images must be in the GENERAL layout when the shader accesses them.
             .image_layout(vk::ImageLayout::GENERAL)];
-        let writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                .descriptor_count(1)
-                .push_next(&mut as_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&image_info),
-        ];
-        // SAFETY: the set is not in use by the GPU (see doc comment); the TLAS and view are
-        // valid and outlive every use of the set.
-        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        let mesh_info = [vk::DescriptorBufferInfo::default()
+            .buffer(res.mesh_infos)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let material_info = [vk::DescriptorBufferInfo::default()
+            .buffer(res.materials)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        for (&set, &tlas) in self.sets.iter().zip(res.tlases) {
+            let tlases = [tlas];
+            // AS descriptors are not an image or buffer, so their info goes in an extension
+            // struct chained onto the write (and the count must be set explicitly).
+            let mut as_info = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+                .acceleration_structures(&tlases);
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    .descriptor_count(1)
+                    .push_next(&mut as_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&image_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&mesh_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&material_info),
+            ];
+            // SAFETY: the set is not in use by the GPU (see doc comment); the TLAS, view and
+            // buffers are valid and outlive every use of the set (the renderer rewrites the
+            // sets whenever it replaces one of them).
+            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        }
     }
 
     /// Record the dispatch: one invocation per pixel of `extent`, using frame `frame`'s set.
@@ -275,7 +333,10 @@ mod tests {
         let push = TracePushConstants {
             inv_view: Mat4::IDENTITY,
             inv_proj: Mat4::from_scale(lg_math::Vec3::splat(2.0)),
+            sun_dir: Vec4::new(0.0, 1.0, 0.0, 0.0),
+            sun_color: Vec4::new(3.0, 2.0, 1.0, 0.0),
             time: 1.5,
+            exposure: 0.75,
         };
         let bytes = push.to_bytes();
         assert_eq!(bytes.len(), TracePushConstants::SIZE as usize);
@@ -283,6 +344,9 @@ mod tests {
             |offset: usize| f32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap());
         assert_eq!(float_at(0), 1.0); // inv_view[0][0]
         assert_eq!(float_at(64), 2.0); // inv_proj[0][0]
-        assert_eq!(float_at(128), 1.5); // time
+        assert_eq!(float_at(132), 1.0); // sun_dir.y
+        assert_eq!(float_at(148), 2.0); // sun_color.g
+        assert_eq!(float_at(160), 1.5); // time
+        assert_eq!(float_at(164), 0.75); // exposure
     }
 }
