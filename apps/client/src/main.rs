@@ -16,12 +16,15 @@
 //! - `LIGHTGO_PRESENT_MODE=mailbox` renders uncapped (MAILBOX) instead of vsync (FIFO, the
 //!   default; `vsync` selects it explicitly). Handy for measuring raw render speed, which
 //!   vsync hides.
+//! - `LIGHTGO_DEMO_BOTS=4` spawns 4 render-only fake players walking in circles in front
+//!   of the spawn point (see `bots.rs`): a renderer test for moving objects, no networking.
 //!
 //! The once-per-second FPS log line also says where the CPU waited (GPU fence, swapchain
 //! acquire, present). On Wayland a window that nobody can see (hidden behind others,
 //! minimized, or the screen is locked) is throttled by the compositor, about 20 FPS on
 //! KWin: the line then flags it, because that number says nothing about engine speed.
 
+mod bots;
 mod game;
 
 use std::path::PathBuf;
@@ -33,6 +36,7 @@ use lg_math::Vec2;
 use lg_platform::{App, AppControl, InputState, KeyCode, MouseButton, Window, WindowConfig};
 use lg_render::{FrameParams, PresentModePreference, Renderer, RendererOptions, WaitStats};
 
+use crate::bots::Bots;
 use crate::game::Game;
 
 /// How long after start `LIGHTGO_SCREENSHOT` takes its picture.
@@ -44,6 +48,8 @@ struct Client {
     /// `None` until the platform layer gives us a window.
     renderer: Option<Renderer>,
     game: Option<Game>,
+    /// `LIGHTGO_DEMO_BOTS` fake players (render-only), if requested.
+    bots: Option<Bots>,
     start: Instant,
     last_frame: Instant,
     // FPS counter, reported once per second.
@@ -69,6 +75,7 @@ impl Client {
         Self {
             renderer: None,
             game: None,
+            bots: None,
             start: now,
             last_frame: now,
             stats_since: now,
@@ -103,6 +110,16 @@ impl App for Client {
             scene.nodes.len()
         );
         renderer.load_scene(&scene)?;
+        if let Some(count) = bots::count_from_env() {
+            // Size the model like the simulation's players, so bots look as big as the
+            // collision box a real player has.
+            let cfg = lg_engine::MoveConfig::default();
+            let dims = lg_assets::primitives::PlayerDims {
+                height: cfg.stand_height,
+                half_width: cfg.half_width,
+            };
+            self.bots = Some(Bots::new(&mut renderer, count, dims)?);
+        }
         let mut game = Game::new(&scene);
         if let Some(sensitivity) = std::env::var("LIGHTGO_SENSITIVITY")
             .ok()
@@ -202,11 +219,17 @@ impl App for Client {
         if let Some(path) = self.screenshot.take_if(|_| running >= SCREENSHOT_DELAY) {
             renderer.request_screenshot(path);
         }
+        // Rendering (not gameplay) may use wall-clock time: it only animates visuals.
+        let time = running.as_secs_f32();
+        let instances = match &mut self.bots {
+            Some(bots) => bots.instances(time),
+            None => &[],
+        };
         renderer.render_frame(&FrameParams {
             camera_transform: camera.transform,
             fov_y: camera.fov_y,
-            // Rendering (not gameplay) may use wall-clock time: it only animates visuals.
-            time: running.as_secs_f32(),
+            time,
+            instances,
         })?;
         Ok(AppControl::Continue)
     }

@@ -5,6 +5,8 @@
 // 2. On a hit: find the triangle's vertices through buffer references (GPU pointers),
 //    interpolate the normal, move it to world space, look up the material.
 // 3. Shadow ray from the hit point toward the sun: any hit at all means "in shadow".
+//    Level geometry and dynamic objects (players) live in the same TLAS, so both cast and
+//    receive shadows with no special cases.
 // 4. Lambert (diffuse) lighting from the sun + a hemisphere sky ambient term.
 // 5. On a miss: sky gradient with a sun disk.
 // 6. Exposure + ACES-style tonemap, write linear [0, 1] color. The blit to the sRGB
@@ -25,7 +27,8 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_output;
 
-// Per-mesh info, indexed by the instance's custom index (= mesh index). Layout must match
+// Per-mesh info, indexed by the instance's custom index (= index in this table: level
+// meshes first, then meshes registered with Renderer::add_mesh). Layout must match
 // `GpuMeshInfo` in scene.rs: std430 puts uvec2 on 8-byte boundaries, 24 bytes per entry.
 struct MeshInfo {
     uvec2 vertex_address;  // -> Vertices
@@ -39,6 +42,15 @@ struct Material {
     vec4 base_color;  // linear RGBA
 };
 layout(set = 0, binding = 3, std430) readonly buffer Materials { Material materials[]; };
+
+// Per-instance data, one entry per TLAS instance of *this frame*, indexed by the instance
+// id (the instance's position in the TLAS instance array). Must match `GpuInstanceData` in
+// dynamic.rs. The custom index says *what* was hit (which mesh, hence which material); the
+// instance id says *which copy* (two players sharing one mesh can be tinted differently).
+struct InstanceData {
+    vec4 tint;  // rgb multiplies the material's base color; (1,1,1,1) for the level
+};
+layout(set = 0, binding = 4, std430) readonly buffer Instances { InstanceData instance_data[]; };
 
 // Vertex data: 6 floats per vertex (position xyz, normal xyz). Declared as a float array,
 // not vec3, because std430 would pad each vec3 to 16 bytes and mismatch our 24-byte stride.
@@ -139,6 +151,7 @@ void main() {
     if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
         // --- Which triangle, of which mesh? ---
         int mesh = rayQueryGetIntersectionInstanceCustomIndexEXT(query, true);
+        int instance = rayQueryGetIntersectionInstanceIdEXT(query, true);
         int prim = rayQueryGetIntersectionPrimitiveIndexEXT(query, true);
         vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, true);
         float t = rayQueryGetIntersectionTEXT(query, true);
@@ -178,7 +191,7 @@ void main() {
         }
 
         // --- Lighting ---
-        vec3 albedo = materials[info.material].base_color.rgb;
+        vec3 albedo = materials[info.material].base_color.rgb * instance_data[instance].tint.rgb;
         vec3 hit = origin + t * dir;
         vec3 light = hemisphere_ambient(n);
         float n_dot_l = dot(n, pc.sun_dir.xyz);

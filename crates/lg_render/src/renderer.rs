@@ -4,15 +4,17 @@
 //! shoots one camera ray per pixel at a top-level acceleration structure (TLAS) holding
 //! one instance per scene node, shades hits with a sun (plus a shadow ray) and a sky
 //! ambient term, and tonemaps. The caller supplies the camera every frame
-//! ([`FrameParams`]). See `docs/learn/03-ray-tracing-basics.md` and
+//! ([`FrameParams`]), plus any moving objects ([`FrameParams::instances`], meshes
+//! registered with [`Renderer::add_mesh`]; see `dynamic.rs`). See `docs/learn/03-ray-tracing-basics.md` and
 //! `docs/learn/05-scenes-and-shadows.md`.
 //!
 //! One frame, in order (see `docs/learn/01-vulkan-basics.md` for the basic picture):
 //! 1. wait for this frame slot's fence (the GPU finished using it 2 frames ago);
 //! 2. acquire a swapchain image (GPU signals `image_available` when it is really free);
 //! 3. record a command buffer:
-//!    a. write this frame's TLAS instance list (the scene's instances) and rebuild the TLAS,
-//!    then barrier: AS build writes -> compute shader AS reads;
+//!    a. write this frame's TLAS instance list (the scene's instances, then the dynamic
+//!    ones) and per-instance data, rebuild the TLAS, then barrier: AS build writes ->
+//!    compute shader AS reads;
 //!    b. storage image -> GENERAL, dispatch the ray query compute shader into it;
 //!    c. storage image -> TRANSFER_SRC, swapchain image -> TRANSFER_DST, blit (converts
 //!    RGBA16F linear to the swapchain's sRGB format), optionally copy to a screenshot
@@ -26,14 +28,20 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ash::vk;
-use lg_assets::SceneAsset;
+use lg_assets::{MeshAsset, SceneAsset};
 use lg_math::{Mat4, Transform, Vec3, camera};
 use raw_window_handle::HasDisplayHandle;
 
-use crate::scene::GpuScene;
+use crate::dynamic::{
+    DynamicInstance, DynamicMeshes, FrameInstances, GpuInstanceData, MaterialDesc, MeshHandle,
+    grown_capacity,
+};
+use crate::scene::{GpuMesh, GpuScene, ShadingTables};
 use crate::screenshot;
-use crate::trace_pass::{STORAGE_FORMAT, TracePass, TracePushConstants, TraceResources};
-use crate::vulkan::accel::FrameTlas;
+use crate::trace_pass::{
+    FrameBindings, STORAGE_FORMAT, TracePass, TracePushConstants, TraceResources,
+};
+use crate::vulkan::accel;
 use crate::vulkan::device::Device;
 use crate::vulkan::frame::{FRAMES_IN_FLIGHT, Frame};
 use crate::vulkan::instance::Instance;
@@ -78,21 +86,28 @@ pub struct WaitStats {
     pub present: Duration,
 }
 
-/// What to draw this frame: where the camera is and how wide it sees.
+/// What to draw this frame: where the camera is, how wide it sees, and where the moving
+/// objects are.
 ///
 /// Conventions (shared with `lg_engine`): meters, +Y up, the camera looks down its local
 /// -Z axis (so a yaw of 0 looks toward -Z), +X is to its right.
+///
+/// The lifetime `'a` is that of the borrowed `instances` slice: the renderer copies what it
+/// needs during [`Renderer::render_frame`], so the caller can rebuild the list every frame
+/// in a reused `Vec` (no allocation per frame).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FrameParams {
+pub struct FrameParams<'a> {
     /// World-space camera position and orientation. Scale is ignored.
     pub camera_transform: Transform,
     /// Vertical field of view in radians.
     pub fov_y: f32,
     /// Seconds since start. Only for visual effects, never gameplay.
     pub time: f32,
+    /// Moving objects to draw this frame, in addition to the level. `&[]` for none.
+    pub instances: &'a [DynamicInstance],
 }
 
-/// TLAS capacity before any scene is loaded; `load_scene` grows it as needed.
+/// Initial TLAS capacity; `render_frame` grows a frame's TLAS when it needs more.
 const INITIAL_MAX_INSTANCES: u32 = 16;
 /// Near/far clip distances of the projection, in meters. With ray tracing they only shape
 /// the ray directions (no depth buffer precision to worry about); the shader's own ray
@@ -121,12 +136,20 @@ pub struct Renderer {
     /// queue and the barriers in `render_frame` order "blit of frame N" before "compute of
     /// frame N+1", so the frames never touch it at the same time.
     storage_image: Option<Image>,
-    /// One TLAS per frame in flight, indexed by `frame_index` (see `accel::FrameTlas`).
-    tlases: Vec<FrameTlas>,
-    /// How many instances each of `tlases` can hold.
-    tlas_capacity: u32,
+    /// One TLAS + instance-data buffer per frame in flight, indexed by `frame_index` (see
+    /// `dynamic::FrameInstances`). Each grows on its own when a frame needs more room.
+    frame_instances: Vec<FrameInstances>,
+    /// Mesh-info + material tables for the shader: scene meshes, then dynamic meshes.
+    tables: ShadingTables,
     /// The loaded scene (empty until [`Renderer::load_scene`]).
     scene: GpuScene,
+    /// Meshes registered with [`Renderer::add_mesh`]. After `scene`: neither references
+    /// the other, but both must outlive the TLASes and tables above.
+    dynamic: DynamicMeshes,
+    /// This frame's TLAS instances and instance data, rebuilt every frame. Kept here only
+    /// to reuse the allocations.
+    instance_list: Vec<vk::AccelerationStructureInstanceKHR>,
+    instance_data: Vec<GpuInstanceData>,
     frames: Vec<Frame>,
     swapchain: Option<Swapchain>,
     allocator: GpuAllocator,
@@ -171,16 +194,23 @@ impl Renderer {
             .collect::<Result<Vec<_>>>()
             .context("failed to create per-frame resources")?;
 
-        let scene = GpuScene::empty(&device, &allocator)?;
-        let tlases = create_tlases(&device, &allocator, INITIAL_MAX_INSTANCES)?;
+        let scene = GpuScene::empty();
+        let dynamic = DynamicMeshes::new();
+        let tables = ShadingTables::new(&device, &allocator, &scene, &dynamic)?;
+        let frame_instances = (0..FRAMES_IN_FLIGHT)
+            .map(|i| create_frame_instances(&device, &allocator, i, INITIAL_MAX_INSTANCES))
+            .collect::<Result<Vec<_>>>()?;
         let trace_pass = TracePass::new(&device, FRAMES_IN_FLIGHT)?;
 
         let mut renderer = Self {
             trace_pass,
             storage_image: None,
-            tlases,
-            tlas_capacity: INITIAL_MAX_INSTANCES,
+            frame_instances,
+            tables,
             scene,
+            dynamic,
+            instance_list: Vec::new(),
+            instance_data: Vec::new(),
             frames,
             swapchain: None,
             allocator,
@@ -238,20 +268,48 @@ impl Renderer {
         // SAFETY: valid device; no other thread uses it.
         unsafe { self.device.device.device_wait_idle() }?;
         let gpu = GpuScene::upload(&self.device, &self.allocator, scene)?;
-
-        let needed = u32::try_from(gpu.instances.len())?;
-        if needed > self.tlas_capacity {
-            // Grow with headroom, so a few objects spawning later do not force another
-            // reallocation right away.
-            let capacity = needed.next_power_of_two();
-            self.tlases = create_tlases(&self.device, &self.allocator, capacity)?;
-            self.tlas_capacity = capacity;
-        }
-        // Dropping the old scene is safe: the device is idle and nothing references it once
-        // the descriptor sets are rewritten below (TLASes are rebuilt every frame).
+        let tables = ShadingTables::new(&self.device, &self.allocator, &gpu, &self.dynamic)?;
+        // Dropping the old scene and tables is safe: the device is idle and nothing
+        // references them once the descriptor sets are rewritten below (TLASes are rebuilt
+        // every frame, and grow by themselves in `render_frame` if the scene is bigger).
+        self.tables = tables;
         self.scene = gpu;
         self.write_descriptor_sets();
         Ok(())
+    }
+
+    /// Register a mesh that can then be drawn any number of times per frame, anywhere,
+    /// through [`FrameParams::instances`] (players, props...). Uploads the geometry and
+    /// builds its BLAS once; `material` applies to every instance (tint per instance with
+    /// [`DynamicInstance::color_tint`]). The mesh's own `material` field is ignored.
+    ///
+    /// Blocks until the GPU is idle and the upload is done (a few milliseconds): call it
+    /// at load time or when a new kind of object first appears, not every frame. Handles
+    /// stay valid across [`Renderer::load_scene`].
+    ///
+    /// # Errors
+    /// Fails if the mesh is empty or malformed (not whole triangles), or if a GPU
+    /// allocation or the BLAS build fails.
+    pub fn add_mesh(&mut self, mesh: &MeshAsset, material: MaterialDesc) -> Result<MeshHandle> {
+        // The mesh-info/material tables are about to be replaced, and frames in flight may
+        // be reading the old ones. Like `load_scene`: rare, so just wait for the GPU.
+        // SAFETY: valid device; no other thread uses it.
+        unsafe { self.device.device.device_wait_idle() }?;
+        // The shader reads the custom index as a 24-bit mesh table index.
+        let table_len = self.scene.mesh_infos.len() + self.dynamic.len() + 1;
+        anyhow::ensure!(table_len < (1 << 24), "too many meshes for a TLAS");
+        let gpu = GpuMesh::upload(&self.device, &self.allocator, mesh)
+            .with_context(|| format!("failed to upload dynamic mesh '{}'", mesh.name))?;
+        let handle = self.dynamic.push(gpu, material)?;
+        self.tables =
+            ShadingTables::new(&self.device, &self.allocator, &self.scene, &self.dynamic)?;
+        self.write_descriptor_sets();
+        log::info!(
+            "Dynamic mesh '{}' registered as {handle:?}: {} triangle(s)",
+            mesh.name,
+            mesh.indices.len() / 3
+        );
+        Ok(handle)
     }
 
     /// Render one frame of the loaded scene, seen from `params.camera_transform`.
@@ -261,27 +319,44 @@ impl Renderer {
     /// # Errors
     /// Returns an error on unrecoverable Vulkan failures (e.g. device lost), or if a
     /// requested screenshot cannot be written.
-    pub fn render_frame(&mut self, params: &FrameParams) -> Result<()> {
+    pub fn render_frame(&mut self, params: &FrameParams<'_>) -> Result<()> {
         if self.window_size.0 == 0 || self.window_size.1 == 0 {
             return Ok(()); // minimized: nothing to draw into
         }
         if self.needs_recreate || self.swapchain.is_none() {
             self.recreate_swapchain()?;
         }
-        let (Some(swapchain), Some(storage)) = (&self.swapchain, &self.storage_image) else {
+        if self.swapchain.is_none() || self.storage_image.is_none() {
             return Ok(()); // the surface has zero area right now
-        };
-        let device = &self.device.device;
-        let frame = &self.frames[self.frame_index];
+        }
+        // CPU-only work first, so a bad handle is reported before any GPU state changes.
+        self.gather_instances(params.instances)?;
 
         // 1. Wait until the GPU has finished the last submission that used this slot, so we
         //    may reset and re-record its command buffer and rewrite its TLAS instances.
         // Timing uses the wall clock: fine here, it is a render diagnostic, not gameplay.
         let fence_start = Instant::now();
+        let in_flight = self.frames[self.frame_index].in_flight;
         // SAFETY: the fence belongs to this device.
-        unsafe { device.wait_for_fences(&[frame.in_flight], true, u64::MAX) }?;
+        unsafe {
+            self.device
+                .device
+                .wait_for_fences(&[in_flight], true, u64::MAX)
+        }?;
         let acquire_start = Instant::now();
         self.wait_stats.fence += acquire_start - fence_start;
+
+        // Now this slot's TLAS, instance data and descriptor set are unused by the GPU, so
+        // this is the one safe moment to replace them if this frame has more instances than
+        // they can hold. Only this slot: the other one may still be in flight, and grows
+        // when its own turn comes. No GPU-wide stall needed.
+        self.ensure_instance_capacity()?;
+
+        let (Some(swapchain), Some(storage)) = (&self.swapchain, &self.storage_image) else {
+            return Ok(()); // checked above
+        };
+        let device = &self.device.device;
+        let frame = &self.frames[self.frame_index];
 
         // 2. Ask the presentation engine for an image. The call returns an index right away,
         //    but the image may still be on screen: `image_available` is signalled once it
@@ -348,10 +423,16 @@ impl Renderer {
             )?;
         }
 
-        // 3a. Rebuild this frame's TLAS from the scene's instance list. The scene is static
-        // for now, but rebuilding every frame (microseconds for a few hundred instances)
-        // keeps the path open for moving objects: just edit the instance transforms.
-        self.tlases[self.frame_index].record_build(&self.device, cmd, &self.scene.instances)?;
+        // 3a. Rebuild this frame's TLAS from scratch: level instances + this frame's dynamic
+        // instances (gathered above), and upload the matching per-instance data. A full
+        // build of a few hundred instances takes microseconds on the GPU (see
+        // docs/learn/05 for why we rebuild instead of refitting).
+        self.frame_instances[self.frame_index].record(
+            &self.device,
+            cmd,
+            &self.instance_list,
+            &self.instance_data,
+        )?;
 
         // 3b. Trace.
         record_to_general(device, cmd, storage.image);
@@ -469,20 +550,82 @@ impl Renderer {
         Ok(())
     }
 
-    /// Point every descriptor set at the current output image, scene tables and TLASes.
-    /// Only call while the device is idle. Without an output image yet (no swapchain), it
-    /// does nothing: `recreate_swapchain` calls it again once the image exists.
+    /// Fill `instance_list` / `instance_data` for this frame: the level's instances (no
+    /// tint), then one per dynamic instance.
+    fn gather_instances(&mut self, dynamic: &[DynamicInstance]) -> Result<()> {
+        self.instance_list.clear();
+        self.instance_list.extend_from_slice(&self.scene.instances);
+        self.instance_data.clear();
+        self.instance_data
+            .resize(self.scene.instances.len(), GpuInstanceData::UNTINTED);
+        // Dynamic meshes sit right after the scene's meshes in the mesh-info table.
+        let table_base = u32::try_from(self.scene.mesh_infos.len())?;
+        for inst in dynamic {
+            let mesh = self.dynamic.get(inst.mesh).with_context(|| {
+                format!(
+                    "{:?} was not returned by this renderer's add_mesh",
+                    inst.mesh
+                )
+            })?;
+            self.instance_list.push(accel::instance(
+                &mesh.blas,
+                inst.transform.to_matrix(),
+                table_base + inst.mesh.0,
+            ));
+            self.instance_data.push(GpuInstanceData {
+                tint: inst.color_tint.map_or([1.0; 4], |c| c.to_array()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Grow the current frame slot's TLAS + instance data if this frame's instance list
+    /// does not fit. Only call right after waiting on that slot's fence.
+    fn ensure_instance_capacity(&mut self) -> Result<()> {
+        let needed = u32::try_from(self.instance_list.len())?;
+        let f = self.frame_index;
+        if needed <= self.frame_instances[f].capacity() {
+            return Ok(());
+        }
+        let capacity = grown_capacity(needed, INITIAL_MAX_INSTANCES);
+        log::info!("Growing TLAS of frame slot {f} to {capacity} instances ({needed} needed)");
+        // Assigning drops the old TLAS and buffers: safe, the fence proved the GPU is done
+        // with them, and the descriptor set is repointed right below, before any new use.
+        self.frame_instances[f] =
+            create_frame_instances(&self.device, &self.allocator, f, capacity)?;
+        self.write_frame_descriptor_set(f);
+        Ok(())
+    }
+
+    /// Point every descriptor set at the current output image, tables and per-frame
+    /// TLAS/instance data. Only call while the device is idle. Without an output image yet
+    /// (no swapchain), it does nothing: `recreate_swapchain` calls it again once the image
+    /// exists.
     fn write_descriptor_sets(&self) {
+        for f in 0..FRAMES_IN_FLIGHT {
+            self.write_frame_descriptor_set(f);
+        }
+    }
+
+    /// Point frame slot `f`'s descriptor set at the current resources. Only call while that
+    /// slot's set is not in use by the GPU.
+    fn write_frame_descriptor_set(&self, f: usize) {
         let Some(image) = &self.storage_image else {
             return;
         };
-        let tlases: Vec<_> = self.tlases.iter().map(|t| t.accel.handle).collect();
-        self.trace_pass.write_sets(&TraceResources {
-            image_view: image.view,
-            mesh_infos: self.scene.mesh_infos.buffer,
-            materials: self.scene.materials.buffer,
-            tlases: &tlases,
-        });
+        let instances = &self.frame_instances[f];
+        self.trace_pass.write_set(
+            f,
+            &TraceResources {
+                image_view: image.view,
+                mesh_infos: self.tables.mesh_infos.buffer,
+                materials: self.tables.materials.buffer,
+            },
+            FrameBindings {
+                tlas: instances.tlas.accel.handle,
+                instance_data: instances.data.buffer,
+            },
+        );
     }
 }
 
@@ -517,16 +660,15 @@ fn check_storage_format(instance: &Instance, device: &Device) -> Result<()> {
     Ok(())
 }
 
-/// One TLAS per frame in flight, each able to hold `capacity` instances.
-fn create_tlases(
+/// Frame slot `slot`'s TLAS + instance data, able to hold `capacity` instances.
+fn create_frame_instances(
     device: &Device,
     allocator: &GpuAllocator,
+    slot: usize,
     capacity: u32,
-) -> Result<Vec<FrameTlas>> {
-    (0..FRAMES_IN_FLIGHT)
-        .map(|i| FrameTlas::new(device, allocator, &format!("TLAS frame {i}"), capacity))
-        .collect::<Result<Vec<_>>>()
-        .context("failed to create per-frame TLASes")
+) -> Result<FrameInstances> {
+    FrameInstances::new(device, allocator, &format!("TLAS frame {slot}"), capacity)
+        .with_context(|| format!("failed to create the TLAS of frame slot {slot}"))
 }
 
 /// The camera matrices and lighting constants for one frame.
