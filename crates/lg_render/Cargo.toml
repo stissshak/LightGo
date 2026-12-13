@@ -1,11 +1,19 @@
 [package]
 name = "lg_render"
+description = "LightGo renderer: Vulkan backend."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 lg_core.workspace = true
+lg_platform.workspace = true
+ash.workspace = true
+ash-window.workspace = true
+raw-window-handle.workspace = true
+log.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

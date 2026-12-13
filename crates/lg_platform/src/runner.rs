@@ -1,0 +1,177 @@
+//! The event loop and the [`App`] callbacks.
+//!
+//! winit 0.30 uses the `ApplicationHandler` trait: winit owns the loop and calls our
+//! handler for every event. [`Runner`] is that handler; it forwards the interesting events
+//! to the game's [`App`] as simple calls.
+
+use winit::application::ApplicationHandler;
+use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::PhysicalKey;
+use winit::window::WindowId;
+
+use crate::{InputState, Window};
+
+/// Whether the app wants to keep running after a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppControl {
+    Continue,
+    Exit,
+}
+
+/// Initial window settings.
+#[derive(Debug, Clone)]
+pub struct WindowConfig {
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            title: "LightGo".to_owned(),
+            width: 1280,
+            height: 720,
+        }
+    }
+}
+
+/// Callbacks the platform layer drives. Errors returned from any callback stop the loop and
+/// are returned from [`run`].
+pub trait App {
+    /// Called once, as soon as the window exists. Create the renderer here.
+    fn init(&mut self, window: &Window) -> anyhow::Result<()>;
+
+    /// The drawable size changed (physical pixels). `(0, 0)` means minimized.
+    fn resized(&mut self, width: u32, height: u32);
+
+    /// Called once per frame (as fast as the renderer's present mode allows).
+    /// `input` holds the state accumulated since the previous frame.
+    fn frame(&mut self, window: &Window, input: &InputState) -> anyhow::Result<AppControl>;
+}
+
+/// Open a window and run `app` until it exits or the window is closed.
+///
+/// # Errors
+/// Returns an error if the event loop or window cannot be created, or if an [`App`]
+/// callback returns one.
+pub fn run<A: App>(config: WindowConfig, app: A) -> anyhow::Result<()> {
+    let event_loop = EventLoop::new()?;
+    // Poll: run the loop continuously instead of sleeping until the next OS event. A game
+    // redraws every frame anyway; vsync (FIFO present mode) is what limits the frame rate.
+    event_loop.set_control_flow(ControlFlow::Poll);
+
+    let mut runner = Runner {
+        config,
+        app: Some(app),
+        window: None,
+        input: InputState::default(),
+        error: None,
+    };
+    event_loop.run_app(&mut runner)?;
+    match runner.error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+struct Runner<A: App> {
+    config: WindowConfig,
+    // Field order matters for drop order: the app (which owns the renderer and its Vulkan
+    // surface) must be destroyed before the window. We also drop both explicitly in
+    // `exiting`, while the event loop is still alive.
+    app: Option<A>,
+    window: Option<Window>,
+    input: InputState,
+    error: Option<anyhow::Error>,
+}
+
+impl<A: App> Runner<A> {
+    fn fail(&mut self, event_loop: &ActiveEventLoop, err: anyhow::Error) {
+        log::error!("{err:#}");
+        self.error = Some(err);
+        event_loop.exit();
+    }
+}
+
+impl<A: App> ApplicationHandler for Runner<A> {
+    // On desktop `resumed` is called once at startup; it is the earliest point where winit
+    // allows creating windows.
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attributes = winit::window::Window::default_attributes()
+            .with_title(self.config.title.clone())
+            .with_inner_size(winit::dpi::PhysicalSize::new(
+                self.config.width,
+                self.config.height,
+            ));
+        let window = match event_loop.create_window(attributes) {
+            Ok(w) => Window::new(w),
+            Err(err) => return self.fail(event_loop, err.into()),
+        };
+        let result = match self.app.as_mut() {
+            Some(app) => app.init(&window),
+            None => Ok(()),
+        };
+        self.window = Some(window);
+        if let Err(err) = result {
+            self.fail(event_loop, err);
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let (Some(app), Some(window)) = (self.app.as_mut(), self.window.as_ref()) else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                log::debug!("window resized to {}x{}", size.width, size.height);
+                app.resized(size.width, size.height);
+            }
+            WindowEvent::Focused(false) => self.input.clear(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    self.input
+                        .key_event(code, event.state == ElementState::Pressed);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.input
+                    .button_event(button, state == ElementState::Pressed);
+            }
+            WindowEvent::RedrawRequested => {
+                let result = app.frame(window, &self.input);
+                self.input.end_frame();
+                match result {
+                    Ok(AppControl::Continue) => {}
+                    Ok(AppControl::Exit) => event_loop.exit(),
+                    Err(err) => self.fail(event_loop, err),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            self.input.mouse_motion(delta.0, delta.1);
+        }
+    }
+
+    // Called when the loop has handled all pending events: schedule the next frame.
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // App first (renderer, Vulkan surface), then the window.
+        self.app = None;
+        self.window = None;
+    }
+}

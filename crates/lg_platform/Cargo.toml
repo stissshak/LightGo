@@ -1,11 +1,16 @@
 [package]
 name = "lg_platform"
+description = "LightGo platform layer: window, event loop and input as plain data."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 lg_core.workspace = true
+winit.workspace = true
+raw-window-handle.workspace = true
+log.workspace = true
+anyhow.workspace = true
 
 [lints]
 workspace = true
