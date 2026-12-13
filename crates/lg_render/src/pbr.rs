@@ -410,7 +410,10 @@ mod tests {
                         sum += f64::from(ggx_vndf_pdf(v, h, alpha)) * d_omega;
                     }
                 }
-                assert!((sum - 1.0).abs() < 0.02, "roughness {roughness} view {theta}: {sum}");
+                assert!(
+                    (sum - 1.0).abs() < 0.02,
+                    "roughness {roughness} view {theta}: {sum}"
+                );
             }
         }
     }
@@ -444,7 +447,10 @@ mod tests {
                 }
             }
             expect *= 2.0 * PI / (steps_c * steps_p) as f32;
-            assert!((mean - expect).abs().max_element() < 0.02, "{mean} vs {expect}");
+            assert!(
+                (mean - expect).abs().max_element() < 0.02,
+                "{mean} vs {expect}"
+            );
             // Symmetric in y (the view lies in the xz plane), tilted toward the viewer.
             assert!(mean.y.abs() < 0.01 && mean.x > 0.0);
         }

@@ -433,7 +433,10 @@ mod tests {
         // Ray traced reflections (docs/learn/19): off by default, cutoff range enforced,
         // and the Reflections debug view is reachable by name.
         assert!(!RenderSettings::default().reflections);
-        assert_eq!(RenderSettings::default().reflection_cutoff, DEFAULT_REFLECTION_CUTOFF);
+        assert_eq!(
+            RenderSettings::default().reflection_cutoff,
+            DEFAULT_REFLECTION_CUTOFF
+        );
         r.set_path(&mut world, "reflections", Value::Bool(true))
             .unwrap();
         r.set_path(&mut world, "reflection_cutoff", Value::Float(0.4))
@@ -443,7 +446,10 @@ mod tests {
         let s = *world.resource::<RenderSettings>().unwrap();
         assert!(s.reflections && s.reflection_cutoff == 0.4);
         assert_eq!(s.debug_view, DebugView::Reflections);
-        assert_eq!(DebugView::from_name("reflections"), Some(DebugView::Reflections));
+        assert_eq!(
+            DebugView::from_name("reflections"),
+            Some(DebugView::Reflections)
+        );
         assert!(
             r.set_path(&mut world, "reflection_cutoff", Value::Float(1.5))
                 .is_err()
