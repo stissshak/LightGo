@@ -119,11 +119,28 @@ impl ClockSync {
         f64::from(self.cfg.tick_hz.max(1))
     }
 
-    /// Current round-trip time estimate, measured by the transport.
+    /// Current round-trip time estimate, measured by the transport (0 = not measured yet).
+    ///
+    /// The server estimate is "snapshot tick + RTT/2", so when the RTT estimate changes the
+    /// server estimate moves with it (by half the change) instead of waiting for snapshots
+    /// to drag it over. And the *first* real sample (0 -> something) re-arms the start-up
+    /// jump: a client that started predicting before the transport had measured the RTT
+    /// (it connects, and the first snapshot arrives, before any ack came back) would
+    /// otherwise sit ~RTT/2 + RTT/2 too far behind and only creep forward at +5% speed,
+    /// with every input arriving late (one correction per snapshot) for over a second.
     pub fn set_rtt(&mut self, rtt_secs: f32) {
-        if rtt_secs.is_finite() {
-            self.rtt_secs = f64::from(rtt_secs.clamp(0.0, 2.0));
+        if !rtt_secs.is_finite() {
+            return;
         }
+        let new = f64::from(rtt_secs.clamp(0.0, 2.0));
+        let shift = (new - self.rtt_secs) * self.hz() * 0.5;
+        if let Some(est) = &mut self.server_est {
+            *est += shift;
+        }
+        if self.rtt_secs == 0.0 && new > 0.0 && self.client_time.is_some() {
+            self.jump_pending = true;
+        }
+        self.rtt_secs = new;
     }
 
     #[must_use]
@@ -262,6 +279,8 @@ mod tests {
     use super::*;
 
     const DT: f32 = 1.0 / 64.0;
+    /// One frame of `DT` in ticks.
+    const DT_TICKS: f64 = 1.0;
 
     #[test]
     fn converges_to_rtt_half_plus_margin_without_jumps() {
@@ -290,6 +309,29 @@ mod tests {
         let ct = c.client_time().unwrap();
         assert!((ct - target).abs() < 0.5, "client {ct} target {target}");
         assert!((c.time_scale() - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn first_rtt_sample_after_start_jumps_to_the_right_place() {
+        let mut c = ClockSync::new(ClockConfig::default());
+        // Prediction starts before the transport measured the RTT (reads 0).
+        c.on_snapshot(Tick(100), None);
+        c.sync_client_tick(Tick(100));
+        c.advance(DT); // consumes the start-up jump with RTT 0
+        // Then the first sample: 100 ms = 6.4 ticks.
+        c.set_rtt(0.1);
+        assert!((c.server_tick_estimate().unwrap() - (100.0 + DT_TICKS + 3.2)).abs() < 1e-5);
+        let t = c.advance(DT).unwrap();
+        let target = c.target_client_tick().unwrap();
+        assert!(
+            (f64::from(t.0) - target).abs() <= 1.0,
+            "jumped to the target at once: {t:?} vs {target}"
+        );
+        // Later RTT changes shift the estimate but don't jump.
+        let before = c.client_time().unwrap();
+        c.set_rtt(0.15);
+        c.advance(DT);
+        assert!(c.client_time().unwrap() - before < 1.2);
     }
 
     #[test]

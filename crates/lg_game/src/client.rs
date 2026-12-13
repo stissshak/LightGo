@@ -38,6 +38,7 @@ use lg_net::transport::{
 
 use crate::{TICK_RATE_HZ, move_config};
 
+
 /// Where the connection is, for the window title and logs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetStatus {
@@ -127,11 +128,18 @@ impl NetSession {
         self.network_in(now);
 
         let mut predicted = 0;
-        if self.transport.is_connected() {
-            // 3. RTT for the clock (0 until the first ack: fine, it just runs less ahead).
-            if let Some(stats) = self.transport.stats() {
-                self.replication.set_rtt(stats.rtt.as_secs_f32());
-            }
+        let connected = self.transport.is_connected();
+        if connected && self.replication.prediction().is_none() {
+            // Joining: nothing to predict yet, but send an (empty) input message every
+            // frame. Its ack gives the transport its first RTT sample quickly (the clock
+            // needs the RTT to know how far ahead of the server to run: see
+            // `ClockSync::set_rtt`), and it tells the server which snapshot we have (the
+            // delta baseline).
+            self.send_inputs();
+        }
+        if connected {
+            // 3. RTT for the clock (reads 0 until the transport's first sample).
+            self.set_rtt_from_transport();
             // 4 + 5. Predict and send.
             let ticks = self.replication.advance(frame_dt);
             for i in 0..ticks {
@@ -160,21 +168,29 @@ impl NetSession {
         while let Some(event) = self.transport.receive() {
             match event {
                 ClientEvent::Connected(_) | ClientEvent::Disconnected(_) => {}
-                ClientEvent::Message(Channel::Unreliable, bytes) => {
-                    if let Err(e) = self.replication.receive_snapshot(&bytes, &self.world) {
-                        // A delta against a snapshot we never got, or garbage: drop it.
-                        // The server keeps encoding against the last snapshot we *acked*,
-                        // so the next one decodes again.
-                        self.bad_snapshots += 1;
-                        log::debug!("Dropped snapshot: {e}");
-                    }
-                }
+                ClientEvent::Message(Channel::Unreliable, bytes) => self.apply_snapshot(&bytes),
                 ClientEvent::Message(Channel::Reliable, bytes) => {
                     log::debug!("Ignoring {} reliable bytes", bytes.len());
                 }
             }
         }
         self.log_status_change();
+    }
+
+    fn apply_snapshot(&mut self, bytes: &[u8]) {
+        if let Err(e) = self.replication.receive_snapshot(bytes, &self.world) {
+            // A delta against a snapshot we never got, or garbage: drop it. The server
+            // keeps encoding against the last snapshot we *acked*, so the next one decodes
+            // again.
+            self.bad_snapshots += 1;
+            log::debug!("Dropped snapshot: {e}");
+        }
+    }
+
+    fn set_rtt_from_transport(&mut self) {
+        if let Some(stats) = self.transport.stats() {
+            self.replication.set_rtt(stats.rtt.as_secs_f32());
+        }
     }
 
     /// Send the newest inputs again without predicting a new tick. Only the headless bot

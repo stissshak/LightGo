@@ -30,12 +30,13 @@ const TICK: Duration = Duration::from_micros(15_625);
 /// How long the clients play before draining.
 const PLAY: Duration = Duration::from_secs(8);
 
-/// Bad-but-playable link, applied to both directions of a client's socket: ~60-70 ms RTT,
-/// 2% loss each way.
+/// Bad-but-playable link, applied to both directions of a client's socket: 40-45 ms each
+/// way (~90 ms RTT), 2% loss each way. Same as the manual check with
+/// `LIGHTGO_NETSIM="latency=40,jitter=5,loss=2"`.
 fn netsim(seed: u64) -> SimConfig {
     SimConfig::symmetric(
         LinkConditions {
-            latency: Duration::from_millis(15),
+            latency: Duration::from_millis(40),
             jitter: Duration::from_millis(5),
             loss: 0.02,
             ..LinkConditions::default()
@@ -57,7 +58,15 @@ struct Player {
     seen: BTreeMap<u32, u32>,
     /// Largest distance between where we drew a remote player and where the server had it.
     max_remote_error: f32,
+    /// Prediction corrections when the start-up phase ended (see `SETTLED`).
+    corrections_at_settle: Option<u64>,
 }
+
+/// After this, the client clock has its RTT measurement and is on target. Before it,
+/// corrections are expected: the first snapshot arrives before the transport has measured
+/// the RTT, so the inputs of the first round trip are predicted too late (see
+/// `ClockSync::set_rtt`).
+const SETTLED: Duration = Duration::from_millis(1500);
 
 /// Player 0: the demo script (walk, air-strafe jumps, slide along a wall).
 fn demo_script(tick: Tick, first: Tick) -> PlayerInput {
@@ -116,6 +125,7 @@ fn two_clients_play_over_a_lossy_link() {
             first_tick: None,
             seen: BTreeMap::new(),
             max_remote_error: 0.0,
+            corrections_at_settle: None,
         }
     })
     .collect();
@@ -155,6 +165,9 @@ fn two_clients_play_over_a_lossy_link() {
                 let f = *first.get_or_insert(tick);
                 script(tick, f)
             });
+            if now - t0 >= SETTLED && p.corrections_at_settle.is_none() {
+                p.corrections_at_settle = Some(p.session.replication().stats().corrections);
+            }
             // What would be drawn this frame.
             if let NetStatus::Playing(_) = p.session.status() {
                 for r in p.session.remote_players() {
@@ -229,11 +242,12 @@ fn two_clients_play_over_a_lossy_link() {
         let server_st = server.replication().stats(id).unwrap();
         let net = p.session.transport_stats().unwrap();
         eprintln!(
-            "player {id}: predicted {} ticks, {} corrections, {} resets, snapshots {} \
+            "player {id}: predicted {} ticks, {} corrections ({} after start-up), {} resets, snapshots {} \
              (rejected {}), server missed {} late {}, rtt {:?}, loss {:.1}%, saw {:?}, \
              max remote error {:.2} m",
             p.session.predicted_ticks(),
             st.corrections,
+            st.corrections - p.corrections_at_settle.unwrap_or(0),
             st.resets,
             st.snapshots_received,
             st.snapshots_rejected,
@@ -254,12 +268,20 @@ fn two_clients_play_over_a_lossy_link() {
         // well under 1 m; 2 m leaves room for jump-strafe speed.
         assert!(p.max_remote_error < 2.0, "{}", p.max_remote_error);
         assert!(p.session.predicted_ticks() > 400);
-        // Corrections only come from inputs the server didn't have in time; with 8x input
-        // redundancy and a 2-tick jitter buffer that is rare after start-up.
+        // Corrections only come from inputs the server didn't have in time. At start-up that
+        // is the first round trip (~6 ticks here); afterwards, with 8x input redundancy and
+        // a 2-tick jitter buffer, it is rare. A determinism bug would show up as a
+        // correction on nearly every snapshot (~64/s).
+        let settled = p.corrections_at_settle.unwrap();
         assert!(
-            st.corrections <= 10,
+            st.corrections <= 20,
             "player {id}: {} corrections is too many",
             st.corrections
+        );
+        assert!(
+            st.corrections - settled <= 3,
+            "player {id}: {} corrections after start-up",
+            st.corrections - settled
         );
         assert!(st.resets <= 2, "player {id}: {} resets", st.resets);
     }
