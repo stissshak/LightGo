@@ -174,16 +174,15 @@ pub(crate) fn read(m: &gltf::Material<'_>) -> MaterialAsset {
         gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
         gltf::material::AlphaMode::Mask => AlphaMode::Mask,
         gltf::material::AlphaMode::Blend => {
-            log::warn!(
-                "material '{name}': alphaMode BLEND is not supported yet, drawn as MASK"
-            );
+            log::warn!("material '{name}': alphaMode BLEND is not supported yet, drawn as MASK");
             AlphaMode::Blend
         }
     };
     MaterialAsset {
         base_color: Vec4::from_array(pbr.base_color_factor()),
         base_color_texture: tex(
-            pbr.base_color_texture().map(|t| (t.texture(), t.tex_coord())),
+            pbr.base_color_texture()
+                .map(|t| (t.texture(), t.tex_coord())),
             "baseColorTexture",
         ),
         metallic: pbr.metallic_factor(),
@@ -193,7 +192,9 @@ pub(crate) fn read(m: &gltf::Material<'_>) -> MaterialAsset {
                 .map(|t| (t.texture(), t.tex_coord())),
             "metallicRoughnessTexture",
         ),
-        normal_scale: normal.as_ref().map_or(1.0, gltf::material::NormalTexture::scale),
+        normal_scale: normal
+            .as_ref()
+            .map_or(1.0, gltf::material::NormalTexture::scale),
         normal_texture: tex(
             normal.as_ref().map(|t| (t.texture(), t.tex_coord())),
             "normalTexture",

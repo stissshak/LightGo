@@ -179,7 +179,10 @@ mod tests {
             assert!(tangent.dot(*n).abs() < 1e-4, "perpendicular to the normal");
             // glTF: bitangent = cross(N, T) * w must point along growing v (+Z).
             let bitangent = n.cross(tangent) * t.w;
-            assert!((bitangent - Vec3::Z).length() < 1e-4, "bitangent {bitangent}");
+            assert!(
+                (bitangent - Vec3::Z).length() < 1e-4,
+                "bitangent {bitangent}"
+            );
         }
     }
 
@@ -195,7 +198,10 @@ mod tests {
         for (t, n) in mesh.tangents.iter().zip(&mesh.normals) {
             assert_eq!(t.w, -plain.tangents[0].w, "handedness flips");
             let bitangent = n.cross(t.truncate()) * t.w;
-            assert!((bitangent + Vec3::Z).length() < 1e-4, "bitangent {bitangent}");
+            assert!(
+                (bitangent + Vec3::Z).length() < 1e-4,
+                "bitangent {bitangent}"
+            );
         }
     }
 

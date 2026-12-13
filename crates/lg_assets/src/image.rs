@@ -104,7 +104,10 @@ pub(crate) fn read_all(
                 }
                 gltf::image::Source::Uri { uri, .. } => {
                     let source = if uri.starts_with("data:") {
-                        ImageSource::Missing("embedded base64 images (data: URIs) are not supported; use .glb".into())
+                        ImageSource::Missing(
+                            "embedded base64 images (data: URIs) are not supported; use .glb"
+                                .into(),
+                        )
                     } else if let Some(dir) = base_dir {
                         ImageSource::File(dir.join(percent_decode(uri)))
                     } else {

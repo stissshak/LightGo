@@ -10,6 +10,13 @@
 //! Units: meters, +Y up (glTF's convention, and ours). The player is ~1.8 m tall and can
 //! step up 0.45 m, so the level has 0.3 m stairs (walkable) and a 0.6 m ledge (not).
 //!
+//! Materials are glTF PBR (metal/rough). Floor, walls, crates and the platform get small
+//! procedural texture sets (albedo + normal map + occlusion/roughness, see `textures.rs`)
+//! embedded in the file as PNGs, mapped in *world units* (material extra
+//! `lightgo_world_uv`, see `lg_assets::MaterialAsset::world_uv_scale`) because every box
+//! is the same unit cube scaled per node. The other groups are plain factors chosen to
+//! show the range: a polished metal (pillars), glossy and rough plastics.
+//!
 //! Why write the GLB by hand? A GLB file is tiny: a 12-byte header, a JSON chunk that
 //! describes the scene, and a binary chunk with the raw vertex/index arrays. Building
 //! that ourselves (with `serde_json` for the JSON) is about as short as using a glTF
@@ -20,6 +27,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
+
+mod textures;
 
 /// A group of boxes sharing one material (and so one glTF mesh).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +73,7 @@ impl Group {
         match self {
             Self::Floor => [0.45, 0.45, 0.45],
             Self::Wall => [0.70, 0.62, 0.50],
-            Self::Pillar => [0.20, 0.30, 0.60],
+            Self::Pillar => [0.45, 0.55, 0.80],
             Self::Stairs => [0.80, 0.42, 0.12],
             Self::Platform => [0.75, 0.65, 0.18],
             Self::Ledge => [0.70, 0.12, 0.10],
@@ -75,6 +84,26 @@ impl Group {
 
     fn index(self) -> usize {
         Self::ALL.iter().position(|&g| g == self).unwrap_or(0)
+    }
+
+    /// The PBR look: (texture set index into `textures::all()` and its world UV scale in
+    /// repeats per meter, metallic, roughness). Textured groups use roughness 1 so the
+    /// ORM texture's roughness is used as is (glTF multiplies factor x texture).
+    fn surface(self) -> (Option<(usize, f32)>, f32, f32) {
+        match self {
+            // Tiles of 1 m (4 per texture).
+            Self::Floor => (Some((0, 0.25)), 0.0, 1.0),
+            // Bricks 0.5 x 0.25 m.
+            Self::Wall | Self::Corridor => (Some((1, 0.5)), 0.0, 1.0),
+            // Planks 25 cm wide.
+            Self::Crate => (Some((2, 1.0)), 0.0, 1.0),
+            // Smaller (50 cm) tiles.
+            Self::Platform => (Some((0, 0.5)), 0.0, 1.0),
+            // Polished metal: base color = the metal's reflectance (F0) color.
+            Self::Pillar => (None, 1.0, 0.25),
+            Self::Stairs => (None, 0.0, 0.45),
+            Self::Ledge => (None, 0.0, 0.7),
+        }
     }
 }
 
@@ -167,7 +196,17 @@ fn level() -> Vec<BoxSpec> {
 
 /// A unit cube centered on the origin: 24 vertices (4 per face, so each face can have its
 /// own flat normal) and 36 indices (2 triangles per face).
-fn unit_cube() -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
+struct Cube {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    /// 0..1 over each face (v grows "down" the face, glTF's top-left UV origin).
+    uvs: Vec<[f32; 2]>,
+    /// Direction of growing u, w = handedness (bitangent = cross(N, T) * w = growing v).
+    tangents: Vec<[f32; 4]>,
+    indices: Vec<u32>,
+}
+
+fn unit_cube() -> Cube {
     // (normal, u, v) with u x v = normal, so corners listed (-u-v, +u-v, +u+v, -u+v) are
     // counter-clockwise seen from outside: glTF's front-face winding.
     let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
@@ -178,53 +217,127 @@ fn unit_cube() -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
         ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
         ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
     ];
-    let mut positions = Vec::new();
-    let mut normals = Vec::new();
-    let mut indices = Vec::new();
+    let mut cube = Cube {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        uvs: Vec::new(),
+        tangents: Vec::new(),
+        indices: Vec::new(),
+    };
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     for (n, u, v) in faces {
-        let base = u32::try_from(positions.len()).unwrap_or(0);
+        let base = u32::try_from(cube.positions.len()).unwrap_or(0);
+        // Texture u follows the face's u axis, texture v runs *against* its v axis (image
+        // rows grow downward). So the bitangent (growing texture v) is -v, and the glTF
+        // handedness w makes cross(n, u) * w equal to it.
+        let minus_v = v.map(|c| -c);
+        let w = if dot(cross(n, u), minus_v) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
         for (su, sv) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-            positions.push(std::array::from_fn(|k| {
+            cube.positions.push(std::array::from_fn(|k| {
                 0.5 * (n[k] + su * u[k] + sv * v[k])
             }));
-            normals.push(n);
+            cube.normals.push(n);
+            cube.uvs.push([0.5 * (su + 1.0), 0.5 * (1.0 - sv)]);
+            cube.tangents.push([u[0], u[1], u[2], w]);
         }
-        indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+        cube.indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
     }
-    (positions, normals, indices)
+    cube
 }
 
 /// Build the complete GLB file in memory.
 fn build_glb(boxes: &[BoxSpec]) -> Result<Vec<u8>> {
-    let (positions, normals, indices) = unit_cube();
+    let cube = unit_cube();
+    let sets = textures::all()?;
 
-    // --- Binary chunk: positions, then normals, then indices (all 4-byte aligned) ---
+    // --- Binary chunk: vertex attributes, indices, then the PNG images, each piece
+    // starting on a 4-byte boundary. Every piece becomes one buffer view.
     let mut bin: Vec<u8> = Vec::new();
-    let pos_offset = bin.len();
-    bin.extend(positions.iter().flatten().flat_map(|f| f.to_le_bytes()));
-    let nrm_offset = bin.len();
-    bin.extend(normals.iter().flatten().flat_map(|f| f.to_le_bytes()));
-    let idx_offset = bin.len();
-    bin.extend(indices.iter().flat_map(|i| i.to_le_bytes()));
-    let pos_len = nrm_offset - pos_offset;
-    let nrm_len = idx_offset - nrm_offset;
-    let idx_len = bin.len() - idx_offset;
-
-    // --- JSON chunk ---
-    // Accessor 0/1/2 = positions/normals/indices, shared by every mesh: the meshes differ
-    // only in their material. (glTF puts materials on primitives, not on nodes.)
-    const FLOAT: u32 = 5126;
-    const UNSIGNED_INT: u32 = 5125;
+    let mut views: Vec<Value> = Vec::new();
     const ARRAY_BUFFER: u32 = 34962; // "vertex data" hint
     const ELEMENT_ARRAY_BUFFER: u32 = 34963; // "index data" hint
+    let mut push_view = |bin: &mut Vec<u8>, bytes: &[u8], target: Option<u32>| -> usize {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let mut view = json!({ "buffer": 0, "byteOffset": bin.len(), "byteLength": bytes.len() });
+        if let Some(t) = target {
+            view["target"] = json!(t);
+        }
+        bin.extend_from_slice(bytes);
+        views.push(view);
+        views.len() - 1
+    };
+    let floats = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+    let pos_view = push_view(
+        &mut bin,
+        &floats(cube.positions.as_flattened()),
+        Some(ARRAY_BUFFER),
+    );
+    let nrm_view = push_view(
+        &mut bin,
+        &floats(cube.normals.as_flattened()),
+        Some(ARRAY_BUFFER),
+    );
+    let uv_view = push_view(
+        &mut bin,
+        &floats(cube.uvs.as_flattened()),
+        Some(ARRAY_BUFFER),
+    );
+    let tan_view = push_view(
+        &mut bin,
+        &floats(cube.tangents.as_flattened()),
+        Some(ARRAY_BUFFER),
+    );
+    let idx_bytes: Vec<u8> = cube.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+    let idx_view = push_view(&mut bin, &idx_bytes, Some(ELEMENT_ARRAY_BUFFER));
+    // Images: 3 per set (albedo, normal, ORM). Image views have no `target` (they are
+    // not vertex or index data).
+    let mut images: Vec<Value> = Vec::new();
+    for set in &sets {
+        for (kind, png) in [
+            ("albedo", &set.albedo_png),
+            ("normal", &set.normal_png),
+            ("orm", &set.orm_png),
+        ] {
+            let view = push_view(&mut bin, png, None);
+            images.push(json!({
+                "name": format!("{}_{kind}", set.name),
+                "bufferView": view,
+                "mimeType": "image/png"
+            }));
+        }
+    }
+    // One texture per image, all with the one sampler: repeat + trilinear.
+    let textures: Vec<Value> = (0..images.len())
+        .map(|i| json!({ "source": i, "sampler": 0 }))
+        .collect();
+
+    // --- JSON chunk ---
+    // Accessors 0..4 = positions/normals/uvs/tangents/indices, shared by every mesh: the
+    // meshes differ only in their material. (glTF puts materials on primitives, not on
+    // nodes.)
+    const FLOAT: u32 = 5126;
+    const UNSIGNED_INT: u32 = 5125;
     let meshes: Vec<Value> = Group::ALL
         .iter()
         .map(|g| {
             json!({
                 "name": format!("{}_cube", g.name()),
                 "primitives": [{
-                    "attributes": { "POSITION": 0, "NORMAL": 1 },
-                    "indices": 2,
+                    "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TANGENT": 3 },
+                    "indices": 4,
                     "material": g.index(),
                     "mode": 4 // TRIANGLES
                 }]
@@ -235,14 +348,24 @@ fn build_glb(boxes: &[BoxSpec]) -> Result<Vec<u8>> {
         .iter()
         .map(|g| {
             let [r, gr, b] = g.color();
-            json!({
+            let (textured, metallic, roughness) = g.surface();
+            let mut m = json!({
                 "name": g.name(),
                 "pbrMetallicRoughness": {
                     "baseColorFactor": [r, gr, b, 1.0],
-                    "metallicFactor": 0.0,
-                    "roughnessFactor": 0.9
+                    "metallicFactor": metallic,
+                    "roughnessFactor": roughness
                 }
-            })
+            });
+            if let Some((set, scale)) = textured {
+                let (albedo, normal, orm) = (3 * set, 3 * set + 1, 3 * set + 2);
+                m["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": albedo });
+                m["pbrMetallicRoughness"]["metallicRoughnessTexture"] = json!({ "index": orm });
+                m["normalTexture"] = json!({ "index": normal, "scale": 1.0 });
+                m["occlusionTexture"] = json!({ "index": orm, "strength": 1.0 });
+                m["extras"] = json!({ "lightgo_world_uv": scale });
+            }
+            m
         })
         .collect();
     let nodes: Vec<Value> = boxes
@@ -265,18 +388,20 @@ fn build_glb(boxes: &[BoxSpec]) -> Result<Vec<u8>> {
         "nodes": nodes,
         "meshes": meshes,
         "materials": materials,
+        "textures": textures,
+        "images": images,
+        // 10497 = REPEAT; 9729 = LINEAR (magnify); 9987 = LINEAR_MIPMAP_LINEAR (minify).
+        "samplers": [{ "wrapS": 10497, "wrapT": 10497, "magFilter": 9729, "minFilter": 9987 }],
         "buffers": [{ "byteLength": bin.len() }],
-        "bufferViews": [
-            { "buffer": 0, "byteOffset": pos_offset, "byteLength": pos_len, "target": ARRAY_BUFFER },
-            { "buffer": 0, "byteOffset": nrm_offset, "byteLength": nrm_len, "target": ARRAY_BUFFER },
-            { "buffer": 0, "byteOffset": idx_offset, "byteLength": idx_len, "target": ELEMENT_ARRAY_BUFFER }
-        ],
+        "bufferViews": views,
         "accessors": [
             // POSITION accessors must carry min/max (the spec requires it).
-            { "bufferView": 0, "componentType": FLOAT, "count": positions.len(), "type": "VEC3",
+            { "bufferView": pos_view, "componentType": FLOAT, "count": cube.positions.len(), "type": "VEC3",
               "min": [-0.5, -0.5, -0.5], "max": [0.5, 0.5, 0.5] },
-            { "bufferView": 1, "componentType": FLOAT, "count": normals.len(), "type": "VEC3" },
-            { "bufferView": 2, "componentType": UNSIGNED_INT, "count": indices.len(), "type": "SCALAR" }
+            { "bufferView": nrm_view, "componentType": FLOAT, "count": cube.normals.len(), "type": "VEC3" },
+            { "bufferView": uv_view, "componentType": FLOAT, "count": cube.uvs.len(), "type": "VEC2" },
+            { "bufferView": tan_view, "componentType": FLOAT, "count": cube.tangents.len(), "type": "VEC4" },
+            { "bufferView": idx_view, "componentType": UNSIGNED_INT, "count": cube.indices.len(), "type": "SCALAR" }
         ]
     });
     // Sort object keys before writing. The workspace enables serde_json's `preserve_order`
@@ -378,12 +503,51 @@ mod tests {
 
     #[test]
     fn cube_normals_match_winding() {
-        let (pos, nrm, idx) = unit_cube();
-        for tri in idx.chunks_exact(3) {
-            let [a, b, c] = [0, 1, 2].map(|k| Vec3::from_array(pos[tri[k] as usize]));
+        let cube = unit_cube();
+        for tri in cube.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| Vec3::from_array(cube.positions[tri[k] as usize]));
             let face = (b - a).cross(c - a).normalize();
-            let n = Vec3::from_array(nrm[tri[0] as usize]);
+            let n = Vec3::from_array(cube.normals[tri[0] as usize]);
             assert!(face.dot(n) > 0.999, "winding disagrees with normal {n}");
+        }
+    }
+
+    /// Each face's tangent frame agrees with its UVs: the tangent points where u grows,
+    /// the glTF bitangent cross(N, T) * w where v grows.
+    #[test]
+    fn cube_tangents_follow_the_uvs() {
+        let cube = unit_cube();
+        for face in 0..6 {
+            let k = 4 * face;
+            let p = |i: usize| Vec3::from_array(cube.positions[k + i]);
+            let uv = |i: usize| cube.uvs[k + i];
+            // Corner 0 -> 1 moves +u only, corner 1 -> 2 moves +v or -v only.
+            assert!(uv(1)[0] > uv(0)[0] && uv(1)[1] == uv(0)[1]);
+            let du = p(1) - p(0);
+            let dv = (p(2) - p(1)) * (uv(2)[1] - uv(1)[1]).signum();
+            let t = cube.tangents[k];
+            let tangent = Vec3::new(t[0], t[1], t[2]);
+            let n = Vec3::from_array(cube.normals[k]);
+            assert!(tangent.dot(du.normalize()) > 0.999);
+            assert!((n.cross(tangent) * t[3]).dot(dv.normalize()) > 0.999);
+        }
+    }
+
+    /// Textures make the file bigger, but it must stay small enough to commit.
+    #[test]
+    fn level_file_stays_small() {
+        let glb = build_glb(&level()).unwrap();
+        assert!(glb.len() < 1_500_000, "{} bytes", glb.len());
+        let scene = lg_assets::load_gltf_from_slice(&glb, None).unwrap();
+        assert_eq!(scene.images.len(), 9);
+        let floor = &scene.materials[Group::Floor.index()];
+        assert_eq!(floor.world_uv_scale, Some(0.25));
+        assert!(floor.normal_texture.is_some() && floor.occlusion_texture.is_some());
+        let pillar = &scene.materials[Group::Pillar.index()];
+        assert_eq!((pillar.metallic, pillar.base_color_texture), (1.0, None));
+        for mesh in &scene.meshes {
+            assert_eq!(mesh.uvs.len(), 24);
+            assert_eq!(mesh.tangents.len(), 24);
         }
     }
 

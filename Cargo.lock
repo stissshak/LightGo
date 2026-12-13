@@ -1181,8 +1181,10 @@ name = "levelgen"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "image",
  "lg_assets",
  "lg_math",
+ "libm",
  "serde_json",
 ]
 

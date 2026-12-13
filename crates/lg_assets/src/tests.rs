@@ -176,7 +176,10 @@ fn pbr_material_factors_texture_slots_and_alpha() {
     assert_eq!((full.metallic, full.roughness), (0.75, 0.3));
     assert_eq!(full.metallic_roughness_texture, slot);
     assert_eq!((full.normal_texture, full.normal_scale), (slot, 0.5));
-    assert_eq!((full.occlusion_texture, full.occlusion_strength), (slot, 0.25));
+    assert_eq!(
+        (full.occlusion_texture, full.occlusion_strength),
+        (slot, 0.25)
+    );
     // emissiveFactor x KHR_materials_emissive_strength.
     assert_eq!(full.emissive, Vec3::new(4.0, 2.0, 0.0));
     assert_eq!(full.emissive_texture, slot);
@@ -252,7 +255,11 @@ fn append_library_prefixes_names_and_shifts_indices() {
     let range = base.append_library(lib, "helmet");
     assert_eq!(range, 2..4);
     assert_eq!(base.meshes[2].name, "helmet/tri/0");
-    assert_eq!(base.meshes[3].material, Some(5), "material 1 of the library");
+    assert_eq!(
+        base.meshes[3].material,
+        Some(5),
+        "material 1 of the library"
+    );
     assert_eq!(base.materials.len(), 8);
     assert_eq!(base.images.len(), 2);
     assert_eq!(
