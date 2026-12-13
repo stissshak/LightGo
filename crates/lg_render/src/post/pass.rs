@@ -81,14 +81,13 @@ pub enum PostPass {
     Cas = 6,
 }
 
-/// Push constants of every post pass (`PostPush` in `post_common.glsl`), std430: thirteen
-/// 4-byte values, 52 bytes.
+/// Push constants of every post pass (`PostPush` in `post_common.glsl`), std430: eleven
+/// 4-byte values, 44 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PostPush {
     pub render_size: [u32; 2],
     pub output_size: [u32; 2],
     pub jitter: [f32; 2],
-    pub jitter_delta: [f32; 2],
     pub src: u32,
     pub dst: u32,
     pub gbuffer_parity: u32,
@@ -100,19 +99,17 @@ pub struct PostPush {
 pub const FLAG_RESET: u32 = 1;
 
 impl PostPush {
-    pub const SIZE: u32 = 52;
+    pub const SIZE: u32 = 44;
 
     /// Serialize in the shader's layout (no `unsafe` casting, see `trace_pass.rs`).
     pub fn to_bytes(self) -> Vec<u8> {
-        let words: [u32; 13] = [
+        let words: [u32; 11] = [
             self.render_size[0],
             self.render_size[1],
             self.output_size[0],
             self.output_size[1],
             self.jitter[0].to_bits(),
             self.jitter[1].to_bits(),
-            self.jitter_delta[0].to_bits(),
-            self.jitter_delta[1].to_bits(),
             self.src,
             self.dst,
             self.gbuffer_parity,
@@ -620,13 +617,12 @@ fn upload_lookup_texture(
     Ok(image)
 }
 
-/// Jitter state carried from frame to frame (TAA only).
+/// Jitter state carried from frame to frame (TAA only): which element of the Halton
+/// sequence is next.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Jitter {
-    /// Frames jittered so far (picks the Halton element).
+    /// Frames rendered so far.
     frame: u32,
-    /// Last rendered frame's jitter (render pixels).
-    prev: Vec2,
 }
 
 impl Jitter {
@@ -640,21 +636,8 @@ impl Jitter {
         }
     }
 
-    /// `jitter` minus last frame's: what the motion vectors contain on top of the
-    /// scene's motion. Zero after a history reset, matching the denoiser's rule that the
-    /// "previous camera" of a reset frame is this frame's own (jittered) camera.
-    #[must_use]
-    pub fn delta(&self, jitter: Vec2, reset: bool) -> Vec2 {
-        if reset {
-            Vec2::ZERO
-        } else {
-            jitter - self.prev
-        }
-    }
-
-    /// The frame was submitted with `jitter`.
-    pub fn commit(&mut self, jitter: Vec2) {
-        self.prev = jitter;
+    /// The frame was submitted: next time, the next offset.
+    pub fn commit(&mut self) {
         self.frame = self.frame.wrapping_add(1);
     }
 }
@@ -665,7 +648,6 @@ pub struct PostFrame<'a> {
     pub render_size: vk::Extent2D,
     pub output_size: vk::Extent2D,
     pub jitter: Vec2,
-    pub jitter_delta: Vec2,
     pub exposure: f32,
     pub reset: bool,
     /// Parity of the denoiser's double-buffered G-buffer images (this frame's copy).
@@ -709,7 +691,6 @@ pub fn record_post(
         render_size: [r.0, r.1],
         output_size: [o.0, o.1],
         jitter: frame.jitter.to_array(),
-        jitter_delta: frame.jitter_delta.to_array(),
         gbuffer_parity: frame.gbuffer_parity,
         flags: if frame.reset { FLAG_RESET } else { 0 },
         sharpness: frame.settings.sharpen,
@@ -752,7 +733,6 @@ pub fn record_post(
                 depth: frame.depth,
                 motion: frame.motion,
                 jitter: frame.jitter,
-                jitter_delta: frame.jitter_delta,
                 exposure: frame.exposure,
                 reset: frame.reset,
                 output: upscale_image(output, frame.output_size),
@@ -854,7 +834,6 @@ mod tests {
             render_size: [960, 540],
             output_size: [1920, 1080],
             jitter: [0.25, -0.125],
-            jitter_delta: [0.5, 0.375],
             src: 3,
             dst: 4,
             gbuffer_parity: 1,
@@ -866,9 +845,9 @@ mod tests {
         let u = |o: usize| u32::from_ne_bytes(bytes[o..o + 4].try_into().unwrap());
         let f = |o: usize| f32::from_bits(u(o));
         assert_eq!((u(0), u(4), u(8), u(12)), (960, 540, 1920, 1080));
-        assert_eq!((f(16), f(20), f(24), f(28)), (0.25, -0.125, 0.5, 0.375));
-        assert_eq!((u(32), u(36), u(40), u(44)), (3, 4, 1, FLAG_RESET));
-        assert_eq!(f(48), 0.6);
+        assert_eq!((f(16), f(20)), (0.25, -0.125));
+        assert_eq!((u(24), u(28), u(32), u(36)), (3, 4, 1, FLAG_RESET));
+        assert_eq!(f(40), 0.6);
         // The GLSL block lists the same fields in the same order.
         let glsl = include_str!("../../../../shaders/post_common.glsl");
         let block = &glsl[glsl.find("uniform PostPush").unwrap()..];
@@ -884,7 +863,6 @@ mod tests {
                 "render_size",
                 "output_size",
                 "jitter",
-                "jitter_delta",
                 "src",
                 "dst",
                 "gbuffer_parity",
@@ -945,27 +923,20 @@ mod tests {
     const SEARCH_FNV: u64 = 0x21c1_fcf0_aa63_1065;
 
     #[test]
-    fn jitter_is_zero_without_taa_and_delta_resets() {
+    fn jitter_is_zero_without_taa_and_advances_per_frame() {
         let mut j = Jitter::default();
         let a = j.current(true, 8);
         assert_ne!(a, Vec2::ZERO);
-        assert_eq!(
-            j.delta(a, true),
-            Vec2::ZERO,
-            "no previous jitter after a reset"
-        );
-        j.commit(a);
+        j.commit();
         let b = j.current(true, 8);
         assert_ne!(a, b);
-        assert_eq!(j.delta(b, false), b - a);
-        j.commit(b);
-        let c = j.current(false, 8);
-        assert_eq!(c, Vec2::ZERO);
-        assert_eq!(
-            j.delta(c, false),
-            -b,
-            "switching jitter off is a jitter change too"
-        );
+        j.commit();
+        assert_eq!(j.current(false, 8), Vec2::ZERO);
+        // The sequence repeats after `phases` frames.
+        for _ in 0..6 {
+            j.commit();
+        }
+        assert_eq!(j.current(true, 8), a);
     }
 
     #[test]

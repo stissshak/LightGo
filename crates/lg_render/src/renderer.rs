@@ -909,21 +909,20 @@ impl Renderer {
         let settings = self.denoise_settings;
         let temporal = post_settings.aa.is_temporal();
         // TAA: shift the primary rays by a sub-pixel offset, a different one every frame
-        // (Halton 2,3), by shifting the projection. The *jittered* matrix is also what
-        // becomes "last frame's camera" for the motion vectors, so they measure motion
-        // between the jittered images: exactly what the denoiser needs to find last
-        // frame's G-buffer texels (docs/learn/15, "Jitter and the denoiser").
+        // (Halton 2,3), by shifting the projection the rays are built from. Everything
+        // else (motion vectors, the history's "last frame's camera") stays *unjittered*:
+        // the trace shader subtracts the jitter from the motion vectors, so a still
+        // camera has zero motion and the denoiser and TAA reproject at exact texel
+        // centers, never resampling (blurring) their histories by the jitter
+        // (docs/learn/15, "Jitter and the denoiser").
         let jitter = self.jitter.current(
             temporal,
             pmath::jitter_phase_count(traced.height, output.height),
         );
         let traced_size = Vec2::new(traced.width as f32, traced.height as f32);
-        let proj = pmath::jittered_projection(
-            dmath::projection(params.fov_y, aspect),
-            jitter,
-            traced_size,
-        );
-        let view_proj = proj * dmath::view_matrix(&params.camera_transform);
+        let unjittered = dmath::projection(params.fov_y, aspect);
+        let proj = pmath::jittered_projection(unjittered, jitter, traced_size);
+        let view_proj = unjittered * dmath::view_matrix(&params.camera_transform);
         let frame_state = FrameState {
             size: (traced.width, traced.height),
             output_size: (output.width, output.height),
@@ -937,14 +936,15 @@ impl Renderer {
         if let Some(reason) = reset {
             log::debug!("History reset: {reason:?}");
         }
-        let jitter_delta = self.jitter.delta(jitter, reset.is_some());
         let parity = self.history.parity();
         // Frame N+1's passes read what frame N's wrote (histories), and overwrite images
         // frame N read (with compute shaders, or with the blit/screenshot copy): wait for
         // all of that first. Barriers order everything earlier *in submission order* on
         // this queue, so this covers the previous command buffer too.
         record_frame_start_barrier(device, cmd);
-        let push = frame_push_constants(traced, params, proj, prev_view_proj, parity);
+        let mut push = frame_push_constants(traced, params, proj, prev_view_proj, parity);
+        push.jitter = jitter.to_array();
+        push.lod_bias = pmath::texture_lod_bias(temporal, traced.height, output.height);
         if let Some(timer) = &mut self.gpu_timer {
             timer.record_start(cmd, self.frame_index);
         }
@@ -1003,7 +1003,6 @@ impl Renderer {
                 render_size: traced,
                 output_size: output,
                 jitter,
-                jitter_delta,
                 exposure,
                 reset: reset.is_some(),
                 gbuffer_parity: parity,
@@ -1095,7 +1094,7 @@ impl Renderer {
         // Submitted: this frame is now "the previous frame" of the next one.
         self.history.commit(frame_state, view_proj);
         self.motion.commit();
-        self.jitter.commit(jitter);
+        self.jitter.commit();
         self.resolution = Some(((traced.width, traced.height), (output.width, output.height)));
 
         // 5. Present: the presentation engine waits for `render_finished`, then shows it.
@@ -1344,6 +1343,8 @@ fn frame_push_constants(
         time: params.time,
         pixel_spread: crate::pbr::pixel_spread_angle(params.fov_y, extent.height),
         parity,
+        lod_bias: 0.0,
+        jitter: [0.0; 2],
     }
 }
 

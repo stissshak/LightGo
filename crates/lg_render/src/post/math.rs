@@ -106,6 +106,27 @@ pub fn jittered_projection(proj: Mat4, jitter_px: Vec2, size: Vec2) -> Mat4 {
     Mat4::from_translation(Vec3::new(t.x, t.y, 0.0)) * proj
 }
 
+/// Extra texture LOD bias with TAA, on top of the resolution term of
+/// [`texture_lod_bias`]: the TAA averages samples spread over the whole pixel, which
+/// filters textures a second time (after the mip map's own filtering), so TAA'd textures
+/// look softer than one sample per pixel. A negative bias picks a sharper mip; the
+/// temporal accumulation absorbs the extra aliasing that would otherwise cause.
+pub const TAA_EXTRA_LOD_BIAS: f32 = -1.0;
+
+/// Texture mip bias for the trace pass. With TAA: `log2(render / output)` (textures as
+/// detailed as the *output* resolution needs, since the upscaler reconstructs it) plus
+/// [`TAA_EXTRA_LOD_BIAS`] (the rule AMD documents for FSR 2; DLSS's is the same idea).
+/// Without TAA, 0: a single-frame image has no way to resolve the extra texture
+/// aliasing a negative bias brings, so it would shimmer.
+#[must_use]
+pub fn texture_lod_bias(temporal: bool, render_height: u32, output_height: u32) -> f32 {
+    if !temporal {
+        return 0.0;
+    }
+    let ratio = render_height.max(1) as f32 / output_height.max(1) as f32;
+    ratio.log2() + TAA_EXTRA_LOD_BIAS
+}
+
 // ---- Color spaces ----------------------------------------------------------------------
 
 /// RGB -> YCoCg (luma, orange chroma, green chroma). Why: TAA's neighborhood box is an
@@ -158,15 +179,29 @@ pub const TAA_ALPHA_STILL: f32 = 0.1;
 pub const TAA_ALPHA_MOVING: f32 = 0.2;
 /// Speed (output pixels per frame) at which [`TAA_ALPHA_MOVING`] is reached.
 pub const TAA_SPEED_FOR_MOVING: f32 = 8.0;
-/// Exponent factor of the reconstruction filter (a Gaussian fit of a Blackman-Harris
-/// window, as in Unreal Engine 4's TAA): `exp(-2.29 d²)`, `d` in output pixels.
+/// Exponent factor of the wide filter (a Gaussian fit of a Blackman-Harris window, as in
+/// Unreal Engine 4's TAA): `exp(-2.29 d²)`. Used for the confidence (`d` in output
+/// pixels) and for the spatial reconstruction of pixels without history (`d` in render
+/// pixels).
 pub const TAA_FILTER_SHARPNESS: f32 = 2.29;
+/// Exponent factor of the narrow filter that weighs this frame's samples for the color
+/// accumulated into the history: `exp(-9 d²)` (σ ≈ 0.24 output pixels). Narrow on
+/// purpose: the history should average *point* samples taken inside the pixel (that is
+/// supersampling); the wide filter here made the converged image visibly blurry.
+pub const TAA_COLOR_SHARPNESS: f32 = 9.0;
 
-/// Weight of a sample `d` output pixels from the output pixel's center (the current
-/// frame's reconstruction filter). 1 at the center, ~0.32 half a diagonal away.
+/// Weight of a sample `d` output pixels from the output pixel's center in the wide
+/// filter: 1 at the center, ~0.32 half a diagonal away. The largest one over the 3x3
+/// samples is the frame's *confidence* for that pixel ([`taa_alpha`]).
 #[must_use]
 pub fn reconstruction_weight(d: Vec2) -> f32 {
     (-TAA_FILTER_SHARPNESS * d.length_squared()).exp()
+}
+
+/// Weight of a sample in the color accumulated into the history (narrow filter).
+#[must_use]
+pub fn color_weight(d: Vec2) -> f32 {
+    (-TAA_COLOR_SHARPNESS * d.length_squared()).exp()
 }
 
 /// The axis-aligned box a neighborhood's history may lie in: mean ± gamma · standard
@@ -351,6 +386,19 @@ mod tests {
     }
 
     #[test]
+    fn texture_lod_bias_follows_the_resolution_ratio() {
+        assert_eq!(texture_lod_bias(false, 540, 1080), 0.0);
+        assert_eq!(texture_lod_bias(true, 1080, 1080), TAA_EXTRA_LOD_BIAS);
+        // Half resolution: one mip sharper again.
+        assert!(close(
+            texture_lod_bias(true, 540, 1080),
+            TAA_EXTRA_LOD_BIAS - 1.0,
+            1e-6
+        ));
+        assert!(texture_lod_bias(true, 723, 1080) < TAA_EXTRA_LOD_BIAS);
+    }
+
+    #[test]
     fn ycocg_round_trip() {
         let colors = [
             Vec3::ZERO,
@@ -421,6 +469,11 @@ mod tests {
             reconstruction_weight(Vec2::new(0.3, -0.1)),
             reconstruction_weight(Vec2::new(-0.3, 0.1))
         );
+        // The color filter is much narrower: a neighbor 0.65 px away barely counts
+        // against the sample 0.35 px away (no per-frame blur at native resolution).
+        let (near, far) = (Vec2::new(0.35, 0.0), Vec2::new(0.65, 0.0));
+        assert!(color_weight(far) / color_weight(near) < 0.1);
+        assert!(reconstruction_weight(far) / reconstruction_weight(near) > 0.4);
     }
 
     #[test]
@@ -487,6 +540,7 @@ mod tests {
             ("TAA_ALPHA_MOVING", TAA_ALPHA_MOVING),
             ("TAA_SPEED_FOR_MOVING", TAA_SPEED_FOR_MOVING),
             ("TAA_FILTER_SHARPNESS", TAA_FILTER_SHARPNESS),
+            ("TAA_COLOR_SHARPNESS", TAA_COLOR_SHARPNESS),
         ] {
             let line = format!("const float {name} = {value:?};");
             assert!(common.contains(&line), "post_common.glsl lacks `{line}`");

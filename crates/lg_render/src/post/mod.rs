@@ -152,15 +152,13 @@ pub struct UpscaleInputs {
     /// projection (`denoise::math::projection`), or the trace pass writes one.
     pub depth: UpscaleImage,
     /// Motion vectors in render pixels (`gb_motion.xy`): where this pixel's surface was
-    /// in last frame's *jittered* image, minus this pixel's center. To get the motion of
-    /// the scene alone, subtract [`UpscaleInputs::jitter_delta`] (most SDKs take
-    /// unjittered motion, with a sign flip: they want "current minus previous").
+    /// last frame minus where it is now, both *unjittered* (the scene's motion alone,
+    /// zero for a still camera; DLSS / FSR 2 take the same, with "current minus previous"
+    /// sign and their own scale factors).
     pub motion: UpscaleImage,
     /// This frame's sub-pixel jitter, render pixels, each axis in `[-0.5, 0.5)`: the
     /// primary ray of pixel `p` went through `p + 0.5 + jitter`.
     pub jitter: Vec2,
-    /// `jitter - previous frame's jitter` (zero after a reset).
-    pub jitter_delta: Vec2,
     /// Exposure multiplier applied before the tonemap (`Environment::exposure`).
     pub exposure: f32,
     /// Throw away all history (camera cut, resize, mode switch; same triggers as the

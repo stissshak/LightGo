@@ -33,7 +33,6 @@ layout(push_constant) uniform PostPush {
     uvec2 render_size;   // pixels of render-resolution images (from the top-left)
     uvec2 output_size;   // pixels of output-resolution images
     vec2 jitter;         // this frame's sub-pixel offset of the primary rays (render px)
-    vec2 jitter_delta;   // jitter - last frame's jitter (render px): in the motion vectors
     uint src;            // post_tex index to read
     uint dst;            // post_img index to write
     uint gbuffer_parity; // which copy of the double-buffered G-buffer is this frame's
@@ -49,6 +48,7 @@ const float TAA_ALPHA_STILL = 0.1;
 const float TAA_ALPHA_MOVING = 0.2;
 const float TAA_SPEED_FOR_MOVING = 8.0;
 const float TAA_FILTER_SHARPNESS = 2.29;
+const float TAA_COLOR_SHARPNESS = 9.0;
 
 // One over the size of every post image (they all have the swapchain's size).
 vec2 post_texel_size() {
