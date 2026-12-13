@@ -555,11 +555,15 @@ impl App for Editor {
                     .interactable(false)
                     .show(ui.ctx(), |ui| {
                         for line in lines {
-                            ui.label(
-                                egui::RichText::new(line)
-                                    .monospace()
-                                    .color(egui::Color32::WHITE)
-                                    .background_color(egui::Color32::from_black_alpha(160)),
+                            // No wrapping: an Area has no width of its own.
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(line)
+                                        .monospace()
+                                        .color(egui::Color32::WHITE)
+                                        .background_color(egui::Color32::from_black_alpha(160)),
+                                )
+                                .extend(),
                             );
                         }
                     });
