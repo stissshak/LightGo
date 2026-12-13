@@ -1483,7 +1483,7 @@
       },
       "ambient_intensity": 1.0,
       "exposure": 0.6,
-      "shadow_samples": 4
+      "shadow_samples": 2
     }
   },
   "mesh_libraries": [

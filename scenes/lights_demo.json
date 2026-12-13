@@ -1710,7 +1710,7 @@
       },
       "ambient_intensity": 1.0,
       "exposure": 1.0,
-      "shadow_samples": 4
+      "shadow_samples": 2
     }
   }
 }

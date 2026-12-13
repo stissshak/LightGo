@@ -113,8 +113,9 @@ pub struct Environment {
     pub shadow_samples: u32,
 }
 
-/// Default of [`Environment::shadow_samples`].
-pub const DEFAULT_SHADOW_SAMPLES: u32 = 4;
+/// Default of [`Environment::shadow_samples`] (2 since the denoiser: see
+/// `docs/learn/14-denoising.md` for the measurements).
+pub const DEFAULT_SHADOW_SAMPLES: u32 = 2;
 /// Largest [`Environment::shadow_samples`].
 pub const MAX_SHADOW_SAMPLES: u32 = 8;
 
