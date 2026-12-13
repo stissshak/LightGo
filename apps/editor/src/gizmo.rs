@@ -1058,9 +1058,17 @@ fn draw(
                 for s in ring.iter().filter(|s| s.front) {
                     painter.line_segment([to_pos(s.a), to_pos(s.b)], front);
                 }
-                // Label the ring at its front-most point drawn last (stable, readable).
-                if let Some(s) = ring.iter().filter(|s| s.front).nth(ring.len() / 4) {
-                    label(i, to_pos(s.b));
+                // Label the ring at its front point farthest from the center on screen:
+                // off the other rings, even for a ring seen edge-on (a line through the
+                // center).
+                let far = shapes.center.and_then(|c| {
+                    ring.iter()
+                        .filter(|s| s.front)
+                        .map(|s| s.b)
+                        .max_by(|a, b| (*a - c).length().total_cmp(&(*b - c).length()))
+                });
+                if let Some(p) = far {
+                    label(i, to_pos(p));
                 }
             }
             if let Some(c) = shapes.center {

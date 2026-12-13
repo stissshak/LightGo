@@ -97,7 +97,7 @@ impl RemoteHost for EditorHooks {
             self.sim_requests.push(SimRequest::StartPlay);
             Ok(
                 json!({"playing": true, "note": "entering play mode: the scene is copied and \
-                the game runs in the copy; the editor's Stop button discards it"}),
+                the game runs in the copy; Stop (the editor's button or the stop tool) discards it"}),
             )
         }
     }
