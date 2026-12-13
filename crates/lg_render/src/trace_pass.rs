@@ -1,0 +1,288 @@
+//! The ray tracing compute pass: pipeline, descriptor sets and push constants for
+//! `shaders/rt_triangle.comp`.
+//!
+//! How a shader gets at its resources in Vulkan:
+//! - A **descriptor** is a small record pointing at one resource (an image, a buffer, an
+//!   acceleration structure). Descriptors are grouped into **descriptor sets**.
+//! - A **descriptor set layout** is the "type" of a set: binding 0 is an AS, binding 1 is a
+//!   storage image... It must match the `layout(set = 0, binding = N)` lines in the shader.
+//! - Sets are allocated from a **descriptor pool**, then *written* to point at resources,
+//!   and *bound* in a command buffer before dispatching.
+//! - A **pipeline layout** = all set layouts + push constant ranges a pipeline uses.
+//! - A **compute pipeline** = the compiled shader + its layout. Creating it is when the
+//!   driver turns SPIR-V into GPU machine code, so it is done once at startup.
+//!
+//! One descriptor set per frame in flight: each frame binds its own TLAS (see
+//! `accel::FrameTlas`), and a set must not be rewritten while a submitted frame may still
+//! read it.
+
+use anyhow::{Context, Result};
+use ash::vk;
+use lg_math::Mat4;
+
+use crate::vulkan::device::Device;
+use crate::vulkan::shader;
+
+/// Format of the image the compute shader writes.
+///
+/// 16-bit float RGBA because (1) we compute *linear* light, and 8 bits per channel in
+/// linear space visibly bands in dark areas; (2) it can hold values above 1.0, which the
+/// later HDR pipeline (accumulation, tonemapping) needs; (3) every desktop GPU supports it
+/// as a storage image. We cannot write the swapchain image directly from compute: its
+/// sRGB format does not support storage, so we blit (which converts the format) instead.
+pub const STORAGE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+
+/// Workgroup size; must match `local_size_x/y` in the shader.
+const GROUP_SIZE: u32 = 8;
+
+/// Push constant block, laid out exactly like the GLSL `PushConstants` block
+/// (std430 rules: mat4 = 64 bytes, then a float at offset 128).
+pub struct TracePushConstants {
+    pub inv_view: Mat4,
+    pub inv_proj: Mat4,
+    pub time: f32,
+}
+
+impl TracePushConstants {
+    /// Size in bytes: two 4x4 float matrices plus one float.
+    const SIZE: u32 = 2 * 64 + 4;
+
+    /// Serialize in the shader's layout. Built field by field rather than by casting the
+    /// struct to bytes, so no `unsafe` (and no padding surprises) are involved.
+    fn to_bytes(&self) -> Vec<u8> {
+        self.inv_view
+            .to_cols_array() // column-major, which is also GLSL's default for mat4
+            .iter()
+            .chain(self.inv_proj.to_cols_array().iter())
+            .chain(std::iter::once(&self.time))
+            .flat_map(|f| f.to_ne_bytes())
+            .collect()
+    }
+}
+
+pub struct TracePass {
+    device: ash::Device,
+    set_layout: vk::DescriptorSetLayout,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    pool: vk::DescriptorPool,
+    /// One per frame in flight (freed with the pool).
+    sets: Vec<vk::DescriptorSet>,
+}
+
+impl TracePass {
+    pub fn new(device: &Device, frames_in_flight: usize) -> Result<Self> {
+        // Vulkan only guarantees 128 bytes of push constants; our block is 132. Every GPU
+        // with hardware ray tracing offers at least 256, but check instead of assuming.
+        anyhow::ensure!(
+            device.limits.max_push_constants_size >= TracePushConstants::SIZE,
+            "GPU offers only {} bytes of push constants, need {}",
+            device.limits.max_push_constants_size,
+            TracePushConstants::SIZE
+        );
+
+        let d = &device.device;
+        let mut this = Self {
+            device: d.clone(),
+            set_layout: vk::DescriptorSetLayout::null(),
+            pipeline_layout: vk::PipelineLayout::null(),
+            pipeline: vk::Pipeline::null(),
+            pool: vk::DescriptorPool::null(),
+            sets: Vec::new(),
+        };
+
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                // A storage image is read/written with imageLoad/imageStore at integer
+                // pixel coordinates (unlike a sampled texture, which is filtered).
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        // SAFETY: valid device and create info. Every handle created below is stored in
+        // `this` immediately, so `Drop` cleans up if a later step fails (null handles are
+        // ignored by vkDestroy*).
+        unsafe {
+            this.set_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+
+            let push_ranges = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .offset(0)
+                .size(TracePushConstants::SIZE)];
+            let set_layouts = [this.set_layout];
+            this.pipeline_layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&set_layouts)
+                    .push_constant_ranges(&push_ranges),
+                None,
+            )?;
+        }
+
+        let module = shader::create_module(d, shader::RT_TRIANGLE_COMP, "rt_triangle.comp")?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main");
+        let pipeline_info = [vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(this.pipeline_layout)];
+        // SAFETY: the module and layout are valid and match the shader's interface.
+        let pipelines =
+            unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &pipeline_info, None) };
+        // SAFETY: the module is only needed during pipeline creation, which is over.
+        unsafe { d.destroy_shader_module(module, None) };
+        this.pipeline = pipelines
+            .map_err(|(_, err)| err)
+            .context("failed to create the ray tracing compute pipeline")?[0];
+
+        let count = u32::try_from(frames_in_flight)?;
+        let pool_sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                .descriptor_count(count),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(count),
+        ];
+        let layouts = vec![this.set_layout; frames_in_flight];
+        // SAFETY: valid device and create infos; the pool is sized for exactly these sets.
+        unsafe {
+            this.pool = d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(count)
+                    .pool_sizes(&pool_sizes),
+                None,
+            )?;
+            this.sets = d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(this.pool)
+                    .set_layouts(&layouts),
+            )?;
+        }
+        Ok(this)
+    }
+
+    /// Point frame `frame`'s descriptor set at `tlas` and the output `image_view`.
+    ///
+    /// Must not be called while a submitted frame may still use that set: at startup, or
+    /// after the device went idle (swapchain recreation).
+    pub fn write_set(
+        &self,
+        frame: usize,
+        tlas: vk::AccelerationStructureKHR,
+        image_view: vk::ImageView,
+    ) {
+        let set = self.sets[frame];
+        let tlases = [tlas];
+        // AS descriptors are not an image or buffer, so their info goes in an extension
+        // struct chained onto the write (and the count must be set explicitly).
+        let mut as_info = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+            .acceleration_structures(&tlases);
+        let image_info = [vk::DescriptorImageInfo::default()
+            .image_view(image_view)
+            // Storage images must be in the GENERAL layout when the shader accesses them.
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                .descriptor_count(1)
+                .push_next(&mut as_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&image_info),
+        ];
+        // SAFETY: the set is not in use by the GPU (see doc comment); the TLAS and view are
+        // valid and outlive every use of the set.
+        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    /// Record the dispatch: one invocation per pixel of `extent`, using frame `frame`'s set.
+    /// The output image must already be in the GENERAL layout.
+    pub fn record(
+        &self,
+        cmd: vk::CommandBuffer,
+        frame: usize,
+        push: &TracePushConstants,
+        extent: vk::Extent2D,
+    ) {
+        let bytes = push.to_bytes();
+        // SAFETY: `cmd` is recording; pipeline, layout and set are valid and compatible;
+        // the push constant bytes match the declared range.
+        unsafe {
+            self.device
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[self.sets[frame]],
+                &[],
+            );
+            self.device.cmd_push_constants(
+                cmd,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &bytes,
+            );
+            // Round up: a 1000-pixel-wide image needs 125 groups of 8, a 1001 one 126 (the
+            // shader skips the invocations past the edge).
+            self.device.cmd_dispatch(
+                cmd,
+                extent.width.div_ceil(GROUP_SIZE),
+                extent.height.div_ceil(GROUP_SIZE),
+                1,
+            );
+        }
+    }
+}
+
+impl Drop for TracePass {
+    fn drop(&mut self) {
+        // SAFETY: the Renderer waits for the device to be idle before dropping. Destroying
+        // the pool frees its sets. Null handles (failed construction) are ignored.
+        unsafe {
+            self.device.destroy_descriptor_pool(self.pool, None);
+            self.device.destroy_pipeline(self.pipeline, None);
+            self.device
+                .destroy_pipeline_layout(self.pipeline_layout, None);
+            self.device
+                .destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_constants_match_glsl_layout() {
+        let push = TracePushConstants {
+            inv_view: Mat4::IDENTITY,
+            inv_proj: Mat4::from_scale(lg_math::Vec3::splat(2.0)),
+            time: 1.5,
+        };
+        let bytes = push.to_bytes();
+        assert_eq!(bytes.len(), TracePushConstants::SIZE as usize);
+        let float_at =
+            |offset: usize| f32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        assert_eq!(float_at(0), 1.0); // inv_view[0][0]
+        assert_eq!(float_at(64), 2.0); // inv_proj[0][0]
+        assert_eq!(float_at(128), 1.5); // time
+    }
+}

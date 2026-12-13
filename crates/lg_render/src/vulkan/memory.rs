@@ -96,7 +96,6 @@ pub struct Buffer {
     allocator: GpuAllocator,
     allocation: Option<Allocation>,
     pub buffer: vk::Buffer,
-    pub size: vk::DeviceSize,
     /// The buffer's address in GPU virtual memory, if it was created with
     /// `SHADER_DEVICE_ADDRESS` usage (0 otherwise). Acceleration structure builds take raw
     /// addresses instead of buffer handles, like pointers in C.
@@ -128,7 +127,6 @@ impl Buffer {
             allocator: allocator.clone(),
             allocation: None,
             buffer,
-            size,
             device_address: 0,
         };
 
@@ -251,7 +249,6 @@ pub struct Image {
     allocation: Option<Allocation>,
     pub image: vk::Image,
     pub view: vk::ImageView,
-    pub format: vk::Format,
     pub extent: vk::Extent2D,
 }
 
@@ -292,7 +289,6 @@ impl Image {
             allocation: None,
             image,
             view: vk::ImageView::null(),
-            format,
             extent,
         };
 

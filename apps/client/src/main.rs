@@ -1,12 +1,15 @@
 //! LightGo game client.
 //!
-//! Milestone 1: open a window and clear it every frame to a slowly cycling color, while a
+//! Milestone 2: open a window and ray trace a slowly rotating triangle every frame, while a
 //! 64 Hz fixed-step clock ticks in the background (the future home of the simulation).
 //!
-//! Smoke test: `LIGHTGO_SMOKE_TEST_SECS=4 cargo run -p client` resizes the window halfway
-//! through (exercising swapchain recreation) and then exits through the normal shutdown
-//! path, so validation output for the whole lifetime can be checked without a human.
+//! Environment variables for automated checks:
+//! - `LIGHTGO_SMOKE_TEST_SECS=4 cargo run -p client` resizes the window halfway through
+//!   (exercising swapchain recreation) and then exits through the normal shutdown path, so
+//!   validation output for the whole lifetime can be checked without a human.
+//! - `LIGHTGO_SCREENSHOT=out.png` saves one frame as a PNG about one second after start.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -15,6 +18,8 @@ use lg_platform::{App, AppControl, InputState, KeyCode, Window, WindowConfig};
 use lg_render::Renderer;
 
 const TICK_RATE_HZ: u32 = 64;
+/// How long after start `LIGHTGO_SCREENSHOT` takes its picture (lets the triangle turn a bit).
+const SCREENSHOT_DELAY: Duration = Duration::from_secs(1);
 
 struct Client {
     /// `None` until the platform layer gives us a window.
@@ -27,6 +32,9 @@ struct Client {
     frames_since: u32,
     /// Set from `LIGHTGO_SMOKE_TEST_SECS`: run this long, then exit.
     smoke_test: Option<SmokeTest>,
+    /// Set from `LIGHTGO_SCREENSHOT`: where to save one screenshot; taken (`None`) once
+    /// requested.
+    screenshot: Option<PathBuf>,
 }
 
 struct SmokeTest {
@@ -51,6 +59,7 @@ impl Client {
                     duration: Duration::from_secs_f32(secs),
                     resized: false,
                 }),
+            screenshot: std::env::var_os("LIGHTGO_SCREENSHOT").map(PathBuf::from),
         }
     }
 }
@@ -112,24 +121,15 @@ impl App for Client {
         }
 
         if let Some(renderer) = &mut self.renderer {
-            renderer.render_frame(cycling_color((now - self.start).as_secs_f32()))?;
+            let running = now - self.start;
+            if let Some(path) = self.screenshot.take_if(|_| running >= SCREENSHOT_DELAY) {
+                renderer.request_screenshot(path);
+            }
+            // Rendering (not gameplay) may use wall-clock time: it only animates visuals.
+            renderer.render_frame(running.as_secs_f32())?;
         }
         Ok(AppControl::Continue)
     }
-}
-
-/// A slowly cycling color: three sine waves 120 degrees apart, one cycle every ~10 s.
-/// Kept dim (max 0.5) so it is easy on the eyes.
-fn cycling_color(t: f32) -> [f32; 4] {
-    use std::f32::consts::TAU;
-    let phase = t * TAU / 10.0;
-    let channel = |offset: f32| 0.25 + 0.25 * (phase + offset).sin();
-    [
-        channel(0.0),
-        channel(TAU / 3.0),
-        channel(2.0 * TAU / 3.0),
-        1.0,
-    ]
 }
 
 fn main() -> Result<()> {
@@ -139,17 +139,4 @@ fn main() -> Result<()> {
         ..WindowConfig::default()
     };
     lg_platform::run(config, Client::new())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::cycling_color;
-
-    #[test]
-    fn color_stays_in_range() {
-        for i in 0..1000 {
-            let c = cycling_color(i as f32 * 0.037);
-            assert!(c.iter().all(|v| (0.0..=1.0).contains(v)));
-        }
-    }
 }

@@ -120,7 +120,7 @@ pub fn build_blas(
     mesh: &TriangleMesh<'_>,
 ) -> Result<AccelerationStructure> {
     anyhow::ensure!(
-        mesh.index_count % 3 == 0 && mesh.vertex_count > 0,
+        mesh.index_count.is_multiple_of(3) && mesh.vertex_count > 0,
         "BLAS '{name}': need a non-empty vertex list and whole triangles"
     );
     let triangle_count = mesh.index_count / 3;

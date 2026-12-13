@@ -86,6 +86,30 @@ impl Swapchain {
         let surface_format = choose_format(&formats);
         let mode = choose_present_mode(&modes, present_mode);
 
+        // We never draw into swapchain images directly: the compute shader writes its own
+        // storage image, which is then *blitted* (copied with format conversion) into the
+        // swapchain image. That makes the swapchain image a transfer destination, which
+        // the surface must allow (it almost always does, but it is optional in the spec)
+        // and the format must support as a blit target.
+        anyhow::ensure!(
+            caps.supported_usage_flags
+                .contains(vk::ImageUsageFlags::TRANSFER_DST),
+            "the window surface does not allow TRANSFER_DST swapchain images"
+        );
+        // SAFETY: plain query on a valid physical device.
+        let format_props = unsafe {
+            instance
+                .instance
+                .get_physical_device_format_properties(pd, surface_format.format)
+        };
+        anyhow::ensure!(
+            format_props
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::BLIT_DST),
+            "swapchain format {:?} cannot be a blit destination",
+            surface_format.format
+        );
+
         // One more image than the minimum, so we rarely wait on the driver to release one.
         // max_image_count == 0 means "no upper limit".
         let mut image_count = caps.min_image_count + 1;
@@ -121,9 +145,10 @@ impl Swapchain {
             .image_color_space(surface_format.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            // We render into the images as color attachments. (Later milestones that write
-            // via compute/ray tracing or blit will add STORAGE / TRANSFER_DST here.)
-            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            // TRANSFER_DST: we blit the ray traced image into it (checked above).
+            // COLOR_ATTACHMENT: kept so later raster passes (UI, debug lines) can draw on
+            // top; every surface supports it.
+            .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .image_sharing_mode(sharing)
             .queue_family_indices(indices)
             .pre_transform(caps.current_transform)
