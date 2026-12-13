@@ -10,14 +10,14 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use lg_assets::SceneAsset;
-use lg_engine::{Camera, FrameInput, InputMapper};
-use lg_game::{NetSession, NetStatus};
+use lg_ecs::World;
+use lg_engine::{Camera, FrameInput, InputMapper, reflect::register_world_types};
+use lg_game::{LoadedLevel, NetSession, NetStatus};
 use lg_math::{Quat, Transform, Vec3};
 use lg_net::transport::SimConfig;
 
 use crate::hud::HudState;
-use crate::session::{EffectKind, EffectView, PlayerView, Session, View};
+use crate::session::{EffectKind, EffectView, PlayerView, Session, SimControl, View};
 
 pub struct NetGame {
     session: NetSession,
@@ -27,13 +27,28 @@ pub struct NetGame {
     camera: Transform,
     fov_y: f32,
     max_pitch: f32,
+    /// The level as entities, built from the same glTF file as the collision below. Online
+    /// it never changes (the server owns the level; there is no level replication yet), so
+    /// it is only drawn and offered to remote tools *read-only*.
+    level: World,
 }
 
 impl NetGame {
     /// Start connecting to `server`. Collision comes from `level` exactly like on the
     /// server (same function, same file), so our prediction agrees with it.
-    pub fn connect(server: SocketAddr, level: &SceneAsset) -> Result<Self> {
-        let world = lg_game::collision_from_scene(level);
+    pub fn connect(server: SocketAddr, level: &LoadedLevel) -> Result<Self> {
+        // The server loads glTF levels only; a scene file here would give us collision
+        // the server does not have, and every prediction near an edited box would fail.
+        anyhow::ensure!(
+            !level.is_scene_file(),
+            "{} is a scene file: scene-file levels are offline-only for now (the server \
+             loads glTF levels). Unset LIGHTGO_LEVEL or point it at a .glb to play online",
+            level.path.display()
+        );
+        let world = lg_game::collision_from_scene(&level.meshes);
+        let mut level_world = World::new();
+        register_world_types(&mut level_world);
+        lg_game::spawn_gltf_nodes(&mut level_world, &level.meshes);
         let sim = SimConfig::from_env();
         if sim.is_some() {
             log::warn!("Network simulator ON (LIGHTGO_NETSIM)");
@@ -50,6 +65,7 @@ impl NetGame {
             camera: Transform::from_translation(Vec3::Y * move_cfg.stand_eye_height),
             fov_y: Camera::default().fov_y,
             max_pitch: move_cfg.max_pitch,
+            level: level_world,
         })
     }
 
@@ -77,7 +93,8 @@ impl NetGame {
 }
 
 impl Session for NetGame {
-    fn frame(&mut self, input: &FrameInput, frame_time: Duration) -> View {
+    /// `sim` is ignored: the server owns time (the remote hooks refuse pause/step online).
+    fn frame(&mut self, input: &FrameInput, frame_time: Duration, _sim: &mut SimControl) -> View {
         let playing = matches!(self.session.status(), NetStatus::Playing(_));
         self.mapper.push_frame(input);
         if !playing {
@@ -197,6 +214,22 @@ impl Session for NetGame {
             self.session.hud().kills,
             self.session.hud().deaths,
         )
+    }
+
+    fn world(&self) -> &World {
+        &self.level
+    }
+
+    fn world_mut(&mut self) -> &mut World {
+        &mut self.level
+    }
+
+    fn is_online(&self) -> bool {
+        true
+    }
+
+    fn current_tick(&self) -> Option<u32> {
+        self.session.replication().current_tick().map(|t| t.0)
     }
 
     fn title(&self) -> String {

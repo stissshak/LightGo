@@ -16,6 +16,10 @@ lg_engine.workspace = true
 lg_game.workspace = true
 lg_net.workspace = true
 lg_math.workspace = true
+# Remote control (`--remote`): the level as editable entities, driven by lightgo-mcp.
+lg_command.workspace = true
+lg_remote.workspace = true
+serde_json.workspace = true
 log.workspace = true
 anyhow.workspace = true
 

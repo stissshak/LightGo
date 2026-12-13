@@ -300,6 +300,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "lg_assets",
+ "lg_command",
  "lg_core",
  "lg_ecs",
  "lg_engine",
@@ -307,8 +308,10 @@ dependencies = [
  "lg_math",
  "lg_net",
  "lg_platform",
+ "lg_remote",
  "lg_render",
  "log",
+ "serde_json",
 ]
 
 [[package]]

@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use lg_ecs::World;
 use lg_engine::FrameInput;
 use lg_math::Transform;
 
@@ -50,9 +51,31 @@ pub struct EffectView {
     pub transform: Transform,
 }
 
+/// Pause / single-step requests from the remote-control endpoint (`remote.rs`). Only the
+/// offline game obeys them: online, the server owns time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SimControl {
+    pub paused: bool,
+    /// Ticks still to run while paused (from `step`); the session counts them down.
+    pub pending_steps: u32,
+}
+
 pub trait Session {
-    /// Run one rendered frame with this frame's input and real frame time.
-    fn frame(&mut self, input: &FrameInput, frame_time: Duration) -> View;
+    /// Run one rendered frame with this frame's input and real frame time. `sim` says
+    /// whether the simulation may advance (see [`SimControl`]).
+    fn frame(&mut self, input: &FrameInput, frame_time: Duration, sim: &mut SimControl) -> View;
+
+    /// The ECS world holding the level entities (`Name`, `Transform`, `StaticMesh`,
+    /// `BoxCollider`, ...): drawn every frame, inspected and (offline) edited by tools.
+    fn world(&self) -> &World;
+    fn world_mut(&mut self) -> &mut World;
+
+    /// Online play: the server is the authority, so the local world is read-only for
+    /// tools and the simulation cannot be paused.
+    fn is_online(&self) -> bool;
+
+    /// The simulation tick, if this session has one of its own.
+    fn current_tick(&self) -> Option<u32>;
 
     /// Forget buffered input (the mouse was released), so nothing stale leaks into ticks.
     fn clear_input(&mut self);

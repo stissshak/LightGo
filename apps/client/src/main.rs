@@ -6,7 +6,13 @@
 //! ```sh
 //! cargo run -p client                                  # offline, local simulation
 //! cargo run -p client -- --connect 127.0.0.1:27015     # online (or LIGHTGO_CONNECT=...)
+//! cargo run -p client -- --remote                      # offline + MCP/remote control
 //! ```
+//!
+//! The level is ECS entities (one per placed mesh, see `lg_game::level`), drawn and
+//! collided with every frame, so tools can edit it while it runs. `--remote` (or
+//! `LIGHTGO_REMOTE=1`) opens the loopback control port `lightgo-mcp` connects to; see
+//! `remote.rs` and `docs/learn/10-mcp-and-remote-control.md`.
 //!
 //! Both modes sit behind the small [`Session`] interface (`session.rs`): this file turns
 //! window input into a `FrameInput`, asks the session for a [`View`] and draws it.
@@ -21,7 +27,11 @@
 //!   (exercising swapchain recreation) and then exits through the normal shutdown path, so
 //!   validation output for the whole lifetime can be checked without a human.
 //! - `LIGHTGO_SCREENSHOT=out.png` saves one frame as a PNG about one second after start.
-//! - `LIGHTGO_LEVEL=path/to/level.glb` loads another glTF/GLB file.
+//! - `LIGHTGO_LEVEL=path/to/level.glb` loads another glTF/GLB file;
+//!   `LIGHTGO_LEVEL=scenes/foo.json` loads a scene file (e.g. saved with the MCP
+//!   `save_scene` tool) whose meshes come from the default test level (offline only).
+//! - `LIGHTGO_REMOTE=1` is the same as `--remote`. `LIGHTGO_REMOTE_PORT` /
+//!   `LIGHTGO_REMOTE_TOKEN` choose the port and require a token (see `lg_remote`).
 //! - `LIGHTGO_SENSITIVITY=0.05` mouse sensitivity in degrees per pixel (default ≈ 0.044,
 //!   like CS:GO's `sensitivity 2` × `m_yaw 0.022`).
 //! - `LIGHTGO_PRESENT_MODE=mailbox` renders uncapped (MAILBOX) instead of vsync (FIFO, the
@@ -47,18 +57,24 @@ mod game;
 mod hud;
 mod net_game;
 mod players;
+mod remote;
 mod session;
 
+use std::collections::HashSet;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use lg_engine::FrameInput;
-use lg_math::Vec2;
+use lg_ecs::World;
+use lg_engine::{FrameInput, MaterialOverride, StaticMesh};
+use lg_game::MeshLibrary;
+use lg_math::{Transform, Vec2};
 use lg_platform::{App, AppControl, InputState, KeyCode, MouseButton, Window, WindowConfig};
+use lg_remote::RemoteError;
 use lg_render::{
-    DynamicInstance, FrameParams, PresentModePreference, Renderer, RendererOptions, WaitStats,
+    DynamicInstance, FrameParams, LevelInstance, PresentModePreference, Renderer, RendererOptions,
+    WaitStats,
 };
 
 use crate::bots::Bots;
@@ -67,7 +83,8 @@ use crate::game::Game;
 use crate::hud::Hud;
 use crate::net_game::NetGame;
 use crate::players::{PlayerMeshes, player_tint};
-use crate::session::Session;
+use crate::remote::{ClientHooks, ClientRemote};
+use crate::session::{Session, SimControl};
 
 /// How long after start `LIGHTGO_SCREENSHOT` takes its picture.
 const SCREENSHOT_DELAY: Duration = Duration::from_secs(1);
@@ -75,6 +92,18 @@ const SCREENSHOT_DELAY: Duration = Duration::from_secs(1);
 struct Client {
     /// `Some` = network mode: the server to play on. `None` = offline.
     connect: Option<SocketAddr>,
+    /// `--remote`: host the remote control endpoint.
+    remote_requested: bool,
+    /// The endpoint and its hooks, if requested and started.
+    remote: Option<ClientRemote>,
+    /// Pause state when there is no remote endpoint (never paused).
+    no_remote_sim: SimControl,
+    /// Names of the meshes the renderer uploaded, to resolve `StaticMesh` names.
+    library: MeshLibrary,
+    /// This frame's level instances (reused allocation).
+    level_instances: Vec<LevelInstance>,
+    /// Unknown mesh names already warned about (warn once, not every frame).
+    warned_meshes: HashSet<String>,
     /// `None` until the platform layer gives us a window.
     renderer: Option<Renderer>,
     /// Offline [`Game`] or online [`NetGame`].
@@ -111,10 +140,16 @@ struct SmokeTest {
 }
 
 impl Client {
-    fn new(connect: Option<SocketAddr>) -> Self {
+    fn new(args: Args) -> Self {
         let now = Instant::now();
         Self {
-            connect,
+            connect: args.connect,
+            remote_requested: args.remote,
+            remote: None,
+            no_remote_sim: SimControl::default(),
+            library: MeshLibrary::default(),
+            level_instances: Vec::new(),
+            warned_meshes: HashSet::new(),
             renderer: None,
             session: None,
             player_meshes: None,
@@ -147,16 +182,22 @@ impl App for Client {
         };
         let mut renderer = Renderer::with_options(window, options)?;
         log::info!("Rendering on {}", renderer.gpu_name());
-        let level = lg_game::level_path();
-        let scene = lg_assets::load_gltf(&level)
-            .with_context(|| format!("failed to load level {}", level.display()))?;
+        let level_path = lg_game::level_path();
+        let level = lg_game::load_level(&level_path)?;
         log::info!(
-            "Loaded {}: {} mesh(es), {} node(s)",
-            level.display(),
-            scene.meshes.len(),
-            scene.nodes.len()
+            "Loaded {}: {} mesh(es){}",
+            level_path.display(),
+            level.meshes.meshes.len(),
+            if level.is_scene_file() {
+                " from the default level (scene file level)"
+            } else {
+                ""
+            }
         );
-        renderer.load_scene(&scene)?;
+        // Uploads every mesh once (BLASes). What is *placed* where comes from the level
+        // entities every frame (`set_level_instances` below).
+        renderer.load_scene(&level.meshes)?;
+        self.library = level.library.clone();
         let bot_count = bots::count_from_env();
         if self.connect.is_some() || bot_count.is_some() {
             self.player_meshes = Some(PlayerMeshes::new(&mut renderer)?);
@@ -168,9 +209,20 @@ impl App for Client {
             self.bots = Some(Bots::new(meshes, count));
         }
         let mut session: Box<dyn Session> = match self.connect {
-            Some(server) => Box::new(NetGame::connect(server, &scene)?),
-            None => Box::new(Game::new(&scene)),
+            Some(server) => Box::new(NetGame::connect(server, &level)?),
+            None => Box::new(Game::new(&level)?),
         };
+        if self.remote_requested {
+            let hooks = ClientHooks::new(
+                session.is_online(),
+                level_path.display().to_string(),
+                level.library.clone(),
+            );
+            self.remote = Some(ClientRemote::start(hooks)?);
+            if session.is_online() {
+                log::info!("Remote control is read-only in online mode");
+            }
+        }
         if let Some(sensitivity) = std::env::var("LIGHTGO_SENSITIVITY")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
@@ -248,7 +300,33 @@ impl App for Client {
         } else {
             FrameInput::default()
         };
-        let view = session.frame(&frame_input, frame_time);
+        let sim = match &mut self.remote {
+            Some(remote) => &mut remote.hooks.sim,
+            None => &mut self.no_remote_sim,
+        };
+        let view = session.frame(&frame_input, frame_time, sim);
+
+        // Tool requests: after simulating, before drawing (see remote.rs for why).
+        if let Some(remote) = &mut self.remote {
+            remote.hooks.tick = session.current_tick();
+            remote.pump(session.world_mut());
+            for reply in remote.take_screenshot_requests() {
+                // The reply handle moves into the callback; the renderer calls it at the
+                // end of the next rendered frame with the PNG.
+                renderer.request_screenshot_png(move |shot| match shot {
+                    Ok(shot) => reply.png(&shot.png, shot.width, shot.height),
+                    Err(e) => reply.err(RemoteError::new("screenshot_failed", e)),
+                });
+            }
+        }
+        // The level as it is *now* in the World (moved, recolored, added, deleted).
+        gather_level_instances(
+            session.world(),
+            &self.library,
+            &mut self.level_instances,
+            &mut self.warned_meshes,
+        );
+        renderer.set_level_instances(&self.level_instances)?;
 
         let title = session.title();
         if title != self.title {
@@ -262,7 +340,13 @@ impl App for Client {
             let eye = view.camera.translation;
             let fps = f64::from(self.frames_since) / elapsed.as_secs_f64();
             let waits = renderer.take_wait_stats();
-            let status = session.status_line();
+            let mut status = session.status_line();
+            if let Some(remote) = &mut self.remote {
+                remote.hooks.fps = fps as f32;
+                if remote.hooks.sim.paused {
+                    status.push_str(" | PAUSED (remote)");
+                }
+            }
             log::info!(
                 "{status} | {fps:.1} FPS | {} | eye ({:.2}, {:.2}, {:.2}){}",
                 format_waits(&waits),
@@ -391,31 +475,46 @@ fn present_mode_from_env() -> PresentModePreference {
     }
 }
 
-/// `--connect host:port` (or `LIGHTGO_CONNECT`): the server to play on, `None` = offline.
-fn connect_from_args() -> Result<Option<SocketAddr>> {
+/// Command line options.
+struct Args {
+    /// `--connect host:port` (or `LIGHTGO_CONNECT`): the server to play on, `None` =
+    /// offline.
+    connect: Option<SocketAddr>,
+    /// `--remote` (or `LIGHTGO_REMOTE=1`): host the remote control endpoint.
+    remote: bool,
+}
+
+fn parse_args() -> Result<Args> {
     let mut target = std::env::var("LIGHTGO_CONNECT")
         .ok()
         .filter(|v| !v.is_empty());
+    let mut remote = remote::enabled_by_env();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--connect" | "-c" => target = Some(args.next().context("--connect needs host:port")?),
+            "--remote" => remote = true,
             "--help" | "-h" => {
                 println!(
-                    "usage: client [--connect host:port]   (see the docs at the top of main.rs)"
+                    "usage: client [--connect host:port] [--remote]   (see the docs at the top of main.rs)"
                 );
                 std::process::exit(0);
             }
             other => bail!("unknown argument '{other}' (try --help)"),
         }
     }
-    let Some(target) = target else {
-        return Ok(None);
-    };
+    Ok(Args {
+        connect: target.map(|t| resolve_server(&t)).transpose()?,
+        remote,
+    })
+}
+
+/// `host:port` (or just `host`, with the default port) to a socket address.
+fn resolve_server(target: &str) -> Result<SocketAddr> {
     // `to_socket_addrs` also resolves names like `localhost:27015`. Without a port, use
     // the default one.
     let with_port = if target.contains(':') {
-        target.clone()
+        target.to_owned()
     } else {
         format!("{target}:{}", lg_game::DEFAULT_PORT)
     };
@@ -424,15 +523,49 @@ fn connect_from_args() -> Result<Option<SocketAddr>> {
         .with_context(|| format!("cannot resolve server address '{target}'"))?
         .next()
         .with_context(|| format!("'{target}' resolved to no address"))?;
-    Ok(Some(addr))
+    Ok(addr)
+}
+
+/// One [`LevelInstance`] per entity with `Transform` + `StaticMesh` (tinted by its
+/// `MaterialOverride`), into `out`.
+///
+/// Entities naming an unknown mesh are skipped with a one-time warning. Remote edits can't
+/// produce them (the endpoint rejects such commands), but game code could, and one bad
+/// entity must not stop the whole level from drawing.
+fn gather_level_instances(
+    world: &World,
+    library: &MeshLibrary,
+    out: &mut Vec<LevelInstance>,
+    warned: &mut HashSet<String>,
+) {
+    out.clear();
+    for (transform, mesh, color) in
+        world.query_ref::<(&Transform, &StaticMesh, Option<&MaterialOverride>)>()
+    {
+        match library.index_of(&mesh.mesh) {
+            Some(index) => out.push(LevelInstance {
+                mesh: index,
+                transform: *transform,
+                color_override: color.map(|c| c.base_color),
+            }),
+            None => {
+                if warned.insert(mesh.mesh.clone()) {
+                    log::warn!(
+                        "{} (entity not drawn)",
+                        library.resolve(&mesh.mesh).unwrap_err()
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn main() -> Result<()> {
     lg_core::log_init::init();
-    let connect = connect_from_args()?;
+    let args = parse_args()?;
     let config = WindowConfig {
         title: "LightGo".to_owned(),
         ..WindowConfig::default()
     };
-    lg_platform::run(config, Client::new(connect))
+    lg_platform::run(config, Client::new(args))
 }
