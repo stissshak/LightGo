@@ -34,6 +34,7 @@ use crate::doc::Doc;
 use crate::gizmo::{self, GizmoState};
 use crate::hierarchy::{self, HierarchyAction, HierarchyState};
 use crate::inspector::{self, InspectorAction, InspectorState};
+use crate::lights;
 use crate::picking;
 use crate::settings::{self, EditorSettings};
 
@@ -116,6 +117,10 @@ pub struct EditorUi {
     pub show_inspector: bool,
     pub show_bottom: bool,
     pub show_colliders: bool,
+    /// The Environment window (sky, ambient light, exposure) is open.
+    pub show_environment: bool,
+    /// Inspector state of the Environment window (separate keys from the entity's).
+    environment_state: InspectorState,
     /// Mesh selected in the Assets tab.
     asset: Option<String>,
 }
@@ -139,6 +144,8 @@ impl Default for EditorUi {
             show_inspector: true,
             show_bottom: true,
             show_colliders: false,
+            show_environment: false,
+            environment_state: InspectorState::default(),
             asset: None,
         }
     }
@@ -258,6 +265,7 @@ impl EditorUi {
         }
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport_ui(ui, doc, info));
         self.dialogs(ui.ctx(), doc);
+        self.environment_window(ui.ctx(), doc);
         req
     }
 
@@ -450,6 +458,27 @@ impl EditorUi {
                         .clicked()
                     {
                         self.delete_selected(doc);
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Create", |ui| {
+                    for kind in lights::Kind::ALL {
+                        if ui
+                            .button(kind.label())
+                            .on_hover_text("New light where the view meets the ground")
+                            .clicked()
+                        {
+                            self.create_light(doc, kind);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .button("Environment...")
+                        .on_hover_text("Sky colors, ambient light, exposure (World settings)")
+                        .clicked()
+                    {
+                        self.show_environment = true;
                         ui.close();
                     }
                 });
@@ -651,6 +680,52 @@ impl EditorUi {
             });
     }
 
+    /// Create > light: a new light above the camera focus point, selected.
+    fn create_light(&mut self, doc: &mut Doc, kind: lights::Kind) {
+        let ground = spawn_position(&self.camera, None);
+        let cmd = lights::create_command(
+            kind,
+            lights::create_position(kind, ground),
+            &hierarchy::taken_names(doc.world()),
+        );
+        if let Some(id) = self.run(doc, &cmd) {
+            self.select(Some(id));
+        }
+    }
+
+    /// Create > Environment...: the `Environment` resource in the same schema-driven
+    /// widgets as the inspector. Edits are `set_resource` commands (undoable, shared with
+    /// MCP, saved with the scene).
+    fn environment_window(&mut self, ctx: &egui::Context, doc: &mut Doc) {
+        let mut open = self.show_environment;
+        let mut edit = None;
+        egui::Window::new("Environment")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                edit = inspector::resource_ui(
+                    ui,
+                    doc.world(),
+                    "Environment",
+                    &mut self.environment_state,
+                );
+            });
+        self.show_environment = open;
+        if let Some((path, value)) = edit {
+            let cmd = Command::SetResource {
+                resource: "Environment".into(),
+                path,
+                value,
+            };
+            // A drag or a color picker sends a value every frame: one undo step per
+            // gesture, as in the inspector.
+            if let Err(e) = doc.execute_merge(&cmd) {
+                self.message(format!("set_resource: {e}"), true);
+            }
+        }
+    }
+
     fn spawn_at_camera(&mut self, doc: &mut Doc, mesh: &str) {
         let bounds = doc.mesh_bounds.get(mesh).copied();
         let position = spawn_position(&self.camera, bounds.as_ref());
@@ -812,6 +887,20 @@ impl EditorUi {
                 to_screen,
             );
         }
+        // Lights: an icon each (they have no mesh to see or click), and the selected
+        // one's range / cone wireframe.
+        if let Some((_, e)) = selected {
+            lights::draw_wireframe(
+                &painter,
+                &view,
+                world,
+                e,
+                Stroke::new(1.5, SELECTION_COLOR),
+                to_screen,
+            );
+        }
+        let light_icons = lights::icons(world, &view, |ndc| vec2_from(to_screen(ndc)));
+        lights::draw_icons(&painter, &light_icons, self.selected, SELECTION_COLOR);
         let selected_transform =
             selected.and_then(|(id, e)| world.get::<Transform>(e).map(|t| (id, *t)));
         if !self.flying && !ui.ctx().egui_wants_keyboard_input() {
@@ -843,8 +932,12 @@ impl EditorUi {
         {
             // Click (no drag, not on a handle): pick.
             if let Some(p) = response.interact_pointer_pos() {
-                let (o, d) = ray_at(p);
-                let hit = picking::pick(doc.world(), o, d, &doc.mesh_bounds).map(|(id, _)| id);
+                // Light icons are drawn on top of everything, so they are hit first.
+                let hit = lights::pick_icon(&light_icons, vec2_from(p), lights::ICON_PICK_RADIUS)
+                    .or_else(|| {
+                        let (o, d) = ray_at(p);
+                        picking::pick(doc.world(), o, d, &doc.mesh_bounds).map(|(id, _)| id)
+                    });
                 self.select(hit);
             }
         }

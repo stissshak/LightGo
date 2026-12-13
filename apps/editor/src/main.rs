@@ -16,7 +16,7 @@
 //!
 //! Files: `ui.rs` (layout and panels), `inspector.rs` (schema-driven widgets),
 //! `hierarchy.rs`, `console.rs`, `camera.rs` (fly camera, rays, projection), `picking.rs`
-//! (CPU raycast), `gizmo.rs` (move/rotate/scale gizmo: math, drawing, drags), `doc.rs`
+//! (CPU raycast), `lights.rs` (light icons, wireframes, Create menu), `gizmo.rs` (move/rotate/scale gizmo: math, drawing, drags), `doc.rs`
 //! (world + history + files), `play.rs` (play mode), `remote.rs` (endpoint hooks),
 //! `settings.rs` (snap steps saved in the user's config folder).
 //!
@@ -50,6 +50,7 @@ mod doc;
 mod gizmo;
 mod hierarchy;
 mod inspector;
+mod lights;
 mod picking;
 mod play;
 mod remote;

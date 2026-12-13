@@ -102,8 +102,8 @@ pub struct PointLight {
     #[reflect(range(0.0, 1000000.0))]
     pub intensity: f32,
     /// Meters. The light fades smoothly to exactly zero at this distance, so the shader
-    /// can skip it entirely for points farther away (range culling).
-    #[reflect(range(0.01, 1000.0))]
+    /// can skip it entirely for points farther away (range culling). At least 0.01.
+    #[reflect(range(0.0, 1000.0))]
     pub range: f32,
     /// Meters: the size of the glowing sphere. 0 = a perfect point (razor-sharp
     /// shadows); larger = softer shadow edges. Also keeps the light finite up close.
@@ -137,7 +137,7 @@ pub struct SpotLight {
     #[reflect(range(0.0, 1000000.0))]
     pub intensity: f32,
     /// Meters; smooth cutoff as for point lights.
-    #[reflect(range(0.01, 1000.0))]
+    #[reflect(range(0.0, 1000.0))]
     pub range: f32,
     /// Meters: size of the emitter (soft shadow edges).
     #[reflect(range(0.0, 10.0))]
@@ -145,8 +145,9 @@ pub struct SpotLight {
     /// Degrees from the axis where the fade-out starts (full intensity inside).
     #[reflect(range(0.0, 89.0))]
     pub inner_angle_deg: f32,
-    /// Degrees from the axis where the light reaches zero (the cone's edge).
-    #[reflect(range(0.1, 89.9))]
+    /// Degrees from the axis where the light reaches zero (the cone's edge). At least
+    /// 0.1; an `inner_angle_deg` larger than this is treated as equal to it.
+    #[reflect(range(0.0, 89.9))]
     pub outer_angle_deg: f32,
     /// Trace a shadow ray for this light.
     pub cast_shadows: bool,
@@ -187,8 +188,8 @@ pub struct Environment {
     #[reflect(range(0.0, 100.0))]
     pub ambient_intensity: f32,
     /// Brightness multiplier before tonemapping, like a camera's exposure (x2 = one
-    /// stop, +1 EV, brighter).
-    #[reflect(range(0.001, 1000.0))]
+    /// stop, +1 EV, brighter; 0 = black).
+    #[reflect(range(0.0, 1000.0))]
     pub exposure: f32,
 }
 

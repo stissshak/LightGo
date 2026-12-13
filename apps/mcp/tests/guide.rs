@@ -131,7 +131,7 @@ fn guide_recipes_build_a_level_the_client_can_play() {
     let mut world = World::new();
     register_world_types(&mut world);
     let n = lg_game::spawn_level(&mut world, &level).expect("mesh names valid");
-    assert_eq!(n, 15);
+    assert_eq!(n, 15 + 1, "15 pieces + the default Sun");
     sync_level_collision(&mut world);
     let collision = world.resource::<SharedCollision>().unwrap().clone();
     let col: &dyn CollisionWorld = &*collision.0;
