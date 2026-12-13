@@ -420,8 +420,12 @@ fn tlas_build_info<'a>(
         // A TLAS of a few instances builds in microseconds either way; fast trace still
         // pays off because every pixel traverses it.
         .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
-        // BUILD from scratch every frame. (UPDATE, a cheaper "refit" of an existing TLAS,
-        // is an optimization for later; it needs ALLOW_UPDATE and degrades over time.)
+        // BUILD from scratch every frame. UPDATE (a "refit": keep the tree, just recompute
+        // the boxes) is cheaper but needs ALLOW_UPDATE, an unchanged instance *count*, and
+        // its tree gets worse as things move. A TLAS of a few hundred instances rebuilds in
+        // microseconds, and our instance count changes as players come and go, so a full
+        // build is both simpler and fast enough. Refit pays off for big BLASes (skinned
+        // characters), not for a TLAS this size. See docs/learn/05.
         .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
         .geometries(geometry)
 }

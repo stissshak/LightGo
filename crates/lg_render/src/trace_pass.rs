@@ -12,9 +12,9 @@
 //! - A **compute pipeline** = the compiled shader + its layout. Creating it is when the
 //!   driver turns SPIR-V into GPU machine code, so it is done once at startup.
 //!
-//! One descriptor set per frame in flight: each frame binds its own TLAS (see
-//! `accel::FrameTlas`), and a set must not be rewritten while a submitted frame may still
-//! read it.
+//! One descriptor set per frame in flight: each frame binds its own TLAS and instance-data
+//! buffer (see `dynamic::FrameInstances`), and a set must not be rewritten while a
+//! submitted frame may still read it.
 
 use anyhow::{Context, Result};
 use ash::vk;
@@ -77,15 +77,22 @@ impl TracePushConstants {
 }
 
 /// What every descriptor set points at. Rewritten when any of them is replaced (new
-/// swapchain size -> new output image; new scene -> new tables).
-pub struct TraceResources<'a> {
+/// swapchain size -> new output image; new scene or new dynamic mesh -> new tables).
+pub struct TraceResources {
     pub image_view: vk::ImageView,
     /// Mesh-info table (storage buffer, binding 2).
     pub mesh_infos: vk::Buffer,
     /// Material table (storage buffer, binding 3).
     pub materials: vk::Buffer,
-    /// One TLAS per frame in flight, index = descriptor set index.
-    pub tlases: &'a [vk::AccelerationStructureKHR],
+}
+
+/// What only one frame's descriptor set points at.
+#[derive(Clone, Copy)]
+pub struct FrameBindings {
+    /// This frame's TLAS (binding 0).
+    pub tlas: vk::AccelerationStructureKHR,
+    /// This frame's per-instance data, indexed by instance id (binding 4).
+    pub instance_data: vk::Buffer,
 }
 
 pub struct TracePass {
@@ -144,6 +151,13 @@ impl TracePass {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            // Binding 4: per-instance data (tint), indexed by the hit's instance id. Unlike
+            // bindings 2-3 it changes every frame, so each frame's set points at its own.
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
         // SAFETY: valid device and create info. Every handle created below is stored in
         // `this` immediately, so `Drop` cleans up if a later step fails (null handles are
@@ -194,7 +208,7 @@ impl TracePass {
                 .descriptor_count(count),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(2 * count),
+                .descriptor_count(3 * count),
         ];
         let layouts = vec![this.set_layout; frames_in_flight];
         // SAFETY: valid device and create infos; the pool is sized for exactly these sets.
@@ -214,57 +228,58 @@ impl TracePass {
         Ok(this)
     }
 
-    /// Point every frame's descriptor set at `res` (set `i` gets `res.tlases[i]`).
+    /// Point frame `frame`'s descriptor set at `res` and `bindings`.
     ///
-    /// Must not be called while a submitted frame may still use the sets: at startup, or
-    /// after the device went idle (swapchain recreation, scene loading).
-    pub fn write_sets(&self, res: &TraceResources<'_>) {
+    /// Must not be called while a submitted frame may still use that set: at startup,
+    /// after the device went idle (swapchain recreation, scene loading), or for the frame
+    /// slot whose fence the caller just waited on (growing that frame's TLAS).
+    pub fn write_set(&self, frame: usize, res: &TraceResources, bindings: FrameBindings) {
+        let set = self.sets[frame];
         let image_info = [vk::DescriptorImageInfo::default()
             .image_view(res.image_view)
             // Storage images must be in the GENERAL layout when the shader accesses them.
             .image_layout(vk::ImageLayout::GENERAL)];
-        let mesh_info = [vk::DescriptorBufferInfo::default()
-            .buffer(res.mesh_infos)
-            .offset(0)
-            .range(vk::WHOLE_SIZE)];
-        let material_info = [vk::DescriptorBufferInfo::default()
-            .buffer(res.materials)
-            .offset(0)
-            .range(vk::WHOLE_SIZE)];
-        for (&set, &tlas) in self.sets.iter().zip(res.tlases) {
-            let tlases = [tlas];
-            // AS descriptors are not an image or buffer, so their info goes in an extension
-            // struct chained onto the write (and the count must be set explicitly).
-            let mut as_info = vk::WriteDescriptorSetAccelerationStructureKHR::default()
-                .acceleration_structures(&tlases);
-            let writes = [
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                    .descriptor_count(1)
-                    .push_next(&mut as_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&image_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(2)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&mesh_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(3)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&material_info),
-            ];
-            // SAFETY: the set is not in use by the GPU (see doc comment); the TLAS, view and
-            // buffers are valid and outlive every use of the set (the renderer rewrites the
-            // sets whenever it replaces one of them).
-            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
-        }
+        let whole = |buffer| {
+            [vk::DescriptorBufferInfo::default()
+                .buffer(buffer)
+                .offset(0)
+                .range(vk::WHOLE_SIZE)]
+        };
+        let mesh_info = whole(res.mesh_infos);
+        let material_info = whole(res.materials);
+        let instance_info = whole(bindings.instance_data);
+        let tlases = [bindings.tlas];
+        // AS descriptors are not an image or buffer, so their info goes in an extension
+        // struct chained onto the write (and the count must be set explicitly).
+        let mut as_info = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+            .acceleration_structures(&tlases);
+        let storage = |binding, info| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(binding)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(info)
+        };
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                .descriptor_count(1)
+                .push_next(&mut as_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&image_info),
+            storage(2, &mesh_info),
+            storage(3, &material_info),
+            storage(4, &instance_info),
+        ];
+        // SAFETY: the set is not in use by the GPU (see doc comment); the TLAS, view and
+        // buffers are valid and outlive every use of the set (the renderer rewrites the
+        // set whenever it replaces one of them).
+        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
     }
 
     /// Record the dispatch: one invocation per pixel of `extent`, using frame `frame`'s set.
