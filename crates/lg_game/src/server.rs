@@ -18,6 +18,9 @@
 //! 6. Combat, after movement: weapons fire with the input just simulated, lag-compensated
 //!    hitscan, rockets, damage, deaths, knockback. Kill feed / spawns go out on the
 //!    reliable channel; hit markers and explosions ride in the snapshots.
+//! 6b. Pickups ([`crate::pickups`]): alive players touching available items take them
+//!    (lowest id wins a tie); the availability bitset and pickup events ride in the
+//!    snapshots.
 //! 7. One snapshot per client (it differs per client: own state + delta baseline).
 //! 8. `transport.flush(now)`: put everything queued this tick on the wire *now*, not a
 //!    tick later.
@@ -31,6 +34,7 @@ use lg_net::replication::{self, ReliableMessage, ServerReplication};
 use lg_net::transport::{Channel, ClientId, SendTicket, Server, ServerEvent};
 
 use crate::combat::{Combat, CombatOutbox, CombatStats};
+use crate::pickups::{PickupTaken, ServerPickups};
 use crate::spawn::spawn_point;
 use crate::{TICK_RATE_HZ, move_config};
 
@@ -81,6 +85,9 @@ pub struct GameServer {
     /// Input messages that failed to decode (garbage, or a different game version).
     bad_inputs: u64,
     combat: Combat,
+    pickups: ServerPickups,
+    /// Items taken on the last tick (tests, logs).
+    last_pickups: Vec<PickupTaken>,
 }
 
 /// Replication identifies players by `u32`; the transport by slot number. We simply use
@@ -111,6 +118,8 @@ impl GameServer {
             books: BTreeMap::new(),
             bad_inputs: 0,
             combat: Combat::new(move_cfg, TICK_RATE_HZ),
+            pickups: ServerPickups::default(),
+            last_pickups: Vec::new(),
         }
     }
 
@@ -172,6 +181,30 @@ impl GameServer {
         let tick = self.replication.tick(&self.world);
         self.combat
             .after_tick(tick, &mut self.replication, &self.world, &mut out);
+        // 6b. Pickups, with everyone's position after this tick's movement.
+        let players: Vec<(u32, lg_math::Vec3, bool)> = self
+            .replication
+            .client_ids()
+            .filter_map(|id| {
+                let s = self.replication.state(id)?;
+                Some((id, s.position, s.crouched))
+            })
+            .collect();
+        self.last_pickups = self.pickups.tick(
+            tick,
+            &players,
+            &self.move_cfg,
+            &mut self.combat,
+            &mut self.replication,
+        );
+        for t in &self.last_pickups {
+            log::info!(
+                "Player {} took item {} ({})",
+                t.player,
+                t.item,
+                t.kind.label()
+            );
+        }
         for msg in &out.reliable {
             self.log_reliable(msg);
             if let Err(e) = self.transport.send_to_all(Channel::Reliable, &msg.encode()) {
@@ -302,6 +335,35 @@ impl GameServer {
     /// [`crate::level_simulation`]). Clients must get the same ones from the same file.
     pub fn set_volumes(&mut self, volumes: lg_engine::GameplayVolumes) {
         self.replication.set_volumes(volumes);
+    }
+
+    /// Use the level's pickup items ([`crate::level_pickups`]). Clients must number the
+    /// items the same way: they build them from the same file.
+    pub fn set_pickups(&mut self, items: lg_engine::PickupItems) {
+        self.pickups = ServerPickups::new(items);
+        self.replication.set_items(self.pickups.states());
+    }
+
+    /// The weapons players spawn with (default: rifle only). Clients must use the same
+    /// (`NetSession::set_loadout`).
+    pub fn set_loadout(&mut self, loadout: lg_engine::combat::Loadout) {
+        self.combat.set_loadout(loadout);
+    }
+
+    #[must_use]
+    pub fn pickups(&self) -> &ServerPickups {
+        &self.pickups
+    }
+
+    /// Items taken during the last [`GameServer::tick`].
+    #[must_use]
+    pub fn last_pickups(&self) -> &[PickupTaken] {
+        &self.last_pickups
+    }
+
+    /// Mutable combat state (tests and tools: hurt a player, give armor).
+    pub fn combat_mut(&mut self) -> &mut Combat {
+        &mut self.combat
     }
 
     /// The newest simulated tick.

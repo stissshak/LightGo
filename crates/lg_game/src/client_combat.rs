@@ -10,6 +10,13 @@
 //! | own rocket's flight           | yes        | deterministic; replaced by the server's     |
 //! | damage, hits, deaths          | **never**  | only the server knows where everyone was    |
 //! | knockback                     | no         | needs the server's explosion: one correction|
+//! | item pickups                  | no         | contested: only the server knows who won    |
+//!
+//! Pickups that change the *weapon* state (ammo, weapons) would make the predicted weapon
+//! state disagree with the server's from the pickup tick on. We know exactly what the
+//! server did (the `Pickup` event names the tick and the item; the grant is integer math),
+//! so before comparing we replay that grant on our predicted history at that tick
+//! ([`ClientCombat::on_snapshot`]): a pickup never counts as a misprediction.
 //!
 //! The weapon state is reconciled like movement: each snapshot carries the server's
 //! [`WeaponState`] after the snapshot tick; we keep our own predicted state per tick, and
@@ -20,7 +27,7 @@ use std::time::Instant;
 
 use lg_core::Tick;
 use lg_engine::combat::{
-    FireMode, MAX_HEALTH, Projectile, Shot, WEAPONS, WeaponState, hitboxes, raycast_world,
+    FireMode, Loadout, MAX_HEALTH, Projectile, Shot, WEAPONS, WeaponState, hitboxes, raycast_world,
     shot_direction, step_projectile, view_direction, weapon_step,
 };
 use lg_engine::{AabbWorld, MoveConfig, MoveState, PlayerInput};
@@ -72,6 +79,9 @@ pub enum GameSound {
     Hurt { damage: u8 },
     /// We came back to life.
     Respawned,
+    /// An item was taken at `position`; `own`: by us (play it loud, 2D), otherwise by
+    /// someone else (positional, quieter). From the server's event: not predicted.
+    Pickup { position: Vec3, own: bool },
 }
 
 /// A line to draw for a hitscan shot.
@@ -138,6 +148,12 @@ pub struct ClientCombat {
     stats: ClientCombatStats,
     /// Sounds for the client to play (see [`GameSound`]).
     sounds: Vec<GameSound>,
+    /// Weapons we respawn with (must match the server's).
+    loadout: Loadout,
+    /// The level's pickup items (same numbering as the server's).
+    items: lg_engine::PickupItems,
+    /// Pickup events seen (tests): (tick, item, player).
+    pickups_seen: Vec<(Tick, u8, u32)>,
 }
 
 impl ClientCombat {
@@ -161,6 +177,54 @@ impl ClientCombat {
             pending_remote_shots: VecDeque::new(),
             stats: ClientCombatStats::default(),
             sounds: Vec::new(),
+            loadout: Loadout::default(),
+            items: lg_engine::PickupItems::default(),
+            pickups_seen: Vec::new(),
+        }
+    }
+
+    /// The weapons we respawn with: must equal the server's (`GameServer::set_loadout`).
+    pub fn set_loadout(&mut self, loadout: Loadout) {
+        self.loadout = loadout;
+    }
+
+    /// The level's pickup items, built from the same file as the server's.
+    pub fn set_pickups(&mut self, items: lg_engine::PickupItems) {
+        self.items = items;
+    }
+
+    #[must_use]
+    pub fn pickup_items(&self) -> &lg_engine::PickupItems {
+        &self.items
+    }
+
+    /// Every pickup event received: (server tick, item, player). Tests and logs.
+    #[must_use]
+    pub fn pickups_seen(&self) -> &[(Tick, u8, u32)] {
+        &self.pickups_seen
+    }
+
+    /// Replay a server-side weapon/ammo grant on our predicted weapon history: apply it
+    /// to the predicted state at `tick` (the server applies it after that tick's weapon
+    /// step, exactly where our ring entry for `tick` is), then re-step the later entries.
+    /// If `tick` is no longer in the ring the server state we rebase on already has it.
+    fn replay_grant(&mut self, tick: Tick, kind: &lg_engine::PickupKind) {
+        let Some(i) = self.ring.iter().position(|e| e.tick == tick) else {
+            return;
+        };
+        let mut v = lg_engine::pickup::Vitals {
+            health: 0,
+            armor: 0,
+            weapon: self.ring[i].state,
+        };
+        if !lg_engine::pickup::apply_pickup(kind, &mut v) {
+            return;
+        }
+        self.ring[i].state = v.weapon;
+        for j in i + 1..self.ring.len() {
+            let e = self.ring[j];
+            let (next, _) = self.step(&self.ring[j - 1].state, e.tick, &e.input);
+            self.ring[j].state = next;
         }
     }
 
@@ -222,7 +286,7 @@ impl ClientCombat {
     ) -> (WeaponState, Option<Shot>) {
         match self.own.and_then(|o| o.respawn_tick) {
             Some(r) if tick < r => (*prev, None),
-            Some(r) if tick == r => weapon_step(&WeaponState::spawn(), input, true),
+            Some(r) if tick == r => weapon_step(&WeaponState::spawn_with(&self.loadout), input, true),
             _ => weapon_step(prev, input, true),
         }
     }
@@ -249,6 +313,26 @@ impl ClientCombat {
                     self.sound(GameSound::Respawned);
                 }
                 _ => {}
+            }
+            // Our own ammo/weapon pickups: replay them on the prediction first (see the
+            // module docs), so they don't count as mispredictions.
+            let since = self.last_event_tick;
+            let grants: Vec<(Tick, lg_engine::PickupKind)> = snap
+                .events
+                .iter()
+                .filter(|e| since.is_none_or(|t| e.tick > t))
+                .filter_map(|e| match e.kind {
+                    GameEventKind::Pickup { item, player } if Some(player) == self.me => self
+                        .items
+                        .items
+                        .get(usize::from(item))
+                        .filter(|it| lg_engine::pickup::affects_weapons(&it.kind))
+                        .map(|it| (e.tick, it.kind)),
+                    _ => None,
+                })
+                .collect();
+            for (tick, kind) in grants {
+                self.replay_grant(tick, &kind);
             }
             // Weapon reconciliation (see the module docs).
             let s = snap.last_processed_input;
@@ -322,6 +406,22 @@ impl ClientCombat {
                     let position = quant::dequantize_pos(pos);
                     self.sound(GameSound::Explosion { position });
                     self.explosions.push_back((now, position, weapon));
+                }
+                GameEventKind::Pickup { item, player } => {
+                    self.pickups_seen.push((e.tick, item, player));
+                    if self.pickups_seen.len() > 256 {
+                        self.pickups_seen.remove(0);
+                    }
+                    let own = Some(player) == self.me;
+                    if let Some(it) = self.items.items.get(usize::from(item)) {
+                        if own {
+                            log::info!("Picked up {}", it.kind.label());
+                        }
+                        self.sound(GameSound::Pickup {
+                            position: it.position,
+                            own,
+                        });
+                    }
                 }
             }
         }
@@ -622,6 +722,9 @@ impl ClientCombat {
             weapon_name: def.name,
             ammo: ws.current_ammo(),
             magazine: def.magazine,
+            reserve: ws.current_reserve(),
+            armor: own.armor,
+            owned_weapons: ws.owned,
             reloading: ws.reload_left > 0,
             reload_progress: if ws.reload_left > 0 {
                 1.0 - f32::from(ws.reload_left) / f32::from(def.reload_ticks.max(1))

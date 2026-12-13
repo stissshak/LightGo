@@ -29,8 +29,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lg_core::Tick;
 use lg_engine::combat::{
-    FireMode, Hitboxes, ImpactKind, MAX_HEALTH, Projectile, RESPAWN_TICKS, WEAPONS, WeaponState,
-    hitboxes, raycast_world, shot_direction, splash_factor, step_projectile, weapon_step,
+    FireMode, Hitboxes, ImpactKind, Loadout, MAX_HEALTH, Projectile, RESPAWN_TICKS, WEAPONS,
+    WeaponState, absorb_damage, hitboxes, raycast_world, shot_direction, splash_factor, step_projectile, weapon_step,
 };
 use lg_engine::{AabbWorld, MoveConfig, MoveState};
 use lg_math::Vec3;
@@ -49,7 +49,10 @@ const MAX_KNOCKBACK_SPEED: f32 = 30.0;
 /// One player's fighting state on the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fighter {
+    /// 0..=200 (above 100: overheal, decaying 1/s).
     pub health: u8,
+    /// 0..=100, absorbs 2/3 of damage. 0 on every spawn.
+    pub armor: u8,
     /// `Some(t)`: dead, respawns at the start of tick `t`.
     pub respawn_tick: Option<Tick>,
     pub weapon: WeaponState,
@@ -63,6 +66,7 @@ impl Default for Fighter {
     fn default() -> Self {
         Self {
             health: MAX_HEALTH,
+            armor: 0,
             respawn_tick: None,
             weapon: WeaponState::spawn(),
             kills: 0,
@@ -78,9 +82,19 @@ impl Fighter {
         self.respawn_tick.is_none()
     }
 
+    /// A fresh fighter with `loadout`'s weapons.
+    #[must_use]
+    pub fn spawn(loadout: &Loadout) -> Self {
+        Self {
+            weapon: WeaponState::spawn_with(loadout),
+            ..Self::default()
+        }
+    }
+
     fn own(&self) -> OwnCombat {
         OwnCombat {
             health: self.health,
+            armor: self.armor,
             respawn_tick: self.respawn_tick,
             weapon: self.weapon,
             kills: self.kills,
@@ -138,7 +152,9 @@ pub struct Combat {
     history: LagCompensation,
     cfg: MoveConfig,
     dt: f32,
+    tick_hz: u32,
     stats: CombatStats,
+    loadout: Loadout,
 }
 
 fn to_damage(x: f32) -> u8 {
@@ -156,14 +172,62 @@ impl Combat {
             history: LagCompensation::new(),
             cfg,
             dt: 1.0 / tick_hz.max(1) as f32,
+            tick_hz: tick_hz.max(1),
             stats: CombatStats::default(),
+            loadout: Loadout::default(),
         }
+    }
+
+    /// The weapons players (re)spawn with. Clients must use the same loadout
+    /// (`NetSession::set_loadout`), or their respawn-tick weapon prediction is corrected.
+    pub fn set_loadout(&mut self, loadout: Loadout) {
+        self.loadout = loadout;
+    }
+
+    #[must_use]
+    pub fn loadout(&self) -> Loadout {
+        self.loadout
+    }
+
+    /// Apply a pickup to player `id` if it is alive and the item would do something
+    /// (see `lg_engine::pickup::apply_pickup`). Publishes the new state for snapshots.
+    /// Returns whether the item was taken.
+    pub fn apply_pickup(
+        &mut self,
+        id: u32,
+        kind: &lg_engine::PickupKind,
+        rep: &mut ServerReplication,
+    ) -> bool {
+        let Some(f) = self.fighters.get_mut(&id) else {
+            return false;
+        };
+        if !f.alive() {
+            return false;
+        }
+        let mut v = lg_engine::pickup::Vitals {
+            health: f.health,
+            armor: f.armor,
+            weapon: f.weapon,
+        };
+        if !lg_engine::pickup::apply_pickup(kind, &mut v) {
+            return false;
+        }
+        f.health = v.health;
+        f.armor = v.armor;
+        f.weapon = v.weapon;
+        rep.set_combat(id, f.own(), f.public());
+        true
+    }
+
+    /// Mutable access for tests and tools (e.g. to hurt a player before a health pack).
+    pub fn fighter_mut(&mut self, id: u32) -> Option<&mut Fighter> {
+        self.fighters.get_mut(&id)
     }
 
     /// A new player joins, alive with full health. Publishes the state right away so the
     /// very first snapshot carries it.
     pub fn add_player(&mut self, id: u32, rep: &mut ServerReplication) {
-        let f = Fighter::default();
+        let f = Fighter::spawn(&self.loadout);
         rep.set_combat(id, f.own(), f.public());
         self.fighters.insert(id, f);
     }
@@ -223,7 +287,7 @@ impl Combat {
                     kills: f.kills,
                     deaths: f.deaths,
                     fire_seq: f.fire_seq,
-                    ..Fighter::default()
+                    ..Fighter::spawn(&self.loadout)
                 };
                 rep.set_combat(id, f.own(), f.public());
             }
@@ -387,7 +451,10 @@ impl Combat {
             }
         }
 
-        // 6. Publish for snapshots.
+        // 6. Overheal decays (1 point per second above 100), then publish for snapshots.
+        for f in self.fighters.values_mut() {
+            f.health = lg_engine::pickup::decay_overheal(f.health, tick, self.tick_hz);
+        }
         for (&id, f) in &self.fighters {
             rep.set_combat(id, f.own(), f.public());
         }
@@ -491,8 +558,11 @@ impl Combat {
             return; // already killed earlier this tick: no double kills
         }
         self.stats.damage_events += 1;
-        self.stats.damage_total += u64::from(d.amount.min(victim.health));
-        victim.health = victim.health.saturating_sub(d.amount);
+        // Armor first (it absorbs 2/3 of the hit while it lasts), the rest to health.
+        let (to_health, to_armor) = absorb_damage(d.amount, victim.armor);
+        victim.armor -= to_armor;
+        self.stats.damage_total += u64::from(to_health.min(victim.health));
+        victim.health = victim.health.saturating_sub(to_health);
         let killed = victim.health == 0;
         if killed {
             victim.respawn_tick = Some(Tick(tick.0 + RESPAWN_TICKS));

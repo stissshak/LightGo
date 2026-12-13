@@ -12,7 +12,9 @@
 //!   the online client both call, so they agree by construction.
 
 use lg_ecs::World;
-use lg_engine::{AabbWorld, GameplayVolumes, collision_boxes, reflect::register_world_types};
+use lg_engine::{
+    AabbWorld, GameplayVolumes, PickupItems, collision_boxes, reflect::register_world_types,
+};
 use lg_math::Transform;
 
 use crate::level::{LoadedLevel, collision_from_scene, spawn_level};
@@ -81,4 +83,20 @@ pub fn level_simulation(level: &LoadedLevel) -> anyhow::Result<(AabbWorld, Gamep
         );
     }
     Ok((collision, volumes))
+}
+
+/// The pickup items of a level (see `lg_engine::pickup`), numbered in entity order. The
+/// server and the online client both call this with the same file, so item `i` is the
+/// same item everywhere (only indices go over the wire). glTF levels have none.
+///
+/// # Errors
+/// If a scene level fails to spawn.
+pub fn level_pickups(level: &LoadedLevel) -> anyhow::Result<PickupItems> {
+    if !level.is_scene_file() {
+        return Ok(PickupItems::default());
+    }
+    let mut world = World::new();
+    register_world_types(&mut world);
+    spawn_level(&mut world, level)?;
+    Ok(PickupItems::from_world(&world, crate::TICK_RATE_HZ))
 }
