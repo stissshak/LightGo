@@ -106,6 +106,10 @@ pub struct TriangleMesh<'a> {
     /// `u32` indices, three per triangle. Same usage flags as `vertices`.
     pub indices: &'a Buffer,
     pub index_count: u32,
+    /// `true`: every triangle is solid, rays accept a hit right away (fast path).
+    /// `false`: the material is alpha tested; ray queries report each hit as a
+    /// *candidate* the shader confirms or rejects (holes in leaves, fences).
+    pub opaque: bool,
 }
 
 /// Build a BLAS for one triangle mesh. Blocks until the GPU has finished building.
@@ -141,8 +145,13 @@ pub fn build_blas(
         .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
         .geometry(vk::AccelerationStructureGeometryDataKHR { triangles })
         // OPAQUE: no any-hit/alpha test for these triangles, so the hardware can accept a
-        // hit immediately. Much faster; alpha-tested foliage would clear this flag.
-        .flags(vk::GeometryFlagsKHR::OPAQUE)];
+        // hit immediately. Much faster. Alpha-tested (MASK) materials clear it: their
+        // hits come back to the shader as candidates to alpha test (rt_scene.comp).
+        .flags(if mesh.opaque {
+            vk::GeometryFlagsKHR::OPAQUE
+        } else {
+            vk::GeometryFlagsKHR::empty()
+        })];
 
     let mut build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
         .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)

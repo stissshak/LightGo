@@ -44,6 +44,7 @@ const GROUP_SIZE: u32 = 8;
 /// | 64     | inv_proj  |
 /// | 128    | render_size (uvec2: the traced rectangle, top-left of the image) |
 /// | 136    | time      |
+/// | 140    | pixel_spread (radians one pixel spans: the ray cone spread, see `pbr.rs`) |
 ///
 /// Lighting (sun, lights, sky, exposure) used to live here too; it moved into the
 /// lighting buffer (binding 5, see `lights.rs`), which has room for hundreds of lights.
@@ -55,11 +56,14 @@ pub struct TracePushConstants {
     /// of the window (the editor viewport), so we trace only the pixels that are shown.
     pub render_size: [u32; 2],
     pub time: f32,
+    /// Angle in radians one pixel spans (`pbr::pixel_spread_angle`): how fast a primary
+    /// ray's cone widens, for texture LOD.
+    pub pixel_spread: f32,
 }
 
 impl TracePushConstants {
-    /// Size in bytes: two 4x4 float matrices, a uvec2 and a float.
-    const SIZE: u32 = 2 * 64 + 2 * 4 + 4;
+    /// Size in bytes: two 4x4 float matrices, a uvec2 and two floats.
+    const SIZE: u32 = 2 * 64 + 2 * 4 + 2 * 4;
 
     /// Serialize in the shader's layout. Built field by field rather than by casting the
     /// struct to bytes, so no `unsafe` (and no padding surprises) are involved.
@@ -71,6 +75,7 @@ impl TracePushConstants {
             .flat_map(|f| f.to_ne_bytes())
             .chain(self.render_size.iter().flat_map(|u| u.to_ne_bytes()))
             .chain(self.time.to_ne_bytes())
+            .chain(self.pixel_spread.to_ne_bytes())
             .collect()
     }
 }
@@ -79,10 +84,9 @@ impl TracePushConstants {
 /// swapchain size -> new output image; new scene or new dynamic mesh -> new tables).
 pub struct TraceResources {
     pub image_view: vk::ImageView,
-    /// Mesh-info table (storage buffer, binding 2).
+    /// Mesh-info table (storage buffer, binding 2). Materials are reached through it by
+    /// address, textures through set 1 (`textures.rs`).
     pub mesh_infos: vk::Buffer,
-    /// Material table (storage buffer, binding 3).
-    pub materials: vk::Buffer,
 }
 
 /// What only one frame's descriptor set points at.
@@ -107,8 +111,14 @@ pub struct TracePass {
 }
 
 impl TracePass {
-    pub fn new(device: &Device, frames_in_flight: usize) -> Result<Self> {
-        // Vulkan only guarantees 128 bytes of push constants; our block is 140. Every GPU
+    /// `texture_layout`: the bindless texture array's set layout, bound as set 1 (one set
+    /// for all frames, see `textures.rs`).
+    pub fn new(
+        device: &Device,
+        frames_in_flight: usize,
+        texture_layout: vk::DescriptorSetLayout,
+    ) -> Result<Self> {
+        // Vulkan only guarantees 128 bytes of push constants; our block is 144. Every GPU
         // with hardware ray tracing offers at least 256, but check instead of assuming.
         anyhow::ensure!(
             device.limits.max_push_constants_size >= TracePushConstants::SIZE,
@@ -140,15 +150,11 @@ impl TracePass {
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            // Bindings 2 and 3: the mesh-info and material tables (read-only storage
-            // buffers: large, std430 layout, indexed with a run-time index).
+            // Binding 2: the mesh-info table (read-only storage buffer: std430 layout,
+            // indexed with a run-time index). Binding 3 used to be the material table;
+            // materials are now reached by address from the mesh info.
             vk::DescriptorSetLayoutBinding::default()
                 .binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(3)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
@@ -180,7 +186,8 @@ impl TracePass {
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
                 .offset(0)
                 .size(TracePushConstants::SIZE)];
-            let set_layouts = [this.set_layout];
+            // Set 0: per frame (this pass's own sets); set 1: the texture array.
+            let set_layouts = [this.set_layout, texture_layout];
             this.pipeline_layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&set_layouts)
@@ -216,7 +223,7 @@ impl TracePass {
                 .descriptor_count(count),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(4 * count),
+                .descriptor_count(3 * count),
         ];
         let layouts = vec![this.set_layout; frames_in_flight];
         // SAFETY: valid device and create infos; the pool is sized for exactly these sets.
@@ -254,7 +261,6 @@ impl TracePass {
                 .range(vk::WHOLE_SIZE)]
         };
         let mesh_info = whole(res.mesh_infos);
-        let material_info = whole(res.materials);
         let instance_info = whole(bindings.instance_data);
         let lights_info = whole(bindings.lights);
         let tlases = [bindings.tlas];
@@ -282,7 +288,6 @@ impl TracePass {
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .image_info(&image_info),
             storage(2, &mesh_info),
-            storage(3, &material_info),
             storage(4, &instance_info),
             storage(5, &lights_info),
         ];
@@ -298,6 +303,7 @@ impl TracePass {
         &self,
         cmd: vk::CommandBuffer,
         frame: usize,
+        textures: vk::DescriptorSet,
         push: &TracePushConstants,
         extent: vk::Extent2D,
     ) {
@@ -312,7 +318,7 @@ impl TracePass {
                 vk::PipelineBindPoint::COMPUTE,
                 self.pipeline_layout,
                 0,
-                &[self.sets[frame]],
+                &[self.sets[frame], textures],
                 &[],
             );
             self.device.cmd_push_constants(
@@ -360,6 +366,7 @@ mod tests {
             inv_proj: Mat4::from_scale(lg_math::Vec3::splat(2.0)),
             render_size: [640, 360],
             time: 1.5,
+            pixel_spread: 0.25,
         };
         let bytes = push.to_bytes();
         assert_eq!(bytes.len(), TracePushConstants::SIZE as usize);
@@ -371,5 +378,6 @@ mod tests {
             |offset: usize| u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap());
         assert_eq!((u32_at(128), u32_at(132)), (640, 360)); // render_size
         assert_eq!(float_at(136), 1.5); // time
+        assert_eq!(float_at(140), 0.25); // pixel_spread
     }
 }

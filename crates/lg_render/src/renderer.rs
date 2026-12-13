@@ -46,6 +46,7 @@ use crate::overlay::Overlay;
 use crate::overlay_pass::OverlayPass;
 use crate::scene::{GpuMesh, GpuScene, ShadingTables};
 use crate::screenshot;
+use crate::textures::{FIRST_FREE_SLOT, TextureArray};
 use crate::trace_pass::{
     FrameBindings, STORAGE_FORMAT, TracePass, TracePushConstants, TraceResources,
 };
@@ -220,6 +221,8 @@ pub struct Renderer {
     /// Meshes registered with [`Renderer::add_mesh`]. After `scene`: neither references
     /// the other, but both must outlive the TLASes and tables above.
     dynamic: DynamicMeshes,
+    /// Every material texture, bindless (descriptor set 1 of the trace pass).
+    textures: TextureArray,
     /// This frame's TLAS instances and instance data, rebuilt every frame. Kept here only
     /// to reuse the allocations.
     instance_list: Vec<vk::AccelerationStructureInstanceKHR>,
@@ -278,7 +281,8 @@ impl Renderer {
         let frame_lights = (0..FRAMES_IN_FLIGHT)
             .map(|i| FrameLights::new(&device, &allocator, i))
             .collect::<Result<Vec<_>>>()?;
-        let trace_pass = TracePass::new(&device, FRAMES_IN_FLIGHT)?;
+        let textures = TextureArray::new(&instance, &device, &allocator)?;
+        let trace_pass = TracePass::new(&device, FRAMES_IN_FLIGHT, textures.set_layout)?;
         let gpu_timer = GpuTimer::new(&device, &instance.instance, FRAMES_IN_FLIGHT)?;
         // Built for the usual swapchain format; `recreate_swapchain` rebuilds its pipeline
         // if the surface gives us another one.
@@ -311,6 +315,7 @@ impl Renderer {
             tables,
             scene,
             dynamic,
+            textures,
             instance_list: Vec::new(),
             instance_data: Vec::new(),
             frames,
@@ -425,10 +430,14 @@ impl Renderer {
                 inst.transform.to_matrix(),
                 inst.mesh,
             ));
-            self.scene.instance_data.push(
-                inst.color_override
-                    .map_or(GpuInstanceData::UNTINTED, GpuInstanceData::with_override),
-            );
+            self.scene
+                .instance_data
+                .push(GpuInstanceData::with_overrides(
+                    inst.color_override,
+                    inst.roughness,
+                    inst.metallic,
+                    inst.emissive,
+                ));
         }
         Ok(())
     }
@@ -481,19 +490,57 @@ impl Renderer {
     /// Fails if a GPU allocation or acceleration structure build fails, or if the scene is
     /// malformed (a node pointing at a missing mesh).
     pub fn load_scene(&mut self, scene: &SceneAsset) -> Result<()> {
-        // The old scene's buffers and BLASes (and the descriptor sets pointing at them)
-        // may be in use by frames in flight. Loading is rare: just wait for the GPU.
+        // The old scene's buffers, BLASes and textures (and the descriptor sets pointing
+        // at them) may be in use by frames in flight. Loading is rare: wait for the GPU.
         // SAFETY: valid device; no other thread uses it.
         unsafe { self.device.device.device_wait_idle() }?;
-        let gpu = GpuScene::upload(&self.device, &self.allocator, scene)?;
+        // Drop the old scene *first*, and point the tables at an empty scene, so a
+        // failure half way leaves a consistent (empty) state, never materials pointing at
+        // freed textures. Safe: the device is idle.
+        self.scene = GpuScene::empty();
+        self.textures.free_from(FIRST_FREE_SLOT);
+        self.tables =
+            ShadingTables::new(&self.device, &self.allocator, &self.scene, &self.dynamic)?;
+        self.write_descriptor_sets();
+        let gpu = GpuScene::upload(&self.device, &self.allocator, &mut self.textures, scene)?;
         let tables = ShadingTables::new(&self.device, &self.allocator, &gpu, &self.dynamic)?;
-        // Dropping the old scene and tables is safe: the device is idle and nothing
-        // references them once the descriptor sets are rewritten below (TLASes are rebuilt
-        // every frame, and grow by themselves in `render_frame` if the scene is bigger).
+        // TLASes are rebuilt every frame, and grow by themselves in `render_frame` if the
+        // scene is bigger.
         self.tables = tables;
         self.scene = gpu;
         self.write_descriptor_sets();
         Ok(())
+    }
+
+    /// Add the meshes (with their materials and textures) of another glTF file, a *mesh
+    /// library*, to the loaded scene, without replacing anything. Returns the new meshes'
+    /// index range: use those indices in [`LevelInstance::mesh`]. The file's nodes are
+    /// ignored (the app places the meshes).
+    ///
+    /// Blocks while the images are decoded and everything is uploaded (and waits for the
+    /// GPU to go idle first, because the mesh table is replaced). Fine for an editor
+    /// "import" button; not something to do every frame.
+    ///
+    /// # Errors
+    /// If a GPU allocation or BLAS build fails (meshes uploaded before the failure stay).
+    pub fn append_library(&mut self, library: &SceneAsset) -> Result<std::ops::Range<u32>> {
+        // SAFETY: valid device; no other thread uses it.
+        unsafe { self.device.device.device_wait_idle() }?;
+        let table_len = self.scene.mesh_infos.len() + library.meshes.len() + self.dynamic.len();
+        anyhow::ensure!(table_len < (1 << 24), "too many meshes for a TLAS");
+        let result = self.scene.append(
+            &self.device,
+            &self.allocator,
+            &mut self.textures,
+            library,
+            "mesh library",
+        );
+        // Rebuild the tables even on failure: some meshes may have been added.
+        self.tables =
+            ShadingTables::new(&self.device, &self.allocator, &self.scene, &self.dynamic)?;
+        self.write_descriptor_sets();
+        let range = result?;
+        Ok(u32::try_from(range.start)?..u32::try_from(range.end)?)
     }
 
     /// Register a mesh that can then be drawn any number of times per frame, anywhere,
@@ -516,9 +563,11 @@ impl Renderer {
         // The shader reads the custom index as a 24-bit mesh table index.
         let table_len = self.scene.mesh_infos.len() + self.dynamic.len() + 1;
         anyhow::ensure!(table_len < (1 << 24), "too many meshes for a TLAS");
-        let gpu = GpuMesh::upload(&self.device, &self.allocator, mesh)
+        let gpu = GpuMesh::upload(&self.device, &self.allocator, mesh, true)
             .with_context(|| format!("failed to upload dynamic mesh '{}'", mesh.name))?;
-        let handle = self.dynamic.push(gpu, material)?;
+        let handle = self
+            .dynamic
+            .push(&self.device, &self.allocator, gpu, material)?;
         self.tables =
             ShadingTables::new(&self.device, &self.allocator, &self.scene, &self.dynamic)?;
         self.write_descriptor_sets();
@@ -727,7 +776,8 @@ impl Renderer {
         if let Some(timer) = &mut self.gpu_timer {
             timer.record_start(cmd, self.frame_index);
         }
-        self.trace_pass.record(cmd, self.frame_index, &push, traced);
+        self.trace_pass
+            .record(cmd, self.frame_index, self.textures.set, &push, traced);
         if let Some(timer) = &mut self.gpu_timer {
             timer.record_end(cmd, self.frame_index);
         }
@@ -973,7 +1023,6 @@ impl Renderer {
             &TraceResources {
                 image_view: image.view,
                 mesh_infos: self.tables.mesh_infos.buffer,
-                materials: self.tables.materials.buffer,
             },
             FrameBindings {
                 tlas: instances.tlas.accel.handle,
@@ -1043,6 +1092,7 @@ fn frame_push_constants(extent: vk::Extent2D, params: &FrameParams) -> TracePush
         inv_proj: proj.inverse(),
         render_size: [extent.width, extent.height],
         time: params.time,
+        pixel_spread: crate::pbr::pixel_spread_angle(params.fov_y, extent.height),
     }
 }
 
@@ -1079,9 +1129,31 @@ pub struct LevelInstance {
     pub mesh: u32,
     /// Local -> world placement (non-uniform scale is fine).
     pub transform: Transform,
-    /// Replace the mesh material's base color (linear RGB; alpha ignored). `None` = the
-    /// material's own color.
+    /// Replace the mesh material's base color factor (linear RGB; alpha = how much: 1
+    /// replaces it, 0 keeps the material's). The base color texture still applies.
+    /// `None` = the material's own color.
     pub color_override: Option<Vec4>,
+    /// Replace the material's roughness (0..1, after its texture). `None` = keep.
+    pub roughness: Option<f32>,
+    /// Replace the material's metalness (0..1). `None` = keep.
+    pub metallic: Option<f32>,
+    /// Replace the material's emission (linear RGB, may exceed 1). `None` = keep.
+    pub emissive: Option<lg_math::Vec3>,
+}
+
+impl LevelInstance {
+    /// `mesh` at `transform`, with the material as it is.
+    #[must_use]
+    pub fn new(mesh: u32, transform: Transform) -> Self {
+        Self {
+            mesh,
+            transform,
+            color_override: None,
+            roughness: None,
+            metallic: None,
+            emissive: None,
+        }
+    }
 }
 
 /// A captured frame, encoded as PNG (see [`Renderer::request_screenshot_png`]).

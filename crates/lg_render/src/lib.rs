@@ -27,9 +27,11 @@ mod gpu_timer;
 mod lights;
 mod overlay;
 mod overlay_pass;
+pub mod pbr;
 mod renderer;
 mod scene;
 mod screenshot;
+mod textures;
 mod trace_pass;
 mod vulkan;
 
@@ -40,4 +42,5 @@ pub use renderer::{
     FrameParams, LevelInstance, PresentModePreference, Renderer, RendererOptions, Screenshot,
     Viewport, WaitStats,
 };
+pub use textures::mip_count;
 pub use vulkan::device::NoSuitableGpuError;

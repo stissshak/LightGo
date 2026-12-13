@@ -191,6 +191,11 @@ pub struct Environment {
     /// stop, +1 EV, brighter; 0 = black).
     #[reflect(range(0.0, 1000.0))]
     pub exposure: f32,
+    /// Shadow rays per light per pixel for soft shadows (1..8): more = smoother
+    /// penumbras, each one costs one ray. Lights with zero size and lights that barely
+    /// reach a pixel always use 1. Rendering only (a quality/speed trade-off of the look).
+    #[reflect(range(1, 8))]
+    pub shadow_samples: u32,
 }
 
 impl Default for Environment {
@@ -204,6 +209,7 @@ impl Default for Environment {
             ambient_ground_color: Vec3::new(0.14, 0.13, 0.11),
             ambient_intensity: 1.0,
             exposure: 0.6,
+            shadow_samples: 4,
         }
     }
 }

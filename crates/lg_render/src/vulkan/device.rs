@@ -68,6 +68,10 @@ pub struct Device {
     pub min_scratch_alignment: u64,
     /// General hardware limits (max push constant size, max image size, ...).
     pub limits: vk::PhysicalDeviceLimits,
+    /// How many sampled images one "update after bind" descriptor set may hold, and one
+    /// shader stage may access (the smaller of the two limits): the most textures the
+    /// bindless texture array can have (see `textures.rs`).
+    pub max_bindless_textures: u32,
 }
 
 impl Device {
@@ -96,7 +100,20 @@ impl Device {
         // it here. They are grouped in structs chained through `p_next`.
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
             // Raw GPU pointers to buffers; acceleration structures and RT shaders need them.
-            .buffer_device_address(true);
+            .buffer_device_address(true)
+            // "Descriptor indexing" (bindless textures, see textures.rs): an array of
+            // textures whose size is only known at run time...
+            .runtime_descriptor_array(true)
+            // ...indexed with a value that differs between neighboring pixels (each pixel
+            // may hit a different material: `nonuniformEXT` in the shader)...
+            .shader_sampled_image_array_non_uniform_indexing(true)
+            // ...where unused slots may stay empty...
+            .descriptor_binding_partially_bound(true)
+            // ...new slots may be written while frames using the set are in flight (a
+            // glTF imported at run time adds textures without stopping the GPU)...
+            .descriptor_binding_sampled_image_update_after_bind(true)
+            // ...and the set is allocated with just as many slots as we ask for.
+            .descriptor_binding_variable_descriptor_count(true);
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
             // Render without VkRenderPass/VkFramebuffer objects.
             .dynamic_rendering(true)
@@ -140,12 +157,18 @@ impl Device {
         // Extension properties (limits) are queried like features: chain a struct and let
         // the driver fill it in.
         let mut accel_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
-        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut accel_props);
+        let mut indexing_props = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut accel_props)
+            .push_next(&mut indexing_props);
         // SAFETY: valid physical device; the chained struct lives until after the call.
         unsafe { ash_instance.get_physical_device_properties2(physical, &mut props2) };
         let limits = props2.properties.limits;
         let min_scratch_alignment =
             u64::from(accel_props.min_acceleration_structure_scratch_offset_alignment);
+        let max_bindless_textures = indexing_props
+            .max_descriptor_set_update_after_bind_sampled_images
+            .min(indexing_props.max_per_stage_descriptor_update_after_bind_sampled_images);
 
         log::info!(
             "Logical device created on {name} (graphics family {}, present family {})",
@@ -162,6 +185,7 @@ impl Device {
             accel,
             min_scratch_alignment,
             limits,
+            max_bindless_textures,
         })
     }
 }
@@ -274,6 +298,23 @@ fn evaluate(
         (v13.dynamic_rendering, "dynamicRendering"),
         (v13.synchronization2, "synchronization2"),
         (v12.buffer_device_address, "bufferDeviceAddress"),
+        (v12.runtime_descriptor_array, "runtimeDescriptorArray"),
+        (
+            v12.shader_sampled_image_array_non_uniform_indexing,
+            "shaderSampledImageArrayNonUniformIndexing",
+        ),
+        (
+            v12.descriptor_binding_partially_bound,
+            "descriptorBindingPartiallyBound",
+        ),
+        (
+            v12.descriptor_binding_sampled_image_update_after_bind,
+            "descriptorBindingSampledImageUpdateAfterBind",
+        ),
+        (
+            v12.descriptor_binding_variable_descriptor_count,
+            "descriptorBindingVariableDescriptorCount",
+        ),
         (accel.acceleration_structure, "accelerationStructure"),
         (ray_query.ray_query, "rayQuery"),
         (rt_pipeline.ray_tracing_pipeline, "rayTracingPipeline"),

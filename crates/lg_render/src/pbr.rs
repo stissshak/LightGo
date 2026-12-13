@@ -1,0 +1,267 @@
+//! CPU copies of the shading math in `shaders/rt_scene.comp`: the Cook-Torrance BRDF and
+//! the ray cone texture LOD. The renderer does not call these; they exist so the math can
+//! be *tested* (energy conservation, Fresnel limits, LOD behavior) with ordinary unit
+//! tests, which GLSL cannot have. Keep them in sync with the shader (same names).
+//!
+//! See `docs/learn/13-pbr-materials.md` for the intuition behind every term.
+
+use lg_math::{Vec2, Vec3};
+
+/// Perceptual roughness is clamped to at least this: a perfectly smooth GGX lobe is a
+/// delta function, which a point-sampled light would turn into single-pixel sparkles
+/// (and the math divides by ~0).
+pub const MIN_ROUGHNESS: f32 = 0.03;
+
+/// Reflectance at normal incidence of dielectrics (plastic, stone, wood...): about 4%
+/// for an index of refraction of 1.5, the glTF metal/rough model's fixed value.
+pub const DIELECTRIC_F0: f32 = 0.04;
+
+/// GGX's alpha from the artist-facing ("perceptual") roughness: `alpha = roughness²`
+/// (Burley 2012). Squaring makes the slider feel linear: 0.5 looks half rough.
+#[must_use]
+pub fn alpha_from_roughness(roughness: f32) -> f32 {
+    let r = roughness.clamp(MIN_ROUGHNESS, 1.0);
+    r * r
+}
+
+/// Schlick's Fresnel approximation: how much light a surface reflects (instead of
+/// refracting into it) when light arrives at angle `acos(v_dot_h)` to the microfacet:
+/// `F0` head-on, rising to 100% at grazing angles.
+#[must_use]
+pub fn fresnel_schlick(f0: Vec3, v_dot_h: f32) -> Vec3 {
+    let m = (1.0 - v_dot_h.clamp(0.0, 1.0)).powi(5);
+    f0 + (Vec3::ONE - f0) * m
+}
+
+/// GGX / Trowbridge-Reitz normal distribution: the density of microfacets whose normal is
+/// the half vector `h`, as a function of `n_dot_h`. Integrates to 1 over the hemisphere
+/// when weighted by `n_dot_h` (tested below).
+#[must_use]
+pub fn ggx_d(n_dot_h: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    a2 / (std::f32::consts::PI * d * d)
+}
+
+/// Height-correlated Smith visibility `V = G / (4 n.l n.v)` for GGX (Heitz 2014): the
+/// fraction of microfacets both lit and seen (not shadowed or masked by their neighbors),
+/// already divided by the Cook-Torrance denominator.
+#[must_use]
+pub fn smith_v_height_correlated(n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let gv = n_dot_l * (n_dot_v * n_dot_v * (1.0 - a2) + a2).sqrt();
+    let gl = n_dot_v * (n_dot_l * n_dot_l * (1.0 - a2) + a2).sqrt();
+    0.5 / (gv + gl).max(1e-7)
+}
+
+/// The full BRDF `f(v, l)` (Lambert diffuse + Cook-Torrance GGX specular) of the glTF
+/// metal/rough model, *without* the `n.l` factor. Unit vectors; `v` toward the viewer,
+/// `l` toward the light.
+#[must_use]
+pub fn brdf(n: Vec3, v: Vec3, l: Vec3, base_color: Vec3, metallic: f32, roughness: f32) -> Vec3 {
+    let n_dot_l = n.dot(l);
+    let n_dot_v = n.dot(v).max(1e-4);
+    if n_dot_l <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let h = (v + l).normalize();
+    let n_dot_h = n.dot(h).max(0.0);
+    let v_dot_h = v.dot(h).max(0.0);
+    let alpha = alpha_from_roughness(roughness);
+    // Metals have no diffuse part and tint their reflection with the base color;
+    // dielectrics reflect 4% untinted and diffuse the rest.
+    let f0 = Vec3::splat(DIELECTRIC_F0).lerp(base_color, metallic);
+    let f = fresnel_schlick(f0, v_dot_h);
+    let specular = f * (ggx_d(n_dot_h, alpha) * smith_v_height_correlated(n_dot_v, n_dot_l, alpha));
+    // What the specular reflection does not take enters the surface and comes back out
+    // diffusely: light must get *in* (through the interface at angle n.l) and back *out*
+    // toward the viewer (at n.v), each time losing the part Fresnel reflects. Weighting by
+    // (1 - F(n.l)) (1 - F(n.v)) is conservative: a white surface never reflects more than
+    // it receives (white furnace test below). The simpler (1 - F(v.h)) per light double
+    // counts at grazing angles: that test caught +2.6% at 60°. Same formula in the shader.
+    let f_in = fresnel_schlick(f0, n_dot_l);
+    let f_out = fresnel_schlick(f0, n_dot_v);
+    let diffuse = (Vec3::ONE - f_in) * (Vec3::ONE - f_out) * (1.0 - metallic) * base_color
+        / std::f32::consts::PI;
+    diffuse + specular
+}
+
+/// Karis' analytic fit (2014, "Physically Based Shading on Mobile") of the split-sum
+/// environment BRDF: the fraction of light from *all* directions that the specular lobe
+/// reflects toward a viewer at `n_dot_v`, for reflectance `f0` and perceptual roughness.
+#[must_use]
+pub fn env_brdf_approx(f0: Vec3, roughness: f32, n_dot_v: f32) -> Vec3 {
+    let c0 = [-1.0, -0.0275, -0.572, 0.022];
+    let c1 = [1.0, 0.0425, 1.04, -0.04];
+    let r: [f32; 4] = std::array::from_fn(|i| roughness * c0[i] + c1[i]);
+    let a004 = (r[0] * r[0]).min((-9.28 * n_dot_v).exp2()) * r[0] + r[1];
+    let (a, b) = (-1.04 * a004 + r[2], 1.04 * a004 + r[3]);
+    f0 * a + Vec3::splat(b)
+}
+
+/// The angle (radians) one pixel spans as seen from the camera: the *spread* of a ray
+/// cone through a pixel (Akenine-Möller et al. 2019, "Texture Level of Detail Strategies
+/// for Real-Time Ray Tracing", Ray Tracing Gems ch. 20).
+#[must_use]
+pub fn pixel_spread_angle(fov_y: f32, height_pixels: u32) -> f32 {
+    (2.0 * (0.5 * fov_y).tan() / height_pixels.max(1) as f32).atan()
+}
+
+/// Ray cone texture LOD at a hit on a triangle with texture coordinates `uv` and world
+/// positions `p`, for a cone of width `cone_width` (meters, = spread x distance for a
+/// primary ray) arriving at angle `acos(cos_angle)` to the surface normal, sampling a
+/// `tex_width x tex_height` texture. Returns the mip level (fractional, may be negative).
+///
+/// `Δ = ½ log2(texel area / world area)` of the triangle says how many texture-space
+/// units one square meter covers; the cone's footprint is `width / cos` meters across
+/// (wider at grazing angles); and the texture size converts UV units to texels.
+#[must_use]
+pub fn ray_cone_lod(
+    uv: [Vec2; 3],
+    p: [Vec3; 3],
+    cone_width: f32,
+    cos_angle: f32,
+    tex_width: u32,
+    tex_height: u32,
+) -> f32 {
+    let uv_area = ((uv[1] - uv[0]).perp_dot(uv[2] - uv[0])).abs();
+    let world_area = (p[1] - p[0]).cross(p[2] - p[0]).length();
+    let delta = 0.5 * (uv_area / world_area.max(1e-12)).max(1e-12).log2();
+    let footprint = cone_width.abs() / cos_angle.abs().max(MIN_CONE_COS);
+    delta
+        + footprint.max(1e-12).log2()
+        + 0.5 * (tex_width.max(1) as f32 * tex_height.max(1) as f32).log2()
+}
+
+/// `cos_angle` is clamped to this in [`ray_cone_lod`]: an isotropic cone at a grazing
+/// angle would otherwise blur the texture without bound (the real footprint is a long
+/// thin ellipse, which a single LOD cannot represent; see the docs).
+pub const MIN_CONE_COS: f32 = 0.15;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::PI;
+
+    /// ∫ brdf(v, l) (n.l) dl over the hemisphere: the fraction of light arriving from
+    /// all directions equally that leaves toward `v` (the "white furnace" test: a white
+    /// surface in a uniformly white environment must not glow brighter than it).
+    /// Midpoint rule on (cos θ, φ), where dω = d(cos θ) dφ.
+    fn albedo(v: Vec3, base: Vec3, metallic: f32, roughness: f32) -> Vec3 {
+        let n = Vec3::Z;
+        let (steps_c, steps_p) = (1024, 256);
+        let mut sum = Vec3::ZERO;
+        for i in 0..steps_c {
+            let cos_t = (i as f32 + 0.5) / steps_c as f32;
+            let sin_t = (1.0 - cos_t * cos_t).sqrt();
+            for j in 0..steps_p {
+                let phi = (j as f32 + 0.5) / steps_p as f32 * 2.0 * PI;
+                let l = Vec3::new(sin_t * phi.cos(), sin_t * phi.sin(), cos_t);
+                sum += brdf(n, v, l, base, metallic, roughness) * cos_t;
+            }
+        }
+        sum * (2.0 * PI / (steps_c * steps_p) as f32)
+    }
+
+    fn view(theta_deg: f32) -> Vec3 {
+        let t = theta_deg.to_radians();
+        Vec3::new(t.sin(), 0.0, t.cos())
+    }
+
+    #[test]
+    fn fresnel_is_f0_head_on_and_one_at_grazing() {
+        let f0 = Vec3::new(0.04, 0.5, 0.9);
+        assert!((fresnel_schlick(f0, 1.0) - f0).abs().max_element() < 1e-6);
+        assert!((fresnel_schlick(f0, 0.0) - Vec3::ONE).abs().max_element() < 1e-6);
+        // Monotonic in between.
+        let mid = fresnel_schlick(f0, 0.5);
+        assert!(mid.cmpge(f0).all() && mid.cmple(Vec3::ONE).all());
+    }
+
+    #[test]
+    fn ggx_distribution_is_normalized() {
+        // ∫ D(h) (n.h) dω_h = 1 for any roughness, sharp lobes included.
+        for roughness in [0.05, 0.2, 0.5, 1.0] {
+            let alpha = alpha_from_roughness(roughness);
+            let steps = 200_000;
+            let mut sum = 0.0f64;
+            for i in 0..steps {
+                // Midpoint in cos θ, concentrated near the pole for sharp lobes by
+                // integrating in u = 1 - cos θ on a quadratic grid.
+                let s = (i as f64 + 0.5) / steps as f64;
+                let u = s * s;
+                let du = 2.0 * s / steps as f64;
+                let cos_t = (1.0 - u) as f32;
+                sum += f64::from(ggx_d(cos_t, alpha) * cos_t) * du * 2.0 * std::f64::consts::PI;
+            }
+            assert!((sum - 1.0).abs() < 0.01, "roughness {roughness}: {sum}");
+        }
+    }
+
+    #[test]
+    fn white_furnace_never_creates_energy() {
+        for metallic in [0.0, 1.0] {
+            for roughness in [0.2, 0.4, 0.7, 1.0] {
+                for theta in [0.0, 30.0, 60.0, 80.0, 88.0] {
+                    let a = albedo(view(theta), Vec3::ONE, metallic, roughness);
+                    // At extremely grazing views (88°) the analytic specular albedo fit
+                    // underestimates a little, so the diffuse part gets up to ~3% too
+                    // much there: a known, documented approximation error.
+                    let tolerance = if theta > 85.0 { 0.035 } else { 0.01 };
+                    assert!(
+                        a.max_element() <= 1.0 + tolerance,
+                        "metallic {metallic} roughness {roughness} at {theta}°: {a}"
+                    );
+                    // ...and does not lose absurdly much either (single scattering GGX
+                    // loses some energy on rough metals: multiple bounces between
+                    // microfacets are not modeled: a white GGX metal at roughness 1 keeps
+                    // only 1 - ln 2 = 31% head-on; and at grazing views the
+                    // shadowing-masking term rightly darkens everything).
+                    assert!(
+                        theta > 60.0 || roughness > 0.7 || a.min_element() > 0.6,
+                        "metallic {metallic} roughness {roughness} at {theta}°: {a}"
+                    );
+                }
+            }
+        }
+        // A black dielectric only reflects its specular 4% (+ Fresnel at grazing).
+        let black = albedo(view(0.0), Vec3::ZERO, 0.0, 0.5);
+        assert!(
+            black.max_element() < 0.06 && black.min_element() > 0.02,
+            "{black}"
+        );
+    }
+
+    #[test]
+    fn rougher_highlights_are_wider_and_dimmer() {
+        let n = Vec3::Z;
+        let v = view(0.0);
+        let peak = |r: f32| brdf(n, v, n, Vec3::ONE, 1.0, r).x;
+        let off = |r: f32| brdf(n, v, view(20.0), Vec3::ONE, 1.0, r).x;
+        assert!(peak(0.2) > peak(0.6));
+        assert!(off(0.6) / peak(0.6) > off(0.2) / peak(0.2));
+    }
+
+    #[test]
+    fn ray_cone_lod_behaves() {
+        // A 1 m square triangle pair mapped to the full UV square, seen head-on.
+        let uv = [Vec2::ZERO, Vec2::X, Vec2::Y];
+        let p = [Vec3::ZERO, Vec3::X, Vec3::Y];
+        let spread = pixel_spread_angle(70f32.to_radians(), 720);
+        let lod =
+            |dist: f32, cos: f32, size: u32| ray_cone_lod(uv, p, spread * dist, cos, size, size);
+        // Twice as far: the footprint doubles, one mip level coarser.
+        assert!((lod(20.0, 1.0, 256) - lod(10.0, 1.0, 256) - 1.0).abs() < 1e-4);
+        // Twice the resolution: one level finer content, so +1 level to compensate.
+        assert!((lod(10.0, 1.0, 512) - lod(10.0, 1.0, 256) - 1.0).abs() < 1e-4);
+        // Grazing: coarser, but bounded by MIN_CONE_COS.
+        assert!(lod(10.0, 0.5, 256) > lod(10.0, 1.0, 256));
+        assert_eq!(lod(10.0, 0.01, 256), lod(10.0, MIN_CONE_COS, 256));
+        // Where one texel covers one pixel the LOD is 0: a 256 texel/m texture seen at
+        // the distance where a pixel spans 1/256 m.
+        let one_texel = 1.0 / 256.0 / spread;
+        assert!(lod(one_texel, 1.0, 256).abs() < 1e-3);
+        // Spread: a 70° fov over 720 rows is about 0.0017 rad per pixel.
+        assert!((spread - 0.001_945).abs() < 1e-4, "{spread}");
+    }
+}

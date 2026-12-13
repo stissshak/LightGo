@@ -656,6 +656,7 @@ mod tests {
             ambient_ground_color: Vec3::new(0.02, 0.016, 0.012),
             ambient_intensity: 1.0,
             exposure: 1.0,
+            ..Environment::default()
         });
         // Evening sun: about 8 degrees above the horizon, from the west-south-west,
         // orange, dim, with a larger disk for visibly soft shadows.

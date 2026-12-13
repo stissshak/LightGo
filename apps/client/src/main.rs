@@ -554,9 +554,11 @@ fn gather_level_instances(
     {
         match library.index_of(&mesh.mesh) {
             Some(index) => out.push(LevelInstance {
-                mesh: index,
-                transform: *transform,
                 color_override: color.map(|c| c.base_color),
+                roughness: color.and_then(|c| c.roughness),
+                metallic: color.and_then(|c| c.metallic),
+                emissive: color.and_then(|c| c.emissive),
+                ..LevelInstance::new(index, *transform)
             }),
             None => {
                 if warned.insert(mesh.mesh.clone()) {
@@ -623,6 +625,7 @@ impl LightGather {
                 ambient_ground_color: env.ambient_ground_color,
                 ambient_intensity: env.ambient_intensity,
                 exposure: env.exposure,
+                shadow_samples: env.shadow_samples,
             },
         );
     }
