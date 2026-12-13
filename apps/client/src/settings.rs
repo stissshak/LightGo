@@ -1,6 +1,7 @@
 //! Player settings that outlive a session: the graphics options a player chooses
 //! (anti-aliasing, render scale, sharpening; see `docs/learn/15-anti-aliasing-and-upscaling.md`)
-//! and the sound volumes ([`audio_volumes`], `docs/learn/17-audio.md`).
+//! the sound volumes ([`audio_volumes`], `docs/learn/17-audio.md`) and the mouse/view
+//! options ([`Input`]). The pause menu (`menu.rs`) edits all of them.
 //!
 //! Stored like the editor's settings (`apps/editor/src/settings.rs`): a small JSON file
 //! in the user's config folder, `client_settings.json` (`lg_core::config` has the
@@ -9,7 +10,8 @@
 //! ```json
 //! {
 //!   "graphics": { "aa": "taa", "render_scale": 0.67, "sharpen": 0.5 },
-//!   "audio": { "master": 0.8, "sfx": 1.0 }
+//!   "audio": { "master": 0.8, "sfx": 1.0 },
+//!   "input": { "sensitivity": 0.044, "fov": 70 }
 //! }
 //! ```
 //!
@@ -136,21 +138,8 @@ impl Graphics {
     /// # Errors
     /// If the folder cannot be created or the file written.
     pub fn save_to(self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // Replace only our section of what is there (see the module docs).
-        let mut file: Value = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
         let ours: Value = serde_json::from_str(&self.to_json()).unwrap_or(Value::Null);
-        file["graphics"] = ours["graphics"].clone();
-        std::fs::write(
-            path,
-            serde_json::to_string_pretty(&file).unwrap_or_default(),
-        )
+        save_section(path, "graphics", ours["graphics"].clone())
     }
 
     /// One line for logs and the HUD, e.g. `TAA 67% + CAS 0.5 (Performance)`.
@@ -192,13 +181,142 @@ pub fn audio_volumes_from_json(text: &str) -> lg_audio::Volumes {
     .clamped()
 }
 
-/// The saved sound volumes (defaults without a settings file). Read-only for now: the
-/// player edits the file (there is no in-game volume menu yet).
+/// The saved sound volumes (defaults without a settings file); the pause menu changes
+/// them ([`save_audio_volumes`]).
 #[must_use]
 pub fn audio_volumes() -> lg_audio::Volumes {
     settings_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map_or_else(lg_audio::Volumes::default, |t| audio_volumes_from_json(&t))
+}
+
+/// Replace one top-level `section` of the settings file at `path` with `value`, keeping
+/// every other section (graphics, audio and input are saved at different moments; a
+/// section a newer version added must survive an older client, too). Creates the folder.
+///
+/// # Errors
+/// If the folder cannot be created or the file written.
+pub fn save_section(path: &Path, section: &str, value: Value) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // A missing or broken file starts empty: better to lose junk than never save.
+    let mut file: Value = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    file[section] = value;
+    std::fs::write(
+        path,
+        serde_json::to_string_pretty(&file).unwrap_or_default(),
+    )
+}
+
+/// [`save_section`] into [`settings_path`], logging instead of failing (a settings file
+/// must never stop the game).
+fn save_section_logged(section: &str, value: Value) {
+    let Some(path) = settings_path() else {
+        log::warn!("{section} settings not saved: no config folder (set {PATH_ENV})");
+        return;
+    };
+    match save_section(&path, section, value) {
+        Ok(()) => log::info!("{section} settings saved to {}", path.display()),
+        Err(e) => log::warn!("{section} settings not saved to {}: {e}", path.display()),
+    }
+}
+
+/// Save the sound volumes into the `audio` section (pause menu).
+pub fn save_audio_volumes(v: lg_audio::Volumes) {
+    save_section_logged("audio", audio_json(v));
+}
+
+/// The `audio` section's JSON value.
+#[must_use]
+pub fn audio_json(v: lg_audio::Volumes) -> Value {
+    json!({"master": v.master, "sfx": v.sfx})
+}
+
+/// Mouse and view options: the `input` section, e.g.
+/// `{"input": {"sensitivity": 0.044, "fov": 70}}`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Input {
+    /// Mouse sensitivity in degrees of turn per mouse count (CS:GO's `sensitivity` ×
+    /// `m_yaw`). Degrees, not radians: that's the unit players compare between games.
+    pub sensitivity_deg: f32,
+    /// Vertical field of view in degrees.
+    pub fov_deg: f32,
+}
+
+impl Input {
+    pub const SENSITIVITY_MIN: f32 = 0.005;
+    pub const SENSITIVITY_MAX: f32 = 0.2;
+    pub const FOV_MIN: f32 = 50.0;
+    pub const FOV_MAX: f32 = 100.0;
+
+    /// Both values forced into their ranges (NaN -> default).
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        let d = Self::default();
+        let c = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        Self {
+            sensitivity_deg: c(
+                self.sensitivity_deg,
+                Self::SENSITIVITY_MIN,
+                Self::SENSITIVITY_MAX,
+                d.sensitivity_deg,
+            ),
+            fov_deg: c(self.fov_deg, Self::FOV_MIN, Self::FOV_MAX, d.fov_deg),
+        }
+    }
+
+    /// From a settings file's text (forgiving, like [`Graphics::from_json`]).
+    #[must_use]
+    pub fn from_json(text: &str) -> Self {
+        let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+        let d = Self::default();
+        let get = |key: &str, default: f32| v["input"][key].as_f64().map_or(default, |x| x as f32);
+        Self {
+            sensitivity_deg: get("sensitivity", d.sensitivity_deg),
+            fov_deg: get("fov", d.fov_deg),
+        }
+        .clamped()
+    }
+
+    /// The `input` section's JSON value.
+    #[must_use]
+    pub fn to_section(self) -> Value {
+        json!({"sensitivity": self.sensitivity_deg, "fov": self.fov_deg})
+    }
+
+    /// The saved input options (defaults without a settings file).
+    #[must_use]
+    pub fn load() -> Self {
+        settings_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map_or_else(Self::default, |t| Self::from_json(&t))
+    }
+
+    /// # Errors
+    /// If the file cannot be written.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn save_to(self, path: &Path) -> std::io::Result<()> {
+        save_section(path, "input", self.to_section())
+    }
+
+    /// Save into the settings file (logged, not fatal).
+    pub fn save(self) {
+        save_section_logged("input", self.to_section());
+    }
+}
+
+impl Default for Input {
+    fn default() -> Self {
+        Self {
+            sensitivity_deg: lg_engine::InputMapper::DEFAULT_SENSITIVITY.to_degrees(),
+            fov_deg: lg_engine::Camera::default().fov_y.to_degrees(),
+        }
+    }
 }
 
 /// Render scales F6 cycles through (native, then about 70%, 45% and 25% of the pixels).
@@ -210,6 +328,13 @@ pub const SCALE_STEPS: [f32; 4] = [1.0, 0.83, 0.67, 0.5];
 pub fn next_of<T: Copy + PartialEq>(all: &[T], current: T) -> T {
     let i = all.iter().position(|&v| v == current);
     all[i.map_or(0, |i| (i + 1) % all.len())]
+}
+
+/// The entry of `all` before `current` (wrapping; the last if `current` is not in it).
+#[must_use]
+pub fn prev_of<T: Copy + PartialEq>(all: &[T], current: T) -> T {
+    let i = all.iter().position(|&v| v == current);
+    all[i.map_or(all.len() - 1, |i| (i + all.len() - 1) % all.len())]
 }
 
 /// F4: the next preset (Competitive -> Balanced -> Performance -> ...).
@@ -296,6 +421,41 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(audio_volumes_from_json(&text).master, 0.25, "{text}");
         assert_eq!(Graphics::from_json(&text), Graphics::default());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn input_section_round_trips_without_clobbering_others() {
+        let dir = std::env::temp_dir().join(format!("lg_client_input_{}", std::process::id()));
+        let path = dir.join(FILE_NAME);
+        let _ = std::fs::remove_dir_all(&dir);
+        let g = Graphics {
+            aa: AntiAliasing::Smaa,
+            render_scale: 0.83,
+            sharpen: 0.25,
+        };
+        g.save_to(&path).unwrap();
+        let v = lg_audio::Volumes {
+            master: 0.5,
+            sfx: 0.25,
+        };
+        save_section(&path, "audio", audio_json(v)).unwrap();
+        let i = Input {
+            sensitivity_deg: 0.06,
+            fov_deg: 85.0,
+        };
+        i.save_to(&path).unwrap();
+        // Saving graphics again must keep the input + audio sections.
+        g.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(Input::from_json(&text), i, "{text}");
+        assert_eq!(audio_volumes_from_json(&text), v);
+        assert_eq!(Graphics::from_json(&text), g);
+        // Forgiving reads: defaults, clamping.
+        assert_eq!(Input::from_json("{}"), Input::default());
+        let odd = Input::from_json(r#"{"input": {"sensitivity": 9, "fov": "wide"}}"#);
+        assert_eq!(odd.sensitivity_deg, Input::SENSITIVITY_MAX);
+        assert_eq!(odd.fov_deg, Input::default().fov_deg);
         let _ = std::fs::remove_dir_all(dir);
     }
 

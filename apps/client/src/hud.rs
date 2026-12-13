@@ -138,6 +138,16 @@ impl Hud {
         self.show_status = !self.show_status;
     }
 
+    /// Is the status line shown (F3, or the pause menu's "Show FPS")?
+    #[must_use]
+    pub fn status_shown(&self) -> bool {
+        self.show_status
+    }
+
+    pub fn set_status_shown(&mut self, shown: bool) {
+        self.show_status = shown;
+    }
+
     /// New FPS and status text (call about once per second).
     pub fn set_stats(&mut self, fps: f32, net_status: String) {
         self.fps = fps;

@@ -22,7 +22,10 @@
 //! (online), F3 toggles the HUD's FPS / network line. Graphics: F4 cycles the quality
 //! presets (Competitive, Balanced, Performance), F5 the anti-aliasing (Off, FXAA, SMAA,
 //! TAA), F6 the render scale (100, 83, 67, 50%); the choice is saved (`settings.rs`).
-//! Escape releases the mouse; Escape again (or closing the window) quits.
+//! Escape opens the pause menu (`menu.rs`): Resume, Settings (quality preset, AA, render
+//! scale, sharpening, volumes, mouse sensitivity, FOV, FPS line) and Quit. The mouse is
+//! released and game input ignored while it is open; offline the simulation pauses,
+//! online it keeps running (the server does not wait for us).
 //!
 //! Environment variables:
 //! - `LIGHTGO_SMOKE_TEST_SECS=4 cargo run -p client` resizes the window halfway through
@@ -52,7 +55,8 @@
 //! - `LIGHTGO_REMOTE=1` is the same as `--remote`. `LIGHTGO_REMOTE_PORT` /
 //!   `LIGHTGO_REMOTE_TOKEN` choose the port and require a token (see `lg_remote`).
 //! - `LIGHTGO_SENSITIVITY=0.05` mouse sensitivity in degrees per pixel (default ≈ 0.044,
-//!   like CS:GO's `sensitivity 2` × `m_yaw 0.022`).
+//!   like CS:GO's `sensitivity 2` × `m_yaw 0.022`) for this run; the saved value (pause
+//!   menu, `input` section of `client_settings.json`) is used otherwise.
 //! - `LIGHTGO_PRESENT_MODE=mailbox` renders uncapped (MAILBOX) instead of vsync (FIFO, the
 //!   default; `vsync` selects it explicitly). Handy for measuring raw render speed, which
 //!   vsync hides.
@@ -62,6 +66,8 @@
 //! - `LIGHTGO_HUD_DEMO=1` fills the HUD (`hud.rs`) with demo values (health, ammo, kill
 //!   feed, hit marker) for screenshots; `LIGHTGO_HUD_DEMO=dead` shows the death screen.
 //!   F3 toggles the FPS / network status line.
+//! - `LIGHTGO_MENU_OPEN=1` starts with the pause menu open (`=settings`: on the settings
+//!   page), for screenshots of the menu.
 //! - `LIGHTGO_NETSIM="latency=40,jitter=5,loss=2"` (network mode) simulates a bad network
 //!   on our socket (see `docs/learn/06-netcode.md`).
 //! - Sound (`audio.rs`, `docs/learn/17-audio.md`): `LIGHTGO_MUTE=1` opens no audio device
@@ -78,6 +84,7 @@ mod bots;
 mod effects;
 mod game;
 mod hud;
+mod menu;
 mod net_game;
 mod players;
 mod remote;
@@ -109,6 +116,7 @@ use crate::bots::Bots;
 use crate::effects::EffectMeshes;
 use crate::game::Game;
 use crate::hud::Hud;
+use crate::menu::{Menu, MenuAction, MenuInput, MenuValues};
 use crate::net_game::NetGame;
 use crate::players::{PlayerMeshes, player_tint};
 use crate::remote::{ClientHooks, ClientRemote};
@@ -171,6 +179,10 @@ struct Client {
     graphics_saved: settings::Graphics,
     /// Sound (`audio.rs`); `None` until `init`.
     audio: Option<audio::GameAudio>,
+    /// The pause / settings menu (Escape).
+    menu: Menu,
+    /// Mouse sensitivity and FOV in effect (saved file, or `LIGHTGO_SENSITIVITY`).
+    input_settings: settings::Input,
 }
 
 struct SmokeTest {
@@ -222,6 +234,8 @@ impl Client {
                 .filter(|s| *s > 0.0),
             graphics_saved: settings::Graphics::default(),
             audio: None,
+            menu: Menu::from_env(),
+            input_settings: settings::Input::default(),
         }
     }
 }
@@ -274,19 +288,22 @@ impl App for Client {
                 log::info!("Remote control is read-only in online mode");
             }
         }
+        // Saved sensitivity/FOV; the environment variable wins for this run only.
+        self.input_settings = settings::Input::load();
         if let Some(sensitivity) = std::env::var("LIGHTGO_SENSITIVITY")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
         {
-            session.set_sensitivity(sensitivity.to_radians());
+            self.input_settings.sensitivity_deg = sensitivity;
         }
+        session.set_sensitivity(self.input_settings.sensitivity_deg.to_radians());
         self.graphics_saved = init_render_settings(session.world_mut());
         // Until the first once-per-second update, the HUD's status line shows the title.
         self.hud.set_stats(0.0, session.title());
         self.session = Some(session);
         self.renderer = Some(renderer);
         self.audio = Some(audio::GameAudio::new(settings::audio_volumes()));
-        log::info!("Click the window to capture the mouse; Escape releases it");
+        log::info!("Click the window to capture the mouse; Escape opens the menu");
         let now = Instant::now();
         self.last_frame = now;
         self.stats_since = now;
@@ -300,15 +317,21 @@ impl App for Client {
     }
 
     fn frame(&mut self, window: &Window, input: &InputState) -> Result<AppControl> {
-        // Escape: first release the mouse, then (if already released) quit.
         let mut just_captured = false;
-        if input.was_key_pressed(KeyCode::Escape) {
+        match self.menu_frame(window, input) {
+            MenuAction::Quit => return Ok(AppControl::Exit),
+            MenuAction::Resume => just_captured = window.set_cursor_captured(true),
+            MenuAction::None | MenuAction::Changed => {}
+        }
+        if self.menu.is_open() {
+            // The menu owns keyboard and mouse: release the cursor so it can be used.
             if window.is_cursor_captured() {
                 window.set_cursor_captured(false);
-            } else {
-                return Ok(AppControl::Exit);
             }
-        } else if input.was_button_pressed(MouseButton::Left) && !window.is_cursor_captured() {
+        } else if input.was_button_pressed(MouseButton::Left)
+            && !window.is_cursor_captured()
+            && !just_captured
+        {
             // This click only captures the mouse; it must not also fire a weapon.
             just_captured = window.set_cursor_captured(true);
         }
@@ -382,7 +405,20 @@ impl App for Client {
             Some(remote) => &mut remote.hooks.sim,
             None => &mut self.no_remote_sim,
         };
-        let view = session.frame(&frame_input, frame_time, sim);
+        // Offline, the open menu pauses the game (nobody else is playing). Online the
+        // server owns time: we keep simulating, with empty input, so we don't fall behind.
+        let mut menu_pause = SimControl {
+            paused: true,
+            pending_steps: 0,
+        };
+        let sim = if self.menu.is_open() && !session.is_online() {
+            &mut menu_pause
+        } else {
+            sim
+        };
+        let mut view = session.frame(&frame_input, frame_time, sim);
+        // The player's FOV choice (the sessions use the engine's default camera FOV).
+        view.fov_y = self.input_settings.fov_deg.to_radians();
         if let Some(audio) = &mut self.audio {
             audio.frame(session.as_mut(), &view, frame_time);
         }
@@ -498,9 +534,20 @@ impl App for Client {
                 effects.push(&mut self.instances, e);
             }
         }
-        let overlay = self
+        let mut overlay = self
             .hud
             .overlay(time, renderer.surface_size(), |h| session.fill_hud(h));
+        // The menu goes on top of the HUD, in the same overlay (drawn in order).
+        self.menu.set_screen(renderer.surface_size());
+        if self.menu.is_open() {
+            let values = menu_values(
+                session.as_ref(),
+                self.audio.as_ref(),
+                self.input_settings,
+                &self.hud,
+            );
+            self.menu.draw(&mut overlay, &values);
+        }
         renderer.render_frame(&FrameParams {
             camera_transform: view.camera,
             fov_y: view.fov_y,
@@ -510,6 +557,100 @@ impl App for Client {
             ..FrameParams::new(view.camera, view.fov_y)
         })?;
         Ok(AppControl::Continue)
+    }
+}
+
+impl Client {
+    /// Escape and the menu's keys, once per frame. Escape with the menu closed opens it
+    /// (it used to quit when the mouse was already free: one Escape too many closed the
+    /// game). Applies and saves any setting the player changed.
+    fn menu_frame(&mut self, window: &Window, input: &InputState) -> MenuAction {
+        if !self.menu.is_open() {
+            if input.was_key_pressed(KeyCode::Escape) {
+                window.set_cursor_captured(false);
+                self.menu.open();
+            }
+            return MenuAction::None;
+        }
+        let Some(session) = &mut self.session else {
+            return MenuAction::None;
+        };
+        let mut values = menu_values(
+            session.as_ref(),
+            self.audio.as_ref(),
+            self.input_settings,
+            &self.hud,
+        );
+        let before = values;
+        // Keys -> abstract menu inputs (see `MenuInput`). The mouse can't point yet:
+        // `lg_platform::InputState` has no cursor position (only raw deltas for aiming),
+        // so `Hover`/`Click` are wired in the menu but not fed from here.
+        let keys = [
+            (KeyCode::ArrowUp, MenuInput::Up),
+            (KeyCode::KeyW, MenuInput::Up),
+            (KeyCode::ArrowDown, MenuInput::Down),
+            (KeyCode::KeyS, MenuInput::Down),
+            (KeyCode::ArrowLeft, MenuInput::Left),
+            (KeyCode::KeyA, MenuInput::Left),
+            (KeyCode::ArrowRight, MenuInput::Right),
+            (KeyCode::KeyD, MenuInput::Right),
+            (KeyCode::Enter, MenuInput::Enter),
+            (KeyCode::NumpadEnter, MenuInput::Enter),
+            (KeyCode::Space, MenuInput::Enter),
+            (KeyCode::Escape, MenuInput::Back),
+        ];
+        let mut result = MenuAction::None;
+        for (key, event) in keys {
+            if !input.was_key_pressed(key) {
+                continue;
+            }
+            match self.menu.handle(event, &mut values) {
+                MenuAction::None => {}
+                MenuAction::Changed => result = MenuAction::Changed,
+                // Leaving the menu ends this frame's menu input.
+                done @ (MenuAction::Resume | MenuAction::Quit) => {
+                    result = done;
+                    break;
+                }
+            }
+        }
+        if values != before {
+            // Apply live. Graphics go into the world's `RenderSettings` (saved by the
+            // "did the graphics change?" check in `frame`, like F4-F6 and tools).
+            session.world_mut().insert_resource(values.render);
+            if values.volumes != before.volumes
+                && let Some(audio) = &mut self.audio
+            {
+                audio.set_volumes(values.volumes);
+                settings::save_audio_volumes(audio.volumes());
+            }
+            if values.input != before.input {
+                self.input_settings = values.input;
+                session.set_sensitivity(values.input.sensitivity_deg.to_radians());
+                values.input.save();
+            }
+            self.hud.set_status_shown(values.show_fps);
+        }
+        result
+    }
+}
+
+/// The menu's view of the current settings (it edits a copy; see `Client::menu_frame`).
+fn menu_values(
+    session: &dyn Session,
+    audio: Option<&audio::GameAudio>,
+    input: settings::Input,
+    hud: &Hud,
+) -> MenuValues {
+    MenuValues {
+        render: session
+            .world()
+            .resource::<RenderSettings>()
+            .copied()
+            .unwrap_or_default(),
+        volumes: audio.map_or_else(settings::audio_volumes, audio::GameAudio::volumes),
+        input,
+        show_fps: hud.status_shown(),
     }
 }
 
