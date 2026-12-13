@@ -10,8 +10,8 @@ use super::connection::Connection;
 use super::packet::{self, Packet};
 use super::rng::unpredictable_u64;
 use super::{
-    open_socket, Channel, ClientConfig, ClientId, ConnectionStats, DisconnectReason, SendError,
-    SendTicket, Socket, DISCONNECT_REDUNDANCY, MAX_PACKET_SIZE, MAX_RECV_PER_UPDATE,
+    Channel, ClientConfig, ClientId, ConnectionStats, DISCONNECT_REDUNDANCY, DisconnectReason,
+    MAX_PACKET_SIZE, MAX_RECV_PER_UPDATE, SendError, SendTicket, Socket, open_socket,
 };
 
 /// Public view of where the client is in its lifecycle.
@@ -37,8 +37,13 @@ enum State {
     /// Sending ConnectionRequest until a Challenge arrives.
     Requesting,
     /// Sending ChallengeResponse until Accepted arrives.
-    Responding { session: u64 },
-    Connected { id: ClientId, conn: Box<Connection> },
+    Responding {
+        session: u64,
+    },
+    Connected {
+        id: ClientId,
+        conn: Box<Connection>,
+    },
     Disconnected(DisconnectReason),
 }
 
@@ -66,11 +71,19 @@ impl Client {
         } else {
             (Ipv6Addr::UNSPECIFIED, 0).into()
         };
-        Ok(Self::with_socket(open_socket(local, config.sim)?, server_addr, config))
+        Ok(Self::with_socket(
+            open_socket(local, config.sim)?,
+            server_addr,
+            config,
+        ))
     }
 
     /// Use any [`Socket`]. `config.sim` is ignored here (wrap the socket yourself).
-    pub fn with_socket(socket: Box<dyn Socket>, server_addr: SocketAddr, config: ClientConfig) -> Self {
+    pub fn with_socket(
+        socket: Box<dyn Socket>,
+        server_addr: SocketAddr,
+        config: ClientConfig,
+    ) -> Self {
         Self {
             socket,
             server_addr,
@@ -251,7 +264,9 @@ impl Client {
     }
 
     fn handle_packet(&mut self, now: Instant, data: &[u8]) {
-        let Ok(packet) = packet::decode(data) else { return };
+        let Ok(packet) = packet::decode(data) else {
+            return;
+        };
         match (&mut self.state, packet) {
             (
                 State::Requesting,
@@ -266,14 +281,22 @@ impl Client {
                 // Answer right away rather than waiting for the resend timer.
                 self.send_handshake(now);
             }
-            (State::Requesting | State::Responding { .. }, Packet::Denied { client_salt, reason })
-                if client_salt == self.client_salt =>
-            {
+            (
+                State::Requesting | State::Responding { .. },
+                Packet::Denied {
+                    client_salt,
+                    reason,
+                },
+            ) if client_salt == self.client_salt => {
                 self.set_disconnected(DisconnectReason::Denied(reason));
             }
-            (State::Responding { session }, Packet::Accepted { session: s, client_id })
-                if s == *session =>
-            {
+            (
+                State::Responding { session },
+                Packet::Accepted {
+                    session: s,
+                    client_id,
+                },
+            ) if s == *session => {
                 let id = ClientId(client_id);
                 let conn = Connection::new(s, self.config.connection, now);
                 self.state = State::Connected {

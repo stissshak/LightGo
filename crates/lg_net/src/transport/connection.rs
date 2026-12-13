@@ -17,8 +17,13 @@ use std::time::{Duration, Instant};
 
 use super::codec::ByteWriter;
 use super::packet::{self, PayloadHeader};
-use super::sequence::{ReceivedTracker, Received, SequenceBuffer, sequence_diff, sequence_less_than};
-use super::{Channel, ConnectionConfig, ConnectionStats, MAX_MESSAGE_SIZE, MAX_PACKET_SIZE, SendError, SendTicket};
+use super::sequence::{
+    Received, ReceivedTracker, SequenceBuffer, sequence_diff, sequence_less_than,
+};
+use super::{
+    Channel, ConnectionConfig, ConnectionStats, MAX_MESSAGE_SIZE, MAX_PACKET_SIZE, SendError,
+    SendTicket,
+};
 
 /// How many reliable message ids can be "in flight" (sent but not acked). The receiver
 /// keeps one slot per id in this window, so this also bounds its memory. Must divide
@@ -93,7 +98,8 @@ impl ReliableSender {
     }
 
     fn is_due(e: &PendingReliable, now: Instant, resend_delay: Duration) -> bool {
-        e.last_sent.is_none_or(|t| now.saturating_duration_since(t) >= resend_delay)
+        e.last_sent
+            .is_none_or(|t| now.saturating_duration_since(t) >= resend_delay)
     }
 
     fn has_due(&self, now: Instant, resend_delay: Duration) -> bool {
@@ -307,9 +313,8 @@ impl Connection {
         while packets < self.cfg.max_packets_per_flush {
             let reliable_due = self.rel_send.has_due(now, resend_delay);
             let idle = now.saturating_duration_since(self.last_send) >= self.cfg.keepalive_interval;
-            let must_send = reliable_due
-                || unrel.peek().is_some()
-                || (packets == 0 && (self.ack_owed || idle));
+            let must_send =
+                reliable_due || unrel.peek().is_some() || (packets == 0 && (self.ack_owed || idle));
             if !must_send {
                 break;
             }
@@ -432,7 +437,9 @@ impl Connection {
     }
 
     fn on_acked(&mut self, now: Instant, seq: u16, newest: bool) {
-        let Some(p) = self.sent.get_mut(seq) else { return };
+        let Some(p) = self.sent.get_mut(seq) else {
+            return;
+        };
         if p.acked {
             return;
         }
@@ -494,11 +501,20 @@ mod tests {
     fn pair() -> (Connection, Connection, Instant) {
         let now = Instant::now();
         let cfg = ConnectionConfig::default();
-        (Connection::new(1, cfg, now), Connection::new(1, cfg, now), now)
+        (
+            Connection::new(1, cfg, now),
+            Connection::new(1, cfg, now),
+            now,
+        )
     }
 
     /// Move all packets from `a` to `b` (optionally dropping some), return delivered.
-    fn pump(a: &mut Connection, b: &mut Connection, now: Instant, drop: impl Fn(usize) -> bool) -> Vec<(Channel, Vec<u8>)> {
+    fn pump(
+        a: &mut Connection,
+        b: &mut Connection,
+        now: Instant,
+        drop: impl Fn(usize) -> bool,
+    ) -> Vec<(Channel, Vec<u8>)> {
         let mut pkts = Vec::new();
         a.flush(now, &mut |p| pkts.push(p.to_vec()));
         let mut got = Vec::new();
@@ -521,7 +537,10 @@ mod tests {
         // First copy lost.
         assert!(pump(&mut a, &mut b, now, |_| true).is_empty());
         now += Duration::from_millis(50);
-        assert!(pump(&mut a, &mut b, now, |_| false).is_empty(), "not due yet");
+        assert!(
+            pump(&mut a, &mut b, now, |_| false).is_empty(),
+            "not due yet"
+        );
         now += Duration::from_millis(60);
         let got = pump(&mut a, &mut b, now, |_| false);
         assert_eq!(got, vec![(Channel::Reliable, b"hello".to_vec())]);
@@ -556,10 +575,14 @@ mod tests {
             a.send(Channel::Unreliable, &vec![0; MAX_MESSAGE_SIZE + 1]),
             Err(SendError::MessageTooLarge { .. })
         ));
-        a.send(Channel::Reliable, &vec![0; MAX_MESSAGE_SIZE]).unwrap();
+        a.send(Channel::Reliable, &vec![0; MAX_MESSAGE_SIZE])
+            .unwrap();
         for _ in 1..a.cfg.reliable_send_queue {
             a.send(Channel::Reliable, b"x").unwrap();
         }
-        assert_eq!(a.send(Channel::Reliable, b"x"), Err(SendError::ReliableQueueFull));
+        assert_eq!(
+            a.send(Channel::Reliable, b"x"),
+            Err(SendError::ReliableQueueFull)
+        );
     }
 }

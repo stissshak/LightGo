@@ -30,8 +30,8 @@ use super::connection::Connection;
 use super::packet::{self, DenyReason, Packet};
 use super::rng::unpredictable_u64;
 use super::{
-    open_socket, Channel, ClientId, ConnectionStats, DisconnectReason, SendError, SendTicket,
-    ServerConfig, Socket, DISCONNECT_REDUNDANCY, MAX_PACKET_SIZE, MAX_RECV_PER_UPDATE,
+    Channel, ClientId, ConnectionStats, DISCONNECT_REDUNDANCY, DisconnectReason, MAX_PACKET_SIZE,
+    MAX_RECV_PER_UPDATE, SendError, SendTicket, ServerConfig, Socket, open_socket,
 };
 
 /// Something that happened on the server since the last `receive`.
@@ -79,7 +79,9 @@ impl Server {
     pub fn with_socket(socket: Box<dyn Socket>, config: ServerConfig) -> Self {
         Self {
             socket,
-            slots: (0..config.max_clients.min(u16::MAX as usize)).map(|_| None).collect(),
+            slots: (0..config.max_clients.min(u16::MAX as usize))
+                .map(|_| None)
+                .collect(),
             config,
             by_addr: HashMap::new(),
             pending: HashMap::new(),
@@ -118,7 +120,10 @@ impl Server {
 
         // Timeouts.
         for i in 0..self.slots.len() {
-            if self.slots[i].as_ref().is_some_and(|s| s.conn.timed_out(now)) {
+            if self.slots[i]
+                .as_ref()
+                .is_some_and(|s| s.conn.timed_out(now))
+            {
                 self.remove_client(now, i, DisconnectReason::TimedOut);
             }
         }
@@ -133,7 +138,12 @@ impl Server {
     }
 
     /// Queue a message for one client. Goes out on the next [`flush`](Self::flush).
-    pub fn send(&mut self, id: ClientId, channel: Channel, data: &[u8]) -> Result<SendTicket, SendError> {
+    pub fn send(
+        &mut self,
+        id: ClientId,
+        channel: Channel,
+        data: &[u8],
+    ) -> Result<SendTicket, SendError> {
         self.slot_mut(id)
             .ok_or(SendError::NotConnected)?
             .conn
@@ -210,7 +220,9 @@ impl Server {
 
     /// Tickets of messages to `id` whose packets were acknowledged since the last call.
     pub fn drain_acked(&mut self, id: ClientId) -> impl Iterator<Item = SendTicket> + '_ {
-        self.slot_mut(id).into_iter().flat_map(|s| s.conn.drain_acked())
+        self.slot_mut(id)
+            .into_iter()
+            .flat_map(|s| s.conn.drain_acked())
     }
 
     /// Raw sequence numbers of our packets to `id` acknowledged since the last call.
@@ -241,7 +253,9 @@ impl Server {
     }
 
     fn remove_client(&mut self, now: Instant, index: usize, reason: DisconnectReason) {
-        let Some(slot) = self.slots[index].take() else { return };
+        let Some(slot) = self.slots[index].take() else {
+            return;
+        };
         self.by_addr.remove(&slot.addr);
         let bye = Packet::Disconnect {
             session: slot.conn.session,
@@ -263,8 +277,12 @@ impl Server {
             Packet::ConnectionRequest { client_salt } => self.on_request(now, from, client_salt),
             Packet::ChallengeResponse { session } => self.on_response(now, from, session),
             Packet::Payload { header, messages } => {
-                let Some(&index) = self.by_addr.get(&from) else { return };
-                let Some(slot) = self.slots[index].as_mut() else { return };
+                let Some(&index) = self.by_addr.get(&from) else {
+                    return;
+                };
+                let Some(slot) = self.slots[index].as_mut() else {
+                    return;
+                };
                 if header.session != slot.conn.session {
                     return; // spoofed or stale
                 }
@@ -276,7 +294,9 @@ impl Server {
             }
             Packet::Disconnect { session } => {
                 if let Some(&index) = self.by_addr.get(&from)
-                    && self.slots[index].as_ref().is_some_and(|s| s.conn.session == session)
+                    && self.slots[index]
+                        .as_ref()
+                        .is_some_and(|s| s.conn.session == session)
                 {
                     // Don't echo Disconnect packets back; just drop the slot.
                     let slot = self.slots[index].take().expect("checked");
@@ -341,7 +361,10 @@ impl Server {
     fn on_response(&mut self, now: Instant, from: SocketAddr, session: u64) {
         if let Some(&index) = self.by_addr.get(&from) {
             // Already accepted, but the client did not get our Accepted: send it again.
-            if self.slots[index].as_ref().is_some_and(|s| s.conn.session == session) {
+            if self.slots[index]
+                .as_ref()
+                .is_some_and(|s| s.conn.session == session)
+            {
                 self.send_raw(
                     now,
                     &Packet::Accepted {
@@ -353,7 +376,9 @@ impl Server {
             }
             return;
         }
-        let Some(p) = self.pending.get(&from) else { return };
+        let Some(p) = self.pending.get(&from) else {
+            return;
+        };
         if p.client_salt ^ p.server_salt != session {
             return;
         }

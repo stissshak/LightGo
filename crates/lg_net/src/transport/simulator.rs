@@ -16,8 +16,8 @@
 //! round trip when applied to both directions), `loss`/`dup`/`reorder` are percentages.
 //! See [`SimConfig::from_env`].
 
-use std::collections::BinaryHeap;
 use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -91,7 +91,7 @@ impl SimConfig {
             return None;
         }
         let mut link = LinkConditions::default();
-        let mut seed = 0x11_6E_75_0u64;
+        let mut seed = 0x4C47_5345_4544_u64;
         for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let Some((k, v)) = part.split_once('=') else {
                 log::warn!("LIGHTGO_NETSIM: ignoring '{part}' (expected key=value)");
@@ -154,7 +154,11 @@ impl Link {
         if self.rng.chance(self.cond.loss) {
             return;
         }
-        let copies = if self.rng.chance(self.cond.duplicate) { 2 } else { 1 };
+        let copies = if self.rng.chance(self.cond.duplicate) {
+            2
+        } else {
+            1
+        };
         for _ in 0..copies {
             if self.queue.len() >= LINK_QUEUE_LIMIT {
                 return;
@@ -227,16 +231,18 @@ impl<S: Socket> Socket for SimulatedSocket<S> {
         Ok(())
     }
 
-    fn recv_from(&mut self, now: Instant, buf: &mut [u8]) -> io::Result<Option<(usize, SocketAddr)>> {
+    fn recv_from(
+        &mut self,
+        now: Instant,
+        buf: &mut [u8],
+    ) -> io::Result<Option<(usize, SocketAddr)>> {
         self.release_outgoing(now);
         // Drain the real socket into the incoming delay queue (bounded per call).
         for _ in 0..1024 {
             match self.inner.recv_from(now, &mut self.recv_buf)? {
                 Some((n, from)) => {
                     let n = n.min(self.recv_buf.len());
-                    // Split borrow: copy out before pushing.
-                    let data = self.recv_buf[..n].to_vec();
-                    self.inc.push(now, from, &data);
+                    self.inc.push(now, from, &self.recv_buf[..n]);
                 }
                 None => break,
             }
@@ -297,9 +303,11 @@ mod tests {
             }
             let mut buf = [0u8; 8];
             // Nothing before 50 ms.
-            a.recv_from(t0 + Duration::from_millis(49), &mut buf).unwrap();
+            a.recv_from(t0 + Duration::from_millis(49), &mut buf)
+                .unwrap();
             assert!(b.recv_from(t0, &mut buf).unwrap().is_none());
-            a.recv_from(t0 + Duration::from_millis(50), &mut buf).unwrap();
+            a.recv_from(t0 + Duration::from_millis(50), &mut buf)
+                .unwrap();
             let mut got = Vec::new();
             while let Some((n, _)) = b.recv_from(t0, &mut buf).unwrap() {
                 got.push(u32::from_le_bytes(buf[..n].try_into().unwrap()));

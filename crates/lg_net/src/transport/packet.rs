@@ -99,13 +99,31 @@ pub struct WireMessage<'a> {
 /// [`parse_messages`] after the header was accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Packet<'a> {
-    ConnectionRequest { client_salt: u64 },
-    Challenge { client_salt: u64, server_salt: u64 },
-    ChallengeResponse { session: u64 },
-    Accepted { session: u64, client_id: u16 },
-    Denied { client_salt: u64, reason: DenyReason },
-    Payload { header: PayloadHeader, messages: &'a [u8] },
-    Disconnect { session: u64 },
+    ConnectionRequest {
+        client_salt: u64,
+    },
+    Challenge {
+        client_salt: u64,
+        server_salt: u64,
+    },
+    ChallengeResponse {
+        session: u64,
+    },
+    Accepted {
+        session: u64,
+        client_id: u16,
+    },
+    Denied {
+        client_salt: u64,
+        reason: DenyReason,
+    },
+    Payload {
+        header: PayloadHeader,
+        messages: &'a [u8],
+    },
+    Disconnect {
+        session: u64,
+    },
 }
 
 fn write_prefix(w: &mut ByteWriter, ty: PacketType) -> CodecResult<()> {
@@ -187,7 +205,12 @@ pub fn message_wire_size(channel: Channel, len: usize) -> usize {
 }
 
 /// Append one message. All-or-nothing (checks space first).
-pub fn write_message(w: &mut ByteWriter, channel: Channel, id: u16, data: &[u8]) -> CodecResult<()> {
+pub fn write_message(
+    w: &mut ByteWriter,
+    channel: Channel,
+    id: u16,
+    data: &[u8],
+) -> CodecResult<()> {
     if message_wire_size(channel, data.len()) > w.remaining() || data.len() > u16::MAX as usize {
         return Err(CodecError::Overflow);
     }

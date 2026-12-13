@@ -131,10 +131,7 @@ impl ByteWriter {
     /// Overwrite a `u16` at an earlier position (for "write a length now, fill it in
     /// later"). `pos + 2` must be within what was already written.
     pub fn patch_u16(&mut self, pos: usize, v: u16) -> CodecResult<()> {
-        let dst = self
-            .buf
-            .get_mut(pos..pos + 2)
-            .ok_or(CodecError::Overflow)?;
+        let dst = self.buf.get_mut(pos..pos + 2).ok_or(CodecError::Overflow)?;
         dst.copy_from_slice(&v.to_le_bytes());
         Ok(())
     }

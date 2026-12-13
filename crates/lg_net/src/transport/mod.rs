@@ -44,9 +44,9 @@
 //!
 //! See `docs/learn/06-netcode.md` (part 1) for a beginner walkthrough.
 
+mod client;
 pub mod codec;
 mod connection;
-mod client;
 pub mod packet;
 mod rng;
 pub mod sequence;
@@ -255,7 +255,10 @@ const DISCONNECT_REDUNDANCY: usize = 3;
 const MAX_RECV_PER_UPDATE: usize = 4096;
 
 /// Open a (possibly simulated) UDP socket.
-fn open_socket(addr: std::net::SocketAddr, sim: Option<SimConfig>) -> std::io::Result<Box<dyn Socket>> {
+fn open_socket(
+    addr: std::net::SocketAddr,
+    sim: Option<SimConfig>,
+) -> std::io::Result<Box<dyn Socket>> {
     let udp = UdpSocket::bind(addr)?;
     Ok(match sim {
         Some(cfg) => Box::new(SimulatedSocket::new(udp, cfg)),

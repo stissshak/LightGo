@@ -151,7 +151,10 @@ fn handshake_success() {
     w.connect_all();
     assert_eq!(w.clients[0].state(), ClientState::Connected(ClientId(0)));
     assert_eq!(w.server_events, vec![ServerEvent::Connected(ClientId(0))]);
-    assert_eq!(w.client_events[0], vec![ClientEvent::Connected(ClientId(0))]);
+    assert_eq!(
+        w.client_events[0],
+        vec![ClientEvent::Connected(ClientId(0))]
+    );
     assert_eq!(w.server.num_clients(), 1);
     assert_eq!(w.server.client_addr(ClientId(0)), Some(addr(40_000)));
 }
@@ -224,7 +227,10 @@ fn connection_times_out_both_sides() {
     assert!(took >= Duration::from_secs(5), "{took:?}");
     assert_eq!(
         w.server_events.last(),
-        Some(&ServerEvent::Disconnected(ClientId(0), DisconnectReason::TimedOut))
+        Some(&ServerEvent::Disconnected(
+            ClientId(0),
+            DisconnectReason::TimedOut
+        ))
     );
     // The server sent Disconnect packets; the client, updated now, sees them.
     c.update(w.now);
@@ -248,7 +254,10 @@ fn client_side_timeout() {
         c.update(now);
         c.flush(now);
     }
-    assert_eq!(c.state(), ClientState::Disconnected(DisconnectReason::TimedOut));
+    assert_eq!(
+        c.state(),
+        ClientState::Disconnected(DisconnectReason::TimedOut)
+    );
 }
 
 #[test]
@@ -289,14 +298,24 @@ fn messages_both_ways_and_send_to_all() {
         w.add_client(ClientConfig::default(), None);
     }
     w.connect_all();
-    w.server.send_to_all(Channel::Reliable, b"round start").unwrap();
-    w.server.send_to_all(Channel::Unreliable, b"snapshot").unwrap();
+    w.server
+        .send_to_all(Channel::Reliable, b"round start")
+        .unwrap();
+    w.server
+        .send_to_all(Channel::Unreliable, b"snapshot")
+        .unwrap();
     w.clients[1].send(Channel::Reliable, b"hi from 1").unwrap();
     w.step();
     w.step();
     for i in 0..3 {
-        assert_eq!(w.client_messages(i, Channel::Reliable), vec![b"round start".to_vec()]);
-        assert_eq!(w.client_messages(i, Channel::Unreliable), vec![b"snapshot".to_vec()]);
+        assert_eq!(
+            w.client_messages(i, Channel::Reliable),
+            vec![b"round start".to_vec()]
+        );
+        assert_eq!(
+            w.client_messages(i, Channel::Unreliable),
+            vec![b"snapshot".to_vec()]
+        );
     }
     assert_eq!(
         w.server_messages(Channel::Reliable),
@@ -333,13 +352,22 @@ fn reliable_in_order_under_loss_and_reorder() {
                     sent_c += 1;
                 }
             }
-            if sent_s < total && w.server.send(id, Channel::Reliable, &sent_s.to_le_bytes()).is_ok() {
+            if sent_s < total
+                && w.server
+                    .send(id, Channel::Reliable, &sent_s.to_le_bytes())
+                    .is_ok()
+            {
                 sent_s += 1;
             }
         }
         w.step();
         ticks += 1;
-        assert!(ticks < 64 * 120, "stalled: c->s {} s->c {}", w.server_messages(Channel::Reliable).len(), w.client_messages(0, Channel::Reliable).len());
+        assert!(
+            ticks < 64 * 120,
+            "stalled: c->s {} s->c {}",
+            w.server_messages(Channel::Reliable).len(),
+            w.client_messages(0, Channel::Reliable).len()
+        );
     }
     let to_server: Vec<u32> = w
         .server_messages(Channel::Reliable)
@@ -374,7 +402,9 @@ fn unreliable_does_not_stall() {
     w.connect_all();
     let ticks = 64 * 10;
     for t in 0..ticks as u32 {
-        w.clients[0].send(Channel::Unreliable, &t.to_le_bytes()).unwrap();
+        w.clients[0]
+            .send(Channel::Unreliable, &t.to_le_bytes())
+            .unwrap();
         let _ = w.clients[0].send(Channel::Reliable, &t.to_le_bytes());
         w.step();
     }
@@ -387,7 +417,10 @@ fn unreliable_does_not_stall() {
     let mut seen = std::collections::HashSet::new();
     for (_, m) in &msgs {
         let t = u32::from_le_bytes(m[..].try_into().unwrap());
-        assert!(seen.insert(t), "unreliable message {t} delivered twice (dup filter)");
+        assert!(
+            seen.insert(t),
+            "unreliable message {t} delivered twice (dup filter)"
+        );
     }
 }
 
@@ -400,7 +433,9 @@ fn unreliable_latency_is_bounded_under_loss() {
     let mut worst = Duration::ZERO;
     let mut sent_at = std::collections::HashMap::new();
     for t in 0..(64 * 5) as u32 {
-        w.clients[0].send(Channel::Unreliable, &t.to_le_bytes()).unwrap();
+        w.clients[0]
+            .send(Channel::Unreliable, &t.to_le_bytes())
+            .unwrap();
         let _ = w.clients[0].send(Channel::Reliable, &[0; 200]);
         sent_at.insert(t, w.now);
         let before = w.server_events.len();
@@ -415,7 +450,10 @@ fn unreliable_latency_is_bounded_under_loss() {
     // 30 ms latency + 20 ms jitter + 50 ms reorder, plus 3 ticks of rounding: the
     // simulator releases on the next call after the deadline, the server reads on its
     // next update, and we stamp `sent_at` one tick before the flush.
-    assert!(worst <= Duration::from_millis(100) + 3 * TICK, "worst {worst:?}");
+    assert!(
+        worst <= Duration::from_millis(100) + 3 * TICK,
+        "worst {worst:?}"
+    );
 }
 
 #[test]
@@ -517,7 +555,11 @@ impl<S: Socket> Socket for Tap<S> {
         self.log.lock().unwrap().push(data.to_vec());
         self.inner.send_to(now, data, to)
     }
-    fn recv_from(&mut self, now: Instant, buf: &mut [u8]) -> io::Result<Option<(usize, SocketAddr)>> {
+    fn recv_from(
+        &mut self,
+        now: Instant,
+        buf: &mut [u8],
+    ) -> io::Result<Option<(usize, SocketAddr)>> {
         self.inner.recv_from(now, buf)
     }
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -606,7 +648,11 @@ fn garbage_and_foreign_packets_are_ignored() {
                 _ => addr(SERVER),
             }
         };
-        let to = if rng.chance(0.5) { addr(SERVER) } else { client_addr };
+        let to = if rng.chance(0.5) {
+            addr(SERVER)
+        } else {
+            client_addr
+        };
         net.inject(from, to, &pkt);
         if round % 50 == 0 {
             tick(&mut server, &mut client, &mut now);

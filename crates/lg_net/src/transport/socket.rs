@@ -28,7 +28,11 @@ pub trait Socket: Send {
     /// `Ok(None)` if nothing is waiting. A datagram longer than `buf` is truncated (or
     /// reported as an error, depending on the OS); the transport then drops it because its
     /// buffer is one byte bigger than the largest valid packet.
-    fn recv_from(&mut self, now: Instant, buf: &mut [u8]) -> io::Result<Option<(usize, SocketAddr)>>;
+    fn recv_from(
+        &mut self,
+        now: Instant,
+        buf: &mut [u8],
+    ) -> io::Result<Option<(usize, SocketAddr)>>;
 
     /// The local address, if it has one.
     fn local_addr(&self) -> io::Result<SocketAddr>;
@@ -57,7 +61,11 @@ impl Socket for UdpSocket {
         self.inner.send_to(data, to).map(|_| ())
     }
 
-    fn recv_from(&mut self, _now: Instant, buf: &mut [u8]) -> io::Result<Option<(usize, SocketAddr)>> {
+    fn recv_from(
+        &mut self,
+        _now: Instant,
+        buf: &mut [u8],
+    ) -> io::Result<Option<(usize, SocketAddr)>> {
         match self.inner.recv_from(buf) {
             Ok(r) => Ok(Some(r)),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
@@ -125,8 +133,16 @@ impl Socket for MemorySocket {
         Ok(())
     }
 
-    fn recv_from(&mut self, _now: Instant, buf: &mut [u8]) -> io::Result<Option<(usize, SocketAddr)>> {
-        let item = self.net.lock().get_mut(&self.addr).and_then(|q| q.pop_front());
+    fn recv_from(
+        &mut self,
+        _now: Instant,
+        buf: &mut [u8],
+    ) -> io::Result<Option<(usize, SocketAddr)>> {
+        let item = self
+            .net
+            .lock()
+            .get_mut(&self.addr)
+            .and_then(|q| q.pop_front());
         Ok(item.map(|(from, data)| {
             // Truncate like a real UDP socket does.
             let n = data.len().min(buf.len());
