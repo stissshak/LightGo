@@ -27,11 +27,12 @@
 //! left (counter-clockwise from above); positive pitch looks up. The player is an
 //! axis-aligned box whose *bottom center* is [`MoveState::position`] (the feet).
 //!
-//! Determinism caveat: we only use IEEE-754 `+ - * / sqrt` and `sin/cos` on `f32`. The basic
-//! ops are bit-exact everywhere. `sin/cos` come from the platform math library, so
-//! client and server must run the same OS/libm (true for our Linux server + Linux/Windows
-//! x86_64 clients in practice, but not guaranteed). If that ever bites, switch to a
-//! software `sin/cos` (e.g. the `libm` crate).
+//! Determinism: this module only uses IEEE-754 `+ - * / sqrt` (correctly rounded, so
+//! bit-exact on every machine) and trig from [`sim_math`](crate::sim_math), which wraps the
+//! pure-Rust `libm` crate instead of the platform's C math library. `std` trig, `powf`,
+//! `mul_add`, and glam helpers that call trig internally (`Quat::from_rotation_y`, ...) are
+//! forbidden here by `crates/lg_engine/clippy.toml`. See the "Determinism rules" section of
+//! `docs/learn/04-game-loop-and-movement.md`.
 
 mod collision;
 
@@ -42,6 +43,7 @@ use std::f32::consts::{PI, TAU};
 use lg_math::{Quat, Vec2, Vec3};
 
 use crate::input::PlayerInput;
+use crate::sim_math;
 
 /// Distance kept between the player box and any surface after a collision (meters).
 /// Staying a hair *outside* surfaces means the next sweep starts cleanly outside instead of
@@ -131,13 +133,14 @@ impl MoveConfig {
     /// Initial upward speed of a jump: from `v^2 = 2 g h` (energy conservation).
     #[must_use]
     pub fn jump_speed(&self) -> f32 {
-        (2.0 * self.gravity * self.jump_height).sqrt()
+        sim_math::sqrt(2.0 * self.gravity * self.jump_height)
     }
 
     /// Set the slope limit in degrees (converted to `min_ground_normal_y = cos(angle)`).
     #[must_use]
     pub fn with_max_slope_degrees(mut self, degrees: f32) -> Self {
-        self.min_ground_normal_y = degrees.to_radians().cos();
+        // `to_radians` is a single multiply (deterministic); `cos` goes through libm.
+        self.min_ground_normal_y = sim_math::cos(degrees.to_radians());
         self
     }
 
@@ -195,13 +198,13 @@ impl MoveState {
     /// Body rotation: yaw only (the body doesn't tilt when you look up).
     #[must_use]
     pub fn body_rotation(&self) -> Quat {
-        Quat::from_rotation_y(self.yaw)
+        sim_math::quat_from_rotation_y(self.yaw)
     }
 
     /// View rotation: yaw then pitch. The camera looks down its local -Z.
     #[must_use]
     pub fn view_rotation(&self) -> Quat {
-        Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch)
+        sim_math::quat_from_rotation_y(self.yaw) * sim_math::quat_from_rotation_x(self.pitch)
     }
 
     #[must_use]
@@ -374,11 +377,14 @@ fn accelerate(velocity: &mut Vec3, wish_dir: Vec3, cap: f32, wish_speed: f32, ac
 
 /// Horizontal forward and right vectors for a yaw angle.
 fn flat_basis(yaw: f32) -> (Vec3, Vec3) {
-    let (sin, cos) = yaw.sin_cos();
+    let (sin, cos) = sim_math::sin_cos(yaw);
     (Vec3::new(-sin, 0.0, -cos), Vec3::new(cos, 0.0, -sin))
 }
 
 /// Wrap to `[-pi, pi)` so yaw never grows large (large floats lose precision).
+///
+/// `rem_euclid` is built on float `%` (C `fmod`), whose exact result is always
+/// representable, so every correct implementation returns the same bits: deterministic.
 fn wrap_angle(a: f32) -> f32 {
     (a + PI).rem_euclid(TAU) - PI
 }

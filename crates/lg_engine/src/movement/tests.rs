@@ -189,7 +189,7 @@ fn slope_limit() {
         AabbWorld {
             boxes: vec![],
             half_spaces: vec![HalfSpace {
-                normal: Vec3::new(a.sin(), a.cos(), 0.0),
+                normal: Vec3::new(sim_math::sin(a), sim_math::cos(a), 0.0),
                 distance: 0.0,
             }],
         }
