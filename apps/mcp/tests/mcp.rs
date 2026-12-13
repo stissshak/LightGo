@@ -156,6 +156,7 @@ fn handshake_list_and_call_through_serve() {
         "play",
         "pause",
         "step",
+        "stop",
         "execute_command",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
@@ -479,7 +480,7 @@ fn offline_world_tools_with_undo_and_helpful_errors() {
     assert!(err.contains("invalid_arguments"), "{err}");
 
     // App tools need a live app, and say how to get one.
-    for tool in ["screenshot", "get_logs", "play", "pause", "step"] {
+    for tool in ["screenshot", "get_logs", "play", "pause", "step", "stop"] {
         let err = fails(&mut s, tool, json!({}));
         assert!(err.contains("no live app connected"), "{tool}: {err}");
         assert!(err.contains("headless_host"), "{tool}: {err}");
@@ -730,6 +731,11 @@ fn live_mode_against_the_headless_host() {
     ok(&mut s, "step", json!({"ticks": 5}));
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(tick(&mut s), t0 + 5);
+    ok(&mut s, "play", json!({}));
+    // Stop: the demo host has no play mode and pauses instead (the editor leaves play).
+    let r = ok(&mut s, "stop", json!({}));
+    assert_eq!(r["stopped"], true, "{r}");
+    assert_eq!(ok(&mut s, "status", json!({}))["status"]["paused"], true);
     ok(&mut s, "play", json!({}));
 
     // Screenshot: MCP image content with a valid PNG.

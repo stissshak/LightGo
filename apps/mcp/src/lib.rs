@@ -488,6 +488,9 @@ impl McpServer {
             Action::Step => self
                 .app_call("step", args.clone(), CALL_TIMEOUT)
                 .map(ToolOutput::Json),
+            Action::Stop => self
+                .app_call("stop", json!({}), CALL_TIMEOUT)
+                .map(ToolOutput::Json),
         }
     }
 
