@@ -70,8 +70,13 @@ name; optionally `MaterialOverride` for its color.
 1. **Meshes:** only these (the default mesh library; all are unit cubes -0.5..0.5 with
    their own color): `floor_cube/0` grey, `wall_cube/0` sand, `pillar_cube/0` blue,
    `stairs_cube/0` orange, `platform_cube/0` yellow, `ledge_cube/0` red, `crate_cube/0`
-   brown, `corridor_cube/0` green. Live, `status` lists what the app loaded. Any other
-   name is rejected (`rejected`, with the valid list).
+   brown, `corridor_cube/0` green (floor, walls, crates and platform are textured: tiles,
+   bricks, planks, mapped in world units so any scale keeps the texture size; pillars
+   are polished metal). Live, `status` lists what the app loaded. A scene may add glTF
+   *mesh libraries* (`"mesh_libraries": [...]` in the scene file): their meshes are named
+   `<file stem>/<mesh>/<primitive>`, are any shape (size their `BoxCollider` yourself),
+   and `status.mesh_libraries` says which loaded. Any other name is rejected (`rejected`,
+   with the valid list).
 2. **Placing a box** with corners `min`..`max`: `translation = (min + max) / 2`,
    `scale = max - min`, rotation identity, `BoxCollider {}`. The default collider (center
    0, half extents 0.5) is the unit cube, so it **matches the visual** at any scale. Never
@@ -174,8 +179,11 @@ its stairs: move the group in one `batch`.
 
 ### 4.4 Recolor
 
-`MaterialOverride` replaces one entity's color (linear RGBA; alpha is ignored). Add it the
-first time, then change it with `set_field`; `remove_component` restores the mesh color.
+`MaterialOverride` replaces one entity's color (linear RGBA; alpha = how much it replaces
+the material's color, 1 = fully, 0 = not at all; a texture still multiplies it). Optional
+`roughness` (0 mirror .. 1 matte), `metallic` (0 or 1) and `emissive` (linear RGB glow)
+override the material too (`null` = keep). Add it the first time, then change it with
+`set_field`; `remove_component` restores the mesh material.
 
 ```json recipe=recolor
 {"name": "add_component", "arguments": {"entity": "platform", "component": "MaterialOverride", "value": {"base_color": [0.1, 0.5, 0.9, 1]}}}
@@ -284,7 +292,8 @@ lighting a room). Every level has a "Sun" (added on load if it has no directiona
 
 The `Environment` resource holds the sky colors (`zenith_color`, `horizon_color`,
 `ground_color`), the ambient light (`ambient_sky_color`, `ambient_ground_color`,
-`ambient_intensity`) and `exposure` (linear; x2 = one stop brighter). Unlike `MoveConfig`
+`ambient_intensity`), `exposure` (linear; x2 = one stop brighter) and `shadow_samples`
+(1..8 shadow rays per light per pixel: smoother soft shadows, slower). Unlike `MoveConfig`
 it is saved in scene files. For a night scene: lower the sun's `illuminance`, darken the
 sky and ambient colors, and add point lights.
 
