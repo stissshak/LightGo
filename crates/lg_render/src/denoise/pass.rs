@@ -560,8 +560,8 @@ mod tests {
 
     #[test]
     fn bindings_match_gbuffer_glsl() {
-        // 18 images in 11 bindings; binding numbers are 0..=10 in order.
-        assert_eq!(BINDINGS.iter().map(|&(_, c)| c).sum::<u32>(), 18);
+        // 19 images in 12 bindings; binding numbers are 0..=11 in order.
+        assert_eq!(BINDINGS.iter().map(|&(_, c)| c).sum::<u32>(), 19);
         for (i, &(b, _)) in BINDINGS.iter().enumerate() {
             assert_eq!(b as usize, i);
         }

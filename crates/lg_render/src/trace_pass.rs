@@ -241,7 +241,12 @@ impl TracePass {
             )?;
         }
 
-        this.pipeline = create_compute(d, this.pipeline_layout, shader::RT_SCENE_COMP, "rt_scene.comp")?;
+        this.pipeline = create_compute(
+            d,
+            this.pipeline_layout,
+            shader::RT_SCENE_COMP,
+            "rt_scene.comp",
+        )?;
         this.hybrid_pipeline = create_compute(
             d,
             this.pipeline_layout,
@@ -323,6 +328,9 @@ impl TracePass {
 
     /// Record the dispatch: one invocation per pixel of `extent`, using frame `frame`'s set.
     /// The G-buffer images (`gbuffer` set) are always in the GENERAL layout.
+    /// `raster_primary`: run `hybrid_shade.comp` (visibility from the raster pass, see
+    /// `raster_pass.rs`) instead of `rt_scene.comp`.
+    #[allow(clippy::too_many_arguments)] // all distinct per-dispatch inputs
     pub fn record(
         &self,
         cmd: vk::CommandBuffer,

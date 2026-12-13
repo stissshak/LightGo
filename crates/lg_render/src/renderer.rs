@@ -1315,7 +1315,10 @@ impl Renderer {
             for inst in &self.instance_list {
                 let mesh = inst.instance_custom_index_and_mask.low_24() as usize;
                 let (info, index_count) = if mesh < scene_meshes {
-                    (self.scene.mesh_infos[mesh], self.scene.meshes[mesh].index_count)
+                    (
+                        self.scene.mesh_infos[mesh],
+                        self.scene.meshes[mesh].index_count,
+                    )
                 } else {
                     let i = mesh - scene_meshes;
                     let count = self

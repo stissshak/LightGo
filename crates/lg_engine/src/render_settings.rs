@@ -398,6 +398,23 @@ mod tests {
             r.set_path(&mut world, "sharpen", Value::Float(-0.1))
                 .is_err()
         );
+        // Primary visibility (docs/learn/18): enum by variant name, RT by default.
+        assert_eq!(
+            RenderSettings::default().primary,
+            PrimaryVisibility::RayTraced
+        );
+        r.set_path(&mut world, "primary", Value::from("Raster"))
+            .unwrap();
+        assert_eq!(
+            world.resource::<RenderSettings>().unwrap().primary,
+            PrimaryVisibility::Raster
+        );
+        assert!(
+            r.set_path(&mut world, "primary", Value::from("PathTraced"))
+                .is_err()
+        );
+        let built: RenderSettings = lg_reflect::from_json(r#"{"primary": "Raster"}"#).unwrap();
+        assert_eq!(built.primary, PrimaryVisibility::Raster);
         // Partial JSON fills the rest from Default.
         let built: RenderSettings = lg_reflect::from_json(r#"{"denoiser": false}"#).unwrap();
         assert_eq!(
@@ -449,6 +466,18 @@ mod tests {
         for aa in AntiAliasing::ALL {
             assert_eq!(AntiAliasing::from_name(aa.name()), Some(aa));
         }
+    }
+
+    #[test]
+    fn primary_visibility_names_round_trip() {
+        for p in PrimaryVisibility::ALL {
+            assert_eq!(PrimaryVisibility::from_name(p.name()), Some(p));
+        }
+        assert_eq!(
+            PrimaryVisibility::from_name(" Hybrid "),
+            Some(PrimaryVisibility::Raster)
+        );
+        assert_eq!(PrimaryVisibility::from_name("pathtraced"), None);
     }
 
     #[test]

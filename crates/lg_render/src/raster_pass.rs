@@ -337,18 +337,15 @@ impl Drop for RasterPass {
 
 fn create_pipeline(device: &ash::Device, layout: vk::PipelineLayout) -> Result<vk::Pipeline> {
     let vert = shader::create_module(device, shader::GBUFFER_RASTER_VERT, "gbuffer_raster.vert")?;
-    let frag = match shader::create_module(
-        device,
-        shader::GBUFFER_RASTER_FRAG,
-        "gbuffer_raster.frag",
-    ) {
-        Ok(module) => module,
-        Err(err) => {
-            // SAFETY: the module was just created and is used by nothing.
-            unsafe { device.destroy_shader_module(vert, None) };
-            return Err(err);
-        }
-    };
+    let frag =
+        match shader::create_module(device, shader::GBUFFER_RASTER_FRAG, "gbuffer_raster.frag") {
+            Ok(module) => module,
+            Err(err) => {
+                // SAFETY: the module was just created and is used by nothing.
+                unsafe { device.destroy_shader_module(vert, None) };
+                return Err(err);
+            }
+        };
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
@@ -429,7 +426,11 @@ mod tests {
     fn push_constants_layout() {
         let push = RasterPush {
             view_proj: Mat4::from_scale(Vec3::splat(2.0)),
-            rows: [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]],
+            rows: [
+                [1.0, 2.0, 3.0, 4.0],
+                [5.0, 6.0, 7.0, 8.0],
+                [9.0, 10.0, 11.0, 12.0],
+            ],
             position_address: 0x0000_0001_0000_0010,
             attribute_address: 0x20,
             index_address: 0x30,
@@ -476,7 +477,11 @@ mod tests {
     }
 
     #[test]
-    fn jittered_projection_moves_pixels_by_the_jitter() {
+    fn jittered_projection_samples_at_pixel_center_plus_jitter() {
+        // `jitter` is where the *sample* moves (the RT path's ray through a pixel center
+        // goes through `pixel + 0.5 + jitter` of the unjittered image). Equivalently a
+        // fixed scene point lands `-jitter` pixels away in the jittered image: the
+        // rasterizer, testing pixel centers, then samples the scene at center + jitter.
         let size = Vec2::new(1920.0, 1080.0);
         let proj = dmath::projection(1.2, size.x / size.y);
         let jitter = Vec2::new(0.25, -0.375);
@@ -486,7 +491,10 @@ mod tests {
         let (b, _) = device_depth(jittered, p);
         // NDC -> pixels: half the size per NDC unit.
         let moved = (b.truncate() - a.truncate()) * size * 0.5;
-        assert!((moved - jitter).length() < 1e-3, "moved {moved}, jitter {jitter}");
+        assert!(
+            (moved + jitter).length() < 1e-3,
+            "moved {moved}, jitter {jitter}"
+        );
         // Depth is not jittered.
         assert!((a.z - b.z).abs() < 1e-6);
     }
