@@ -411,12 +411,15 @@ impl Menu {
         let size = (o.size().x as u32, o.size().y as u32);
         let l = layout(self.page, size);
         let px = l.ui as f32;
-        // Dim the game so the panel reads as "paused" and the text has contrast.
-        o.rect(Vec2::ZERO, o.size(), Color::BLACK.with_alpha(0.45));
+        // Dim the game so the panel reads as "paused" and the text has contrast. The
+        // overlay blends in *linear* light (see `Color::to_linear`), where black at alpha
+        // 0.45 only darkens by about a quarter on screen; 0.7 looks like "half as bright".
+        o.rect(Vec2::ZERO, o.size(), Color::BLACK.with_alpha(0.7));
+        // Nearly opaque, for the same reason: at 0.9 the brick texture still shows.
         o.rect(
             l.panel_min,
             l.panel_size,
-            Color::rgba(0.07, 0.08, 0.1, 0.92),
+            Color::rgba(0.07, 0.08, 0.1, 0.97),
         );
         o.rect_outline(l.panel_min, l.panel_size, px, Color::rgb(0.35, 0.4, 0.5));
         let title = match self.page {
