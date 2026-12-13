@@ -13,9 +13,13 @@
 //!    delta baseline. Done *before* building this tick's snapshots so they can already use
 //!    the newest baseline (smaller packets).
 //! 3. Events: joins, leaves, and input messages (`receive_input` buffers them by tick).
-//! 4. `replication.tick()`: every player moves by exactly one input.
-//! 5. One snapshot per client (it differs per client: own state + delta baseline).
-//! 6. `transport.flush(now)`: put everything queued this tick on the wire *now*, not a
+//! 4. Combat, before movement: respawns due this tick (see [`crate::combat`]).
+//! 5. `replication.tick()`: every player moves by exactly one input.
+//! 6. Combat, after movement: weapons fire with the input just simulated, lag-compensated
+//!    hitscan, rockets, damage, deaths, knockback. Kill feed / spawns go out on the
+//!    reliable channel; hit markers and explosions ride in the snapshots.
+//! 7. One snapshot per client (it differs per client: own state + delta baseline).
+//! 8. `transport.flush(now)`: put everything queued this tick on the wire *now*, not a
 //!    tick later.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -23,9 +27,10 @@ use std::time::Instant;
 
 use lg_core::Tick;
 use lg_engine::{AabbWorld, MoveConfig};
-use lg_net::replication::{self, ServerReplication};
+use lg_net::replication::{self, ReliableMessage, ServerReplication};
 use lg_net::transport::{Channel, ClientId, SendTicket, Server, ServerEvent};
 
+use crate::combat::{Combat, CombatOutbox, CombatStats};
 use crate::spawn::spawn_point;
 use crate::{TICK_RATE_HZ, move_config};
 
@@ -59,6 +64,11 @@ pub struct PlayerReport {
     /// Snapshot payload bytes sent since the previous report (≈ bytes/s when called once
     /// per second).
     pub snapshot_bytes: u64,
+    /// Largest snapshot sent to this player so far (bytes; the limit is 1174).
+    pub max_snapshot_bytes: u64,
+    pub health: u8,
+    pub kills: u16,
+    pub deaths: u16,
 }
 
 /// The authoritative game server: transport + replication + collision.
@@ -70,6 +80,7 @@ pub struct GameServer {
     books: BTreeMap<ClientId, ClientBook>,
     /// Input messages that failed to decode (garbage, or a different game version).
     bad_inputs: u64,
+    combat: Combat,
 }
 
 /// Replication identifies players by `u32`; the transport by slot number. We simply use
@@ -99,6 +110,7 @@ impl GameServer {
             move_cfg,
             books: BTreeMap::new(),
             bad_inputs: 0,
+            combat: Combat::new(move_cfg, TICK_RATE_HZ),
         }
     }
 
@@ -134,6 +146,7 @@ impl GameServer {
                 ServerEvent::Disconnected(id, why) => {
                     log::info!("Player {} left ({why:?})", id.0);
                     self.replication.disconnect(player_id(id));
+                    self.combat.remove_player(player_id(id));
                     self.books.remove(&id);
                 }
                 ServerEvent::Message(id, Channel::Unreliable, bytes) => {
@@ -145,16 +158,28 @@ impl GameServer {
                     }
                 }
                 ServerEvent::Message(id, Channel::Reliable, bytes) => {
-                    // Nothing uses the reliable channel yet (chat, kills: later).
+                    // Clients send nothing reliable yet (chat: later).
                     log::debug!("Player {}: ignoring {} reliable bytes", id.0, bytes.len());
                 }
             }
         }
 
-        // 4. Simulate.
+        // 4 + 5 + 6. Simulate: respawns, movement, combat.
+        let mut out = CombatOutbox::default();
+        let next = self.replication.current_tick().next();
+        self.combat
+            .before_tick(next, &mut self.replication, &self.world, &mut out);
         let tick = self.replication.tick(&self.world);
+        self.combat
+            .after_tick(tick, &mut self.replication, &self.world, &mut out);
+        for msg in &out.reliable {
+            self.log_reliable(msg);
+            if let Err(e) = self.transport.send_to_all(Channel::Reliable, &msg.encode()) {
+                log::warn!("Reliable message not sent: {e}");
+            }
+        }
 
-        // 5. Snapshots.
+        // 7. Snapshots.
         if self.replication.is_snapshot_tick() {
             for (&id, book) in &mut self.books {
                 let Some((snap_tick, bytes)) = self.replication.build_snapshot(player_id(id))
@@ -173,9 +198,30 @@ impl GameServer {
             }
         }
 
-        // 6. Network out.
+        // 8. Network out.
         self.transport.flush(now);
         tick
+    }
+
+    fn log_reliable(&self, msg: &ReliableMessage) {
+        match *msg {
+            ReliableMessage::Kill {
+                killer,
+                victim,
+                weapon,
+                headshot,
+                ..
+            } => log::info!(
+                "Kill: player {killer} -> player {victim} ({}{})",
+                lg_engine::combat::WEAPONS
+                    .get(usize::from(weapon))
+                    .map_or("?", |w| w.name),
+                if headshot { ", headshot" } else { "" }
+            ),
+            ReliableMessage::Spawn { player, .. } => {
+                log::info!("Player {player} respawned");
+            }
+        }
     }
 
     fn on_connected(&mut self, id: ClientId) {
@@ -187,6 +233,7 @@ impl GameServer {
             self.replication
                 .set_state(pid, lg_engine::MoveState { yaw, ..state });
         }
+        self.combat.add_player(pid, &mut self.replication);
         self.books.insert(id, ClientBook::default());
         log::info!(
             "Player {} joined from {} -> spawn ({:.2}, {:.2}, {:.2})",
@@ -228,6 +275,11 @@ impl GameServer {
         for (&id, book) in &mut self.books {
             let net = self.transport.stats(id).unwrap_or_default();
             let rep = self.replication.stats(player_id(id)).unwrap_or_default();
+            let fighter = self
+                .combat
+                .fighter(player_id(id))
+                .copied()
+                .unwrap_or_default();
             out.push(PlayerReport {
                 id,
                 rtt_ms: net.rtt.as_secs_f32() * 1000.0,
@@ -235,6 +287,10 @@ impl GameServer {
                 missed_inputs: rep.inputs_missed - book.last_missed,
                 missed_total: rep.inputs_missed,
                 snapshot_bytes: rep.snapshot_bytes - book.last_snapshot_bytes,
+                max_snapshot_bytes: rep.max_snapshot_bytes,
+                health: fighter.health,
+                kills: fighter.kills,
+                deaths: fighter.deaths,
             });
             book.last_missed = rep.inputs_missed;
             book.last_snapshot_bytes = rep.snapshot_bytes;
@@ -272,5 +328,15 @@ impl GameServer {
     #[must_use]
     pub fn world(&self) -> &AabbWorld {
         &self.world
+    }
+
+    #[must_use]
+    pub fn combat(&self) -> &Combat {
+        &self.combat
+    }
+
+    #[must_use]
+    pub fn combat_stats(&self) -> CombatStats {
+        self.combat.stats()
     }
 }

@@ -160,6 +160,23 @@ impl Prediction {
         input
     }
 
+    /// Rewrite stored (not yet confirmed) inputs in place: `f(tick, &mut input)` for each.
+    /// States are *not* recomputed now; the next server state that disagrees triggers the
+    /// usual rewind + replay, which then uses the rewritten inputs.
+    ///
+    /// Why: when the client learns it died on tick `d`, the server will have frozen its
+    /// inputs from `d + 1` on (dead players only look around), but the ring still holds the
+    /// running/jumping inputs we predicted with. Left alone, every replay would repeat that
+    /// mistake and each following snapshot would correct us again. Rewriting them once
+    /// makes the very next replay right.
+    pub fn map_inputs(&mut self, mut f: impl FnMut(Tick, &mut PlayerInput)) {
+        for e in &mut self.ring {
+            if let Some(input) = &mut e.input {
+                f(e.tick, input);
+            }
+        }
+    }
+
     /// The newest `k` inputs (oldest first), for the [`InputMessage`](super::InputMessage).
     #[must_use]
     pub fn recent_inputs(&self, k: usize) -> Vec<PlayerInput> {

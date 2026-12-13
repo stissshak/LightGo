@@ -157,6 +157,20 @@ impl ClientReplication {
         self.newest
     }
 
+    /// A decoded snapshot still in the history (the game layer reads the combat state,
+    /// projectiles and events from it after [`ClientReplication::receive_snapshot`]).
+    #[must_use]
+    pub fn snapshot(&self, tick: Tick) -> Option<&Snapshot> {
+        let i = self.history.partition_point(|s| s.tick < tick);
+        self.history.get(i).filter(|s| s.tick == tick)
+    }
+
+    /// The newest decoded snapshot.
+    #[must_use]
+    pub fn newest_snapshot(&self) -> Option<&Snapshot> {
+        self.snapshot(self.newest?)
+    }
+
     /// Round-trip time from the transport.
     pub fn set_rtt(&mut self, rtt_secs: f32) {
         self.clock.set_rtt(rtt_secs);
@@ -302,6 +316,13 @@ impl ClientReplication {
         world: &dyn CollisionWorld,
     ) -> Option<PlayerInput> {
         self.prediction.as_mut().map(|p| p.predict(input, world))
+    }
+
+    /// Rewrite the not-yet-confirmed predicted inputs (see [`Prediction::map_inputs`]).
+    pub fn map_predicted_inputs(&mut self, f: impl FnMut(Tick, &mut PlayerInput)) {
+        if let Some(p) = &mut self.prediction {
+            p.map_inputs(f);
+        }
     }
 
     /// The [`InputMessage`] payload to send now: the newest inputs + the newest snapshot

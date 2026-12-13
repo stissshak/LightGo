@@ -5,6 +5,7 @@
 //! cargo run -p server --example bot_client -- --connect 127.0.0.1:27015 --secs 10
 //! LIGHTGO_NETSIM="latency=40,jitter=5,loss=2" cargo run -p server --example bot_client
 //! cargo run -p server --example bot_client -- --script circle --secs 30   # walk in circles
+//! cargo run -p server --example bot_client -- --script shoot --secs 20    # fight
 //! ```
 //!
 //! It runs the same [`NetSession`] as the windowed client; only the input source differs
@@ -15,7 +16,7 @@
 //! 3 = too many prediction corrections (more than [`max_corrections`]).
 //!
 //! Options (env in parentheses): `--connect ADDR` (`LIGHTGO_CONNECT`, default
-//! 127.0.0.1:27015), `--secs N` play time (default 10), `--script demo|circle|idle`
+//! 127.0.0.1:27015), `--secs N` play time (default 10), `--script demo|circle|idle|shoot`
 //! (default demo), `--fps N` frames per second (default 120: deliberately not 64, like a real
 //! client), `LIGHTGO_NETSIM`, `LIGHTGO_LEVEL` (must match the server's).
 
@@ -26,7 +27,7 @@ use anyhow::{Context, Result, bail};
 use lg_core::Tick;
 use lg_engine::PlayerInput;
 use lg_engine::demo::scripted_input;
-use lg_game::{NetSession, NetStatus};
+use lg_game::{AimBot, BotConfig, NetSession, NetStatus};
 use lg_math::Vec2;
 use lg_net::transport::SimConfig;
 
@@ -45,6 +46,9 @@ enum Script {
     Circle,
     /// Stand still at the spawn point (a static target for checking how players look).
     Idle,
+    /// Fight: turn toward the nearest visible enemy (as drawn, with some aim error), fire
+    /// the rifle when on target, strafe left/right. See `lg_game::AimBot`.
+    Shoot,
 }
 
 struct Options {
@@ -69,9 +73,12 @@ struct Options {
 /// So we allow one round trip of ticks + 4, plus 2% of the predicted ticks for long runs on
 /// bad links. A determinism bug or broken clock sync corrects on nearly *every* snapshot
 /// (~64 per second), far above this.
-fn max_corrections(predicted_ticks: u64, rtt_secs: f64) -> u64 {
+///
+/// Combat adds a few that are expected: each death (the server freezes us one tick
+/// before we know), each respawn (teleport) and each rocket knockback is one correction.
+fn max_corrections(predicted_ticks: u64, rtt_secs: f64, deaths: u64) -> u64 {
     let startup = (rtt_secs * f64::from(lg_game::TICK_RATE_HZ)).ceil() as u64 + 4;
-    startup + predicted_ticks / 50
+    startup + predicted_ticks / 50 + 3 * deaths
 }
 
 fn main() -> Result<()> {
@@ -102,6 +109,14 @@ fn main() -> Result<()> {
     let mut first_tick: Option<Tick> = None;
     let mut seen_remote = 0usize;
     let mut stats_at = start + Duration::from_secs(1);
+    // Seeded by the process id so two bots don't share their aim noise.
+    let mut aim = AimBot::new(
+        BotConfig {
+            aim_error: 0.03,
+            ..BotConfig::default()
+        },
+        u64::from(std::process::id()),
+    );
 
     // --- Play ---
     loop {
@@ -109,9 +124,16 @@ fn main() -> Result<()> {
         let dt = (now - last).as_secs_f32();
         last = now;
         let script = opts.script;
+        if script == Script::Shoot {
+            aim.plan(&session);
+        }
         session.frame(now, dt, &mut |tick, _| {
             let first = *first_tick.get_or_insert(tick);
-            bot_input(script, Tick(tick.0 - first.0), tick)
+            if script == Script::Shoot {
+                aim.input(tick)
+            } else {
+                bot_input(script, Tick(tick.0 - first.0), tick)
+            }
         });
 
         match session.status() {
@@ -166,7 +188,22 @@ fn main() -> Result<()> {
     let rep = session.replication().stats();
     let net = session.transport_stats().unwrap_or_default();
     let predicted = session.predicted_ticks();
-    let limit = max_corrections(predicted, net.rtt.as_secs_f64());
+    let cs = session.combat_stats();
+    let hud = session.hud();
+    let limit = max_corrections(predicted, net.rtt.as_secs_f64(), cs.deaths_seen);
+    let max_snapshot = avg_snapshot(&session);
+    log::info!(
+        "Bot combat: shots {} | hits confirmed {} ({:.0}%) | kills {} | deaths {} | weapon corrections {} | \
+         kill feed msgs {} | explosions {} | avg snapshot {max_snapshot} B",
+        cs.shots_predicted,
+        cs.hits_confirmed,
+        100.0 * cs.hits_confirmed as f64 / cs.shots_predicted.max(1) as f64,
+        hud.kills,
+        hud.deaths,
+        cs.weapon_corrections,
+        cs.kill_messages,
+        cs.explosions_seen,
+    );
     log::info!(
         "Bot result: predicted {predicted} ticks | corrections {} (limit {}) | resets while playing {} | \
          snapshots {} (rejected {}, bad {}) | rtt {:.1} ms | loss {:.1}% | most remote \
@@ -186,6 +223,13 @@ fn main() -> Result<()> {
         std::process::exit(3);
     }
     Ok(())
+}
+
+/// Average snapshot size received (bytes / snapshots). The server's status log prints the
+/// exact maximum per player.
+fn avg_snapshot(session: &NetSession) -> u64 {
+    let st = session.replication().stats();
+    st.snapshot_bytes / st.snapshots_received.max(1)
 }
 
 fn log_stats(session: &NetSession) {
@@ -214,7 +258,7 @@ fn bot_input(script: Script, rel: Tick, tick: Tick) -> PlayerInput {
             jump: rel.0 % 96 < 2,
             ..PlayerInput::default()
         },
-        Script::Idle => PlayerInput::default(),
+        Script::Idle | Script::Shoot => PlayerInput::default(),
     };
     // The script's own tick numbers are relative; the network needs the real tick.
     PlayerInput { tick, ..input }.quantized()
@@ -242,7 +286,8 @@ fn parse_args() -> Result<Options> {
                     "demo" => Script::Demo,
                     "circle" => Script::Circle,
                     "idle" => Script::Idle,
-                    other => bail!("unknown script '{other}' (demo, circle, idle)"),
+                    "shoot" => Script::Shoot,
+                    other => bail!("unknown script '{other}' (demo, circle, idle, shoot)"),
                 }
             }
             other => bail!("unknown argument '{other}'"),

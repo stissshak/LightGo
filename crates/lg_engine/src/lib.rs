@@ -11,6 +11,8 @@
 //! - [`sim_math`]: deterministic (libm-based) float helpers; the only trig allowed in
 //!   simulation code.
 //! - [`movement`]: a deterministic, pure Quake/Source-style character controller.
+//! - [`combat`]: weapons as data, the predicted weapon state machine, hitboxes, ray casts
+//!   and projectiles (deterministic like movement; damage itself is decided by the server).
 //! - [`player`]: ECS glue that runs `movement::step` for every player each tick.
 //! - [`reflect`]: registers the engine's components for reflection (editor / LLM API).
 //! - [`demo`]: the scripted scene shared by the `sim_demo` example and the golden test.
@@ -19,6 +21,7 @@
 //! headless and links it too. See `docs/learn/04-game-loop-and-movement.md`.
 
 pub mod app;
+pub mod combat;
 pub mod demo;
 pub mod input;
 pub mod input_mapping;

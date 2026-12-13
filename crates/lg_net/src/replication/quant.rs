@@ -44,6 +44,22 @@ pub fn dequantize_pos(q: [i32; 3]) -> Vec3 {
     Vec3::new(q[0] as f32, q[1] as f32, q[2] as f32) / POS_UNITS_PER_M
 }
 
+/// Velocity grid (projectiles): units per m/s. 1/64 m/s steps, so an i16 covers
+/// +-512 m/s: far beyond any rocket.
+pub const VEL_UNITS_PER_MPS: f32 = 64.0;
+
+/// Quantized velocity (grid units), saturating.
+#[must_use]
+pub fn quantize_vel(v: Vec3) -> [i16; 3] {
+    let q = |x: f32| (x * VEL_UNITS_PER_MPS).round() as i16; // `as` saturates, NaN -> 0
+    [q(v.x), q(v.y), q(v.z)]
+}
+
+#[must_use]
+pub fn dequantize_vel(q: [i16; 3]) -> Vec3 {
+    Vec3::new(f32::from(q[0]), f32::from(q[1]), f32::from(q[2])) / VEL_UNITS_PER_MPS
+}
+
 /// Yaw in `[-pi, pi)` -> 0..65535 (wrapping: 65536 is the same as 0).
 #[must_use]
 pub fn quantize_yaw(yaw: f32) -> u16 {

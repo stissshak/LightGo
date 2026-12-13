@@ -6,7 +6,7 @@
 //! and decides where the player really is. The client runs it too, immediately, so the game
 //! feels responsive ("client-side prediction").
 //!
-//! ## Wire format (11 bytes, little-endian)
+//! ## Wire format (12 bytes, little-endian)
 //!
 //! | bytes | field          | encoding                                                  |
 //! |-------|----------------|-----------------------------------------------------------|
@@ -15,7 +15,11 @@
 //! | 5     | `move_axis.y`  | `i8`, same                                                |
 //! | 6..8  | `look_delta.x` | `i16`, units of pi/32768 rad (~0.0055 deg), range +-pi    |
 //! | 8..10 | `look_delta.y` | `i16`, same                                               |
-//! | 10    | flags          | bit0 jump, bit1 crouch, bit2 fire, bit3 alt-fire, bit4 reload |
+//! | 10    | flags          | bit0 jump, bit1 crouch, bit2 fire, bit3 alt-fire, bit4 reload, bits 5-6 `weapon_slot` (0..=3), bit 7 must be 0 |
+//! | 11    | `view_age`     | `u8`, quarter ticks (see [`PlayerInput::view_age`])       |
+//!
+//! Milestone 6 grew the format by exactly one byte (`view_age`, for lag compensation);
+//! weapon selection fits in the two spare flag bits, so it costs nothing.
 //!
 //! **Quantization rule:** the client must simulate the *decoded* input (see
 //! [`PlayerInput::quantized`]), never the raw floats, otherwise its prediction drifts from
@@ -97,6 +101,21 @@ pub struct PlayerInput {
     pub jump: bool,
     pub crouch: bool,
     pub buttons: Buttons,
+    /// Weapon selection request: 0 = keep the current weapon, `n` in 1..=3 = switch to
+    /// weapon slot `n - 1` (keys 1, 2, 3). Two bits on the wire.
+    ///
+    /// Why a *slot number* and not a "next weapon" bit? A "next" toggle applied twice (the
+    /// server repeats a missing input!) would switch twice; "select slot 2" applied twice is
+    /// still slot 2. Absolute requests are idempotent, which is what you want for anything
+    /// the server may have to guess.
+    pub weapon_slot: u8,
+    /// How old the world this player *saw* was when this input was sampled, in quarter
+    /// ticks: other players were drawn at server tick `tick - view_age / 4` (the client
+    /// draws remote players in the past, see `lg_net`'s interpolation). The server needs it
+    /// for **lag compensation**: a shot fired on this tick is checked against the other
+    /// players rewound to that moment. 0 = unknown/no rewind. The server clamps it (a lying
+    /// client can't rewind further than the cap). Range 0..=63.75 ticks (~1 s).
+    pub view_age: u8,
 }
 
 /// Why [`PlayerInput::from_bytes`] rejected a packet. Packets come from the network, so
@@ -108,6 +127,9 @@ pub enum InputDecodeError {
     /// Flag bits that no field uses were set.
     UnknownFlags(u8),
 }
+
+/// Largest `weapon_slot` value (2 bits on the wire).
+pub const MAX_WEAPON_SLOT_REQUEST: u8 = 3;
 
 impl std::fmt::Display for InputDecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -135,6 +157,9 @@ pub const LOOK_UNIT: f32 = std::f32::consts::PI / 32768.0;
 const FLAG_JUMP: u8 = 1 << 0;
 const FLAG_CROUCH: u8 = 1 << 1;
 const BUTTONS_SHIFT: u32 = 2;
+const SLOT_SHIFT: u32 = 5;
+const SLOT_MASK: u8 = 0b11;
+const FLAG_UNUSED: u8 = 1 << 7;
 
 fn quantize_axis(v: f32) -> i8 {
     // `as` from f32 saturates (and maps NaN to 0) in Rust, so this never panics.
@@ -156,7 +181,7 @@ fn dequantize_look(q: i16) -> f32 {
 
 impl PlayerInput {
     /// Size of [`PlayerInput::to_bytes`] output.
-    pub const ENCODED_LEN: usize = 11;
+    pub const ENCODED_LEN: usize = 12;
 
     /// Encode to the compact wire format (see module docs).
     #[must_use]
@@ -168,6 +193,11 @@ impl PlayerInput {
         out[6..8].copy_from_slice(&quantize_look(self.look_delta.x).to_le_bytes());
         out[8..10].copy_from_slice(&quantize_look(self.look_delta.y).to_le_bytes());
         let mut flags = self.buttons.bits() << BUTTONS_SHIFT;
+        // Out-of-range requests are dropped (become "keep"), like out-of-range axes are
+        // clamped: the encoder never produces bits the decoder would reject.
+        if self.weapon_slot <= MAX_WEAPON_SLOT_REQUEST {
+            flags |= (self.weapon_slot & SLOT_MASK) << SLOT_SHIFT;
+        }
         if self.jump {
             flags |= FLAG_JUMP;
         }
@@ -175,6 +205,7 @@ impl PlayerInput {
             flags |= FLAG_CROUCH;
         }
         out[10] = flags;
+        out[11] = self.view_age;
         out
     }
 
@@ -187,7 +218,10 @@ impl PlayerInput {
             return Err(InputDecodeError::TooShort { len: bytes.len() });
         };
         let flags = b[10];
-        let buttons = Buttons::from_bits(flags >> BUTTONS_SHIFT)
+        if flags & FLAG_UNUSED != 0 {
+            return Err(InputDecodeError::UnknownFlags(flags));
+        }
+        let buttons = Buttons::from_bits((flags >> BUTTONS_SHIFT) & Buttons::ALL.bits())
             .ok_or(InputDecodeError::UnknownFlags(flags))?;
         Ok(Self {
             tick: Tick(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
@@ -202,7 +236,23 @@ impl PlayerInput {
             jump: flags & FLAG_JUMP != 0,
             crouch: flags & FLAG_CROUCH != 0,
             buttons,
+            weapon_slot: (flags >> SLOT_SHIFT) & SLOT_MASK,
+            view_age: b[11],
         })
+    }
+
+    /// This input with every *action* removed: no movement, jump, crouch, buttons or weapon
+    /// switch; only the mouse look stays. What a dead player's input becomes (they can
+    /// look around but not act). Server and client apply the same function, so the
+    /// client's prediction of a dead player still matches the server bit for bit.
+    #[must_use]
+    pub fn without_actions(&self) -> Self {
+        Self {
+            tick: self.tick,
+            look_delta: self.look_delta,
+            view_age: self.view_age,
+            ..Self::default()
+        }
     }
 
     /// This input as the server will see it: encoded and decoded once. Clients must feed
@@ -225,6 +275,8 @@ mod tests {
             jump: true,
             crouch: false,
             buttons: Buttons::FIRE | Buttons::RELOAD,
+            weapon_slot: 2,
+            view_age: 37,
         }
     }
 
@@ -232,9 +284,11 @@ mod tests {
     fn round_trip_within_precision() {
         let a = sample();
         let bytes = a.to_bytes();
-        assert_eq!(bytes.len(), 11);
+        assert_eq!(bytes.len(), 12);
         let b = PlayerInput::from_bytes(&bytes).unwrap();
         assert_eq!(b.tick, a.tick);
+        assert_eq!(b.weapon_slot, 2);
+        assert_eq!(b.view_age, 37);
         assert_eq!(b.jump, a.jump);
         assert_eq!(b.crouch, a.crouch);
         assert_eq!(b.buttons, a.buttons);
@@ -261,6 +315,8 @@ mod tests {
             jump: true,
             crouch: true,
             buttons: Buttons::ALL,
+            weapon_slot: 3,
+            view_age: 255,
         };
         let b = PlayerInput::from_bytes(&a.to_bytes()).unwrap();
         assert_eq!(b.move_axis, Vec2::new(-1.0, 0.0)); // clamped, NaN -> 0
@@ -270,6 +326,24 @@ mod tests {
             b.buttons
                 .contains(Buttons::FIRE | Buttons::ALT_FIRE | Buttons::RELOAD)
         );
+        assert_eq!((b.weapon_slot, b.view_age), (3, 255));
+        // An impossible slot request is dropped by the encoder, not sent as garbage.
+        let c = PlayerInput {
+            weapon_slot: 9,
+            ..a
+        };
+        assert_eq!(c.quantized().weapon_slot, 0);
+    }
+
+    #[test]
+    fn without_actions_keeps_only_look() {
+        let a = sample().quantized();
+        let d = a.without_actions();
+        assert_eq!(d.look_delta, a.look_delta);
+        assert_eq!(d.tick, a.tick);
+        assert!(!d.jump && !d.crouch && d.buttons == Buttons::NONE && d.weapon_slot == 0);
+        assert_eq!(d.move_axis, Vec2::ZERO);
+        assert_eq!(d.quantized(), d);
     }
 
     #[test]
