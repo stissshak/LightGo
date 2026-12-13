@@ -1009,11 +1009,13 @@ impl Renderer {
             cmd,
             self.gpu_timer.as_mut().map(|t| (t, self.frame_index)),
             &settings,
-            gradients,
             DenoisePush {
                 render_size: [traced.width, traced.height],
                 cur: parity,
-                flags: if reset.is_some() { FLAG_RESET } else { 0 },
+                // FLAG_GRADIENT: record_denoise reconstructs the gradient image the
+                // gradient pass wrote, and the temporal pass uses it.
+                flags: if reset.is_some() { FLAG_RESET } else { 0 }
+                    | if gradients { FLAG_GRADIENT } else { 0 },
                 temporal_alpha: settings.temporal_alpha,
                 moments_alpha: MOMENTS_ALPHA.max(settings.temporal_alpha),
                 exposure,
@@ -1410,7 +1412,6 @@ fn record_denoise(
     cmd: vk::CommandBuffer,
     mut timer: Option<(&mut GpuTimer, usize)>,
     settings: &DenoiseSettings,
-    gradients: bool,
     base: DenoisePush,
     extent: vk::Extent2D,
 ) {
@@ -1438,7 +1439,7 @@ fn record_denoise(
         // first à-trous pass below (this frame's history is written there; last frame's,
         // which the temporal pass reads, is history[1 - cur]); PING is the temporal
         // pass's output, so the result must not end there.
-        let mut temporal_flags = base.flags;
+        let gradients = base.flags & FLAG_GRADIENT != 0;
         let mut gradient_src = 0;
         if gradients {
             let (w, h) = dmath::gradient_extent((extent.width, extent.height));
@@ -1458,7 +1459,6 @@ fn record_denoise(
                 denoiser.dispatch(cmd, Pass::Gradient, &push, strata);
                 record_compute_barrier(device, cmd);
             }
-            temporal_flags |= FLAG_GRADIENT;
             gradient_src = cur;
             mark("grad_filter");
         }
@@ -1466,7 +1466,6 @@ fn record_denoise(
             src: gradient_src,
             dst: PING,
             step_size: 0,
-            flags: temporal_flags,
             ..base
         };
         denoiser.dispatch(cmd, Pass::Temporal, &push, extent);
