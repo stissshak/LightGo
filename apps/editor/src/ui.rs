@@ -1,0 +1,1098 @@
+//! The editor's window layout and everything the user clicks, built with egui every frame:
+//!
+//! ```text
+//! +--------------------------------------------------------------+
+//! | File  Edit  View  Help                          (menu bar)    |
+//! | [> Play] [|| Pause] [Stop]  ...            (toolbar, tinted   |
+//! |                                              while playing)   |
+//! +-----------+--------------------------------+-----------------+
+//! | Hierarchy |                                | Inspector       |
+//! |  search   |     viewport (ray traced)      |  components     |
+//! |  entities |     selection box, gizmo       |  as widgets     |
+//! +-----------+--------------------------------+-----------------+
+//! | Console | Assets                                (bottom tabs) |
+//! +--------------------------------------------------------------+
+//! | entities, selection, FPS, MCP endpoint            (status bar) |
+//! +--------------------------------------------------------------+
+//! ```
+//!
+//! egui is *immediate mode*: this code runs every frame and both describes the UI and
+//! handles its input (`if ui.button("Save").clicked() { save() }`). No widget objects, no
+//! callbacks, no "model changed" notifications: the panels read the World directly, so
+//! they are always current, whoever changed it. See `docs/learn/11-editor.md`.
+
+use std::time::{Duration, Instant};
+
+use egui::{Color32, Pos2, Stroke};
+use lg_command::{Command, EntityRef};
+use lg_math::{Transform, Vec2, Vec3};
+use lg_reflect::{Reflect, ReflectWorldExt};
+
+use crate::camera::{FlyCamera, ViewCamera, from_ndc, to_ndc};
+use crate::console::{ConsoleState, console_ui};
+use crate::doc::Doc;
+use crate::gizmo::{self, AxisDrag};
+use crate::hierarchy::{self, HierarchyAction, HierarchyState};
+use crate::inspector::{self, InspectorAction, InspectorState};
+use crate::picking;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BottomTab {
+    Console,
+    Assets,
+}
+
+/// A modal dialog.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Dialog {
+    Open { path: String },
+    SaveAs { path: String },
+    Help,
+}
+
+/// What the status bar says about the remote endpoint.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteStatus {
+    pub text: String,
+    pub ok: bool,
+}
+
+/// Per-frame facts from `main.rs` for the UI.
+pub struct FrameInfo {
+    pub fps: f32,
+    pub remote: RemoteStatus,
+    /// The camera the viewport shows this frame (fly camera, or the player's in play).
+    pub view: ViewCamera,
+    /// The play session holds the mouse (FPS controls).
+    pub play_captured: bool,
+}
+
+/// What the viewport looked like this frame (for `main.rs`: where to render, camera
+/// input).
+#[derive(Debug, Clone, Copy)]
+pub struct ViewportFrame {
+    /// Rectangle in points.
+    pub rect: egui::Rect,
+    /// Primary click inside the viewport this frame (play mode: capture the mouse).
+    pub clicked: bool,
+}
+
+impl Default for ViewportFrame {
+    fn default() -> Self {
+        Self {
+            rect: egui::Rect::NOTHING,
+            clicked: false,
+        }
+    }
+}
+
+/// Requests for `main.rs` (things that need the window or the renderer).
+#[derive(Debug, Default)]
+pub struct UiRequests {
+    pub toggle_play: bool,
+    pub toggle_pause: bool,
+    pub exit: bool,
+}
+
+pub struct EditorUi {
+    pub selected: Option<u64>,
+    pub camera: FlyCamera,
+    pub hierarchy: HierarchyState,
+    pub inspector: InspectorState,
+    pub console: ConsoleState,
+    pub tab: BottomTab,
+    pub dialog: Option<Dialog>,
+    pub drag: Option<AxisDrag>,
+    /// The last message for the status bar (errors in red), and when it was shown.
+    message: Option<(String, bool, Instant)>,
+    pub viewport: ViewportFrame,
+    /// Right mouse button held after pressing it in the viewport: fly-camera mode.
+    pub flying: bool,
+    pub show_hierarchy: bool,
+    pub show_inspector: bool,
+    pub show_bottom: bool,
+    pub show_colliders: bool,
+    /// Mesh selected in the Assets tab.
+    asset: Option<String>,
+}
+
+impl Default for EditorUi {
+    fn default() -> Self {
+        Self {
+            selected: None,
+            camera: FlyCamera::default(),
+            hierarchy: HierarchyState::default(),
+            inspector: InspectorState::default(),
+            console: ConsoleState::default(),
+            tab: BottomTab::Console,
+            dialog: None,
+            drag: None,
+            message: None,
+            viewport: ViewportFrame::default(),
+            flying: false,
+            show_hierarchy: true,
+            show_inspector: true,
+            show_bottom: true,
+            show_colliders: false,
+            asset: None,
+        }
+    }
+}
+
+/// Tint of the toolbar while playing (Unity-style "you are in play mode" reminder).
+const PLAY_TINT: Color32 = Color32::from_rgb(40, 70, 110);
+const SELECTION_COLOR: Color32 = Color32::from_rgb(255, 170, 40);
+const AXIS_COLORS: [Color32; 3] = [
+    Color32::from_rgb(235, 75, 75),
+    Color32::from_rgb(110, 210, 80),
+    Color32::from_rgb(80, 140, 255),
+];
+
+impl EditorUi {
+    /// Show a message in the status bar for a few seconds (and log it).
+    pub fn message(&mut self, text: impl Into<String>, error: bool) {
+        let text = text.into();
+        if error {
+            log::warn!("{text}");
+        } else {
+            log::info!("{text}");
+        }
+        self.message = Some((text, error, Instant::now()));
+    }
+
+    /// Select an entity (or nothing); resets per-entity inspector state.
+    pub fn select(&mut self, id: Option<u64>) {
+        if id != self.selected {
+            self.inspector.clear();
+            self.drag = None;
+            self.hierarchy.scroll_to_selected = true;
+        }
+        self.selected = id;
+    }
+
+    /// Point the fly camera at entity `id`.
+    pub fn focus(&mut self, doc: &Doc, id: u64) {
+        let world = doc.world();
+        let Some(e) = lg_command::identity::find_by_id(world, id) else {
+            return;
+        };
+        match picking::entity_box(world, e, &doc.mesh_bounds) {
+            Some(b) => self
+                .camera
+                .focus((b.min + b.max) * 0.5, (b.max - b.min).length() * 0.5),
+            None => {
+                if let Some(t) = world.get::<Transform>(e) {
+                    self.camera.focus(t.translation, 1.0);
+                }
+            }
+        }
+    }
+
+    /// Run a command through the document's history and report errors in the status bar.
+    /// Returns the spawned id for spawns.
+    pub fn run(&mut self, doc: &mut Doc, cmd: &Command) -> Option<u64> {
+        match doc.execute(cmd) {
+            Ok(lg_command::Response::Spawned { id, .. }) => Some(id),
+            Ok(lg_command::Response::Batch { results }) => results.iter().find_map(|r| match r {
+                lg_command::Response::Spawned { id, .. } => Some(*id),
+                _ => None,
+            }),
+            Ok(_) => None,
+            Err(e) => {
+                self.message(format!("{}: {e}", cmd.op()), true);
+                None
+            }
+        }
+    }
+
+    pub fn undo(&mut self, doc: &mut Doc) {
+        if let Err(e) = doc.undo() {
+            self.message(e.to_string(), true);
+        }
+    }
+
+    pub fn redo(&mut self, doc: &mut Doc) {
+        if let Err(e) = doc.redo() {
+            self.message(e.to_string(), true);
+        }
+    }
+
+    /// The whole UI for one frame.
+    pub fn show(&mut self, ui: &mut egui::Ui, doc: &mut Doc, info: &FrameInfo) -> UiRequests {
+        let mut req = UiRequests::default();
+        self.shortcuts(ui.ctx(), doc, &mut req);
+        self.menu_bar(ui, doc, &mut req);
+        self.toolbar(ui, doc, &mut req);
+        self.status_bar(ui, doc, info);
+        if self.show_bottom {
+            egui::Panel::bottom("bottom")
+                .resizable(true)
+                .default_size(170.0)
+                .show(ui, |ui| self.bottom_panel(ui, doc));
+        }
+        if self.show_hierarchy {
+            egui::Panel::left("hierarchy")
+                .resizable(true)
+                .default_size(220.0)
+                .show(ui, |ui| {
+                    ui.heading("Hierarchy");
+                    let actions = hierarchy::hierarchy_ui(
+                        ui,
+                        doc.world(),
+                        self.selected,
+                        &mut self.hierarchy,
+                    );
+                    self.apply_hierarchy(doc, actions);
+                });
+        }
+        if self.show_inspector {
+            egui::Panel::right("inspector")
+                .resizable(true)
+                .default_size(320.0)
+                .show(ui, |ui| {
+                    ui.heading("Inspector");
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.inspector_panel(ui, doc));
+                });
+        }
+        egui::CentralPanel::no_frame().show(ui, |ui| self.viewport_ui(ui, doc, info));
+        self.dialogs(ui.ctx(), doc);
+        req
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context, doc: &mut Doc, req: &mut UiRequests) {
+        // Text fields own the keyboard: Ctrl+Z there undoes typing, not the scene.
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        use egui::{Key, KeyboardShortcut, Modifiers};
+        let ctrl = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
+        let ctrl_shift = |k| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
+        let pressed = |s: KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(&s));
+        // Longer shortcuts first: Ctrl+Shift+Z must not be eaten by Ctrl+Z.
+        if pressed(ctrl_shift(Key::Z)) || pressed(ctrl(Key::Y)) {
+            self.redo(doc);
+        }
+        if pressed(ctrl(Key::Z)) {
+            self.undo(doc);
+        }
+        if pressed(ctrl_shift(Key::S)) {
+            self.dialog = Some(Dialog::SaveAs {
+                path: doc
+                    .scene_path
+                    .clone()
+                    .unwrap_or_else(|| "scenes/untitled.json".into()),
+            });
+        }
+        if pressed(ctrl(Key::S)) {
+            self.save(doc);
+        }
+        if pressed(ctrl(Key::O)) {
+            self.dialog = Some(Dialog::Open {
+                path: doc.scene_path.clone().unwrap_or_default(),
+            });
+        }
+        if pressed(ctrl(Key::P)) {
+            req.toggle_play = true;
+        }
+        if pressed(ctrl(Key::D)) {
+            self.duplicate_selected(doc);
+        }
+        let key = |k| ctx.input(|i| i.key_pressed(k));
+        if key(Key::Delete) {
+            self.delete_selected(doc);
+        }
+        if key(Key::F)
+            && !self.flying
+            && let Some(id) = self.selected
+        {
+            self.focus(doc, id);
+        }
+    }
+
+    fn save(&mut self, doc: &mut Doc) {
+        match doc.scene_path.clone() {
+            Some(path) => match doc.save_as(&path) {
+                Ok(file) => self.message(format!("Saved {}", file.display()), false),
+                Err(e) => self.message(format!("Save failed: {e:#}"), true),
+            },
+            None => {
+                self.dialog = Some(Dialog::SaveAs {
+                    path: "scenes/untitled.json".into(),
+                });
+            }
+        }
+    }
+
+    fn duplicate_selected(&mut self, doc: &mut Doc) {
+        let Some(id) = self.selected else { return };
+        let world = doc.world();
+        let cmd = lg_command::identity::find_by_id(world, id)
+            .and_then(|e| hierarchy::duplicate_command(world, e));
+        if let Some(cmd) = cmd
+            && let Some(new) = self.run(doc, &cmd)
+        {
+            self.select(Some(new));
+        }
+    }
+
+    fn delete_selected(&mut self, doc: &mut Doc) {
+        if let Some(id) = self.selected {
+            self.run(
+                doc,
+                &Command::Despawn {
+                    entity: EntityRef::Id(id),
+                },
+            );
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui, doc: &mut Doc, req: &mut UiRequests) {
+        egui::Panel::top("menu").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                let editing = !doc.is_playing();
+                ui.menu_button("File", |ui| {
+                    if ui
+                        .add_enabled(editing, egui::Button::new("New").shortcut_text(""))
+                        .clicked()
+                    {
+                        match doc.new_scene() {
+                            Ok(()) => {
+                                self.message("New scene (Undo brings the old one back)", false)
+                            }
+                            Err(e) => self.message(format!("{e:#}"), true),
+                        }
+                        self.select(None);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            editing,
+                            egui::Button::new("Open...").shortcut_text("Ctrl+O"),
+                        )
+                        .clicked()
+                    {
+                        self.dialog = Some(Dialog::Open {
+                            path: doc.scene_path.clone().unwrap_or_default(),
+                        });
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(editing, egui::Button::new("Save").shortcut_text("Ctrl+S"))
+                        .clicked()
+                    {
+                        self.save(doc);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            editing,
+                            egui::Button::new("Save As...").shortcut_text("Ctrl+Shift+S"),
+                        )
+                        .clicked()
+                    {
+                        self.dialog = Some(Dialog::SaveAs {
+                            path: doc
+                                .scene_path
+                                .clone()
+                                .unwrap_or_else(|| "scenes/untitled.json".into()),
+                        });
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Quit").clicked() {
+                        req.exit = true;
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Edit", |ui| {
+                    let undo_label = doc
+                        .history()
+                        .undo_labels()
+                        .last()
+                        .map_or("Undo".to_owned(), |op| format!("Undo {op}"));
+                    if ui
+                        .add_enabled(
+                            doc.history().can_undo(),
+                            egui::Button::new(undo_label).shortcut_text("Ctrl+Z"),
+                        )
+                        .clicked()
+                    {
+                        self.undo(doc);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            doc.history().can_redo(),
+                            egui::Button::new("Redo").shortcut_text("Ctrl+Y"),
+                        )
+                        .clicked()
+                    {
+                        self.redo(doc);
+                        ui.close();
+                    }
+                    ui.separator();
+                    let has_sel = self.selected.is_some();
+                    if ui
+                        .add_enabled(
+                            has_sel,
+                            egui::Button::new("Duplicate").shortcut_text("Ctrl+D"),
+                        )
+                        .clicked()
+                    {
+                        self.duplicate_selected(doc);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Delete").shortcut_text("Del"))
+                        .clicked()
+                    {
+                        self.delete_selected(doc);
+                        ui.close();
+                    }
+                });
+                ui.menu_button("View", |ui| {
+                    ui.checkbox(&mut self.show_hierarchy, "Hierarchy");
+                    ui.checkbox(&mut self.show_inspector, "Inspector");
+                    ui.checkbox(&mut self.show_bottom, "Console / Assets");
+                    ui.checkbox(&mut self.show_colliders, "Show all colliders");
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            self.selected.is_some(),
+                            egui::Button::new("Focus selection").shortcut_text("F"),
+                        )
+                        .clicked()
+                    {
+                        if let Some(id) = self.selected {
+                            self.focus(doc, id);
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Reset camera").clicked() {
+                        self.camera = FlyCamera::default();
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Help", |ui| {
+                    if ui.button("Controls").clicked() {
+                        self.dialog = Some(Dialog::Help);
+                        ui.close();
+                    }
+                });
+            });
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, doc: &mut Doc, req: &mut UiRequests) {
+        let playing = doc.is_playing();
+        let mut frame = egui::Frame::side_top_panel(ui.style());
+        if playing {
+            frame = frame.fill(PLAY_TINT);
+        }
+        egui::Panel::top("toolbar").frame(frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if playing {
+                    if ui
+                        .button("■ Stop")
+                        .on_hover_text(
+                            "Leave play mode (Ctrl+P): the scene goes back to how it was",
+                        )
+                        .clicked()
+                    {
+                        req.toggle_play = true;
+                    }
+                    let paused = doc.play().is_some_and(|p| p.paused);
+                    if ui
+                        .selectable_label(paused, "⏸ Pause")
+                        .on_hover_text("Freeze the simulation (rendering and tools keep running)")
+                        .clicked()
+                    {
+                        req.toggle_pause = true;
+                    }
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(
+                            "PLAYING: edits made now are discarded on Stop. Click the view to \
+                             control the player, Esc releases the mouse.",
+                        )
+                        .color(Color32::from_rgb(200, 225, 255)),
+                    );
+                } else {
+                    if ui
+                        .button("▶ Play")
+                        .on_hover_text("Run the game in a copy of this scene (Ctrl+P)")
+                        .clicked()
+                    {
+                        req.toggle_play = true;
+                    }
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(
+                            "Right mouse + WASD/QE to fly, wheel = speed. Click to select, drag \
+                             the arrows to move (Ctrl snaps).",
+                        )
+                        .weak(),
+                    );
+                }
+            });
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui, doc: &mut Doc, info: &FrameInfo) {
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("{} entities", doc.world().len()));
+                ui.separator();
+                let sel = self
+                    .selected
+                    .and_then(|id| {
+                        let w = doc.world();
+                        lg_command::identity::find_by_id(w, id).map(|e| {
+                            lg_command::identity::name_of(w, e).unwrap_or_else(|| format!("#{id}"))
+                        })
+                    })
+                    .unwrap_or_else(|| "nothing selected".into());
+                ui.label(format!("Selected: {sel}"));
+                ui.separator();
+                ui.label(format!("{:.0} FPS", info.fps));
+                ui.separator();
+                let color = if info.remote.ok {
+                    Color32::from_rgb(120, 200, 120)
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                ui.label(egui::RichText::new(&info.remote.text).color(color));
+                if let Some(p) = doc.play() {
+                    ui.separator();
+                    ui.label(format!(
+                        "tick {}{}",
+                        p.tick(),
+                        if p.paused { " (paused)" } else { "" }
+                    ));
+                }
+                if let Some((text, error, at)) = &self.message
+                    && at.elapsed() < Duration::from_secs(6)
+                {
+                    ui.separator();
+                    let color = if *error {
+                        Color32::from_rgb(255, 120, 110)
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    ui.label(egui::RichText::new(text).color(color));
+                }
+            });
+        });
+    }
+
+    fn bottom_panel(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tab, BottomTab::Console, "Console");
+            ui.selectable_value(&mut self.tab, BottomTab::Assets, "Assets");
+        });
+        ui.separator();
+        match self.tab {
+            BottomTab::Console => console_ui(ui, &mut self.console),
+            BottomTab::Assets => self.assets_ui(ui, doc),
+        }
+    }
+
+    /// The meshes loaded at startup (the renderer can only draw those), and "spawn at
+    /// camera".
+    fn assets_ui(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
+        ui.horizontal(|ui| {
+            let can = self.asset.is_some();
+            if ui
+                .add_enabled(can, egui::Button::new("Spawn at camera"))
+                .on_hover_text(
+                    "New entity with this mesh and a fitting BoxCollider, in front of the camera",
+                )
+                .clicked()
+                && let Some(mesh) = self.asset.clone()
+            {
+                self.spawn_at_camera(doc, &mesh);
+            }
+            ui.label(egui::RichText::new("Double-click a mesh to spawn it").weak());
+        });
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let names: Vec<String> = doc.library.names().to_vec();
+                for name in names {
+                    let size = doc
+                        .mesh_bounds
+                        .get(&name)
+                        .map(|b| b.max - b.min)
+                        .map_or(String::new(), |s| {
+                            format!("   {:.2} x {:.2} x {:.2} m", s.x, s.y, s.z)
+                        });
+                    let r = ui.selectable_label(
+                        self.asset.as_ref() == Some(&name),
+                        format!("{name}{size}"),
+                    );
+                    if r.clicked() {
+                        self.asset = Some(name.clone());
+                    }
+                    if r.double_clicked() {
+                        self.spawn_at_camera(doc, &name);
+                    }
+                }
+            });
+    }
+
+    fn spawn_at_camera(&mut self, doc: &mut Doc, mesh: &str) {
+        let bounds = doc.mesh_bounds.get(mesh).copied();
+        let position = spawn_position(&self.camera, bounds.as_ref());
+        let cmd = hierarchy::spawn_mesh_command(
+            mesh,
+            bounds.as_ref(),
+            position,
+            &hierarchy::taken_names(doc.world()),
+        );
+        if let Some(id) = self.run(doc, &cmd) {
+            self.select(Some(id));
+        }
+    }
+
+    fn apply_hierarchy(&mut self, doc: &mut Doc, actions: Vec<HierarchyAction>) {
+        for a in actions {
+            match a {
+                HierarchyAction::Select(id) => self.select(id),
+                HierarchyAction::Focus(id) => {
+                    self.select(Some(id));
+                    self.focus(doc, id);
+                }
+                HierarchyAction::Command {
+                    command,
+                    select_result,
+                } => {
+                    let new = self.run(doc, &command);
+                    if select_result && let Some(id) = new {
+                        self.select(Some(id));
+                    }
+                }
+            }
+        }
+    }
+
+    fn inspector_panel(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
+        let Some(id) = self.selected else {
+            ui.label(
+                egui::RichText::new("Select an entity (click it in the view or the hierarchy).")
+                    .weak(),
+            );
+            return;
+        };
+        let Some(e) = lg_command::identity::find_by_id(doc.world(), id) else {
+            ui.label("The selected entity no longer exists.");
+            return;
+        };
+        let meshes = doc.library.names().to_vec();
+        let actions = inspector::inspector_ui(ui, doc.world(), e, id, &mut self.inspector, &meshes);
+        for action in actions {
+            let cmd = inspector::action_command(id, &action);
+            let result = match &action {
+                // Drags (and any value edit) merge into one undo step per gesture; the
+                // step is closed when the mouse button is up (`main.rs`).
+                InspectorAction::SetField { .. } => doc.execute_merge(&cmd),
+                InspectorAction::AddComponent { component } => {
+                    doc.execute(&cmd).or_else(|first| {
+                        // Not buildable from `{}`: start from the schema's default value.
+                        let schema = doc
+                            .world()
+                            .registry()
+                            .and_then(|r| r.get(component).map(|c| c.schema().clone()));
+                        match schema {
+                            Some(s) => doc.execute(&Command::AddComponent {
+                                entity: EntityRef::Id(id),
+                                component: component.clone(),
+                                value: inspector::default_value(&s),
+                            }),
+                            None => Err(first),
+                        }
+                    })
+                }
+                _ => doc.execute(&cmd),
+            };
+            if let Err(e) = result {
+                self.message(format!("{}: {e}", cmd.op()), true);
+            }
+        }
+    }
+
+    /// The 3D view: where the renderer draws, plus selection box, gizmo and picking.
+    fn viewport_ui(&mut self, ui: &mut egui::Ui, doc: &mut Doc, info: &FrameInfo) {
+        let rect = ui.max_rect();
+        let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        let (min, size) = (vec2_from(rect.min), vec2(rect.size()));
+        let to_screen = |ndc: Vec2| -> Pos2 {
+            let p = from_ndc(ndc, min, size);
+            egui::pos2(p.x, p.y)
+        };
+        let view = info.view;
+
+        self.viewport = ViewportFrame {
+            rect,
+            clicked: response.clicked_by(egui::PointerButton::Primary),
+        };
+        // Fly mode starts with a right press in the viewport, ends on release.
+        let (secondary_pressed, secondary_down) = ui.input(|i| {
+            (
+                i.pointer.button_pressed(egui::PointerButton::Secondary),
+                i.pointer.button_down(egui::PointerButton::Secondary),
+            )
+        });
+        if secondary_pressed && response.hovered() && !info.play_captured {
+            self.flying = true;
+        }
+        if !secondary_down {
+            self.flying = false;
+        }
+        if response.hovered() || self.flying {
+            let scroll = ui.input(|i| {
+                i.raw
+                    .events
+                    .iter()
+                    .map(|e| match e {
+                        egui::Event::MouseWheel { delta, unit, .. } => match unit {
+                            egui::MouseWheelUnit::Point => delta.y / 50.0,
+                            _ => delta.y,
+                        },
+                        _ => 0.0,
+                    })
+                    .sum::<f32>()
+            });
+            if scroll != 0.0 {
+                self.camera.scroll_speed(scroll);
+            }
+        }
+        if info.play_captured {
+            return; // The player owns the mouse: no gizmo, no picking.
+        }
+
+        let world = doc.world();
+        if self.show_colliders {
+            for (e, _) in world.query_ref::<(lg_ecs::Entity, &lg_engine::BoxCollider)>() {
+                if let Some(b) = picking::entity_box(world, e, &doc.mesh_bounds) {
+                    draw_box(
+                        &painter,
+                        &view,
+                        &b,
+                        Stroke::new(1.0, Color32::from_white_alpha(70)),
+                        to_screen,
+                    );
+                }
+            }
+        }
+
+        // Selection: outline box and gizmo.
+        let selected = self
+            .selected
+            .and_then(|id| lg_command::identity::find_by_id(world, id).map(|e| (id, e)));
+        let mut arrows = [None; 3];
+        let mut origin = None;
+        if let Some((_, e)) = selected {
+            if let Some(b) = picking::entity_box(world, e, &doc.mesh_bounds) {
+                draw_box(
+                    &painter,
+                    &view,
+                    &b,
+                    Stroke::new(2.0, SELECTION_COLOR),
+                    to_screen,
+                );
+            }
+            if let Some(t) = world.get::<Transform>(e) {
+                origin = Some(t.translation);
+                arrows = gizmo::handles(&view, t.translation).map(|seg| {
+                    seg.map(|(a, b)| (vec2_from(to_screen(a)), vec2_from(to_screen(b))))
+                });
+            }
+        }
+        let pointer = response.hover_pos().map(vec2_from);
+        let hovered_axis = pointer
+            .and_then(|p| gizmo::hovered_axis(p, &arrows, gizmo::GRAB_DISTANCE))
+            .filter(|_| self.drag.is_none());
+        for (axis, seg) in arrows.iter().enumerate() {
+            if let Some((a, b)) = seg {
+                let active =
+                    self.drag.is_some_and(|d| d.axis == axis) || hovered_axis == Some(axis);
+                let color = if active {
+                    Color32::from_rgb(255, 240, 120)
+                } else {
+                    AXIS_COLORS[axis]
+                };
+                let (a, b) = (egui::pos2(a.x, a.y), egui::pos2(b.x, b.y));
+                painter.line_segment([a, b], Stroke::new(if active { 4.0 } else { 3.0 }, color));
+                painter.circle_filled(b, if active { 6.5 } else { 5.0 }, color);
+                painter.text(
+                    b + egui::vec2(8.0, -8.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    ["X", "Y", "Z"][axis],
+                    egui::FontId::proportional(13.0),
+                    color,
+                );
+            }
+        }
+
+        // Gizmo drag: begin on a drag that started over an arrow.
+        let ray_at = |p: Pos2| view.ray(to_ndc(vec2_from(p), min, size));
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            let press = ui.input(|i| i.pointer.press_origin());
+            let axis = press
+                .and_then(|p| gizmo::hovered_axis(vec2_from(p), &arrows, gizmo::GRAB_DISTANCE));
+            if let (Some(axis), Some((id, _)), Some(start), Some(p)) =
+                (axis, selected, origin, press)
+            {
+                self.drag = AxisDrag::begin(id, axis, start, ray_at(p));
+            }
+        }
+        if let Some(drag) = self.drag {
+            if response.dragged_by(egui::PointerButton::Primary) {
+                let snap = ui
+                    .input(|i| i.modifiers.command)
+                    .then_some(gizmo::SNAP_STEP);
+                if let Some(p) = response.interact_pointer_pos()
+                    && let Some(pos) = drag.position(ray_at(p), snap)
+                {
+                    let cmd = Command::SetField {
+                        entity: EntityRef::Id(drag.entity),
+                        component: "Transform".into(),
+                        path: "translation".into(),
+                        value: pos.to_value(),
+                    };
+                    if let Err(e) = doc.execute_merge(&cmd) {
+                        self.message(format!("move: {e}"), true);
+                        self.drag = None;
+                    }
+                }
+            }
+            if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                self.drag = None;
+                doc.end_merge();
+            }
+        } else if response.clicked_by(egui::PointerButton::Primary) {
+            // Click (no drag): pick.
+            if let Some(p) = response.interact_pointer_pos() {
+                let (o, d) = ray_at(p);
+                let hit = picking::pick(doc.world(), o, d, &doc.mesh_bounds).map(|(id, _)| id);
+                self.select(hit);
+            }
+        }
+
+        if doc.world().is_empty() {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Empty scene: spawn something from the Assets tab, or File > Open",
+                egui::FontId::proportional(16.0),
+                Color32::from_white_alpha(160),
+            );
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context, doc: &mut Doc) {
+        let Some(dialog) = self.dialog.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        match dialog {
+            Dialog::Open { mut path } => {
+                egui::Window::new("Open scene")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_width(420.0)
+                    .show(ctx, |ui| {
+                        ui.label(format!(
+                            "Scene files in {}/ (the same folders MCP tools may use):",
+                            doc.paths.allowed().join("/, ")
+                        ));
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for f in doc.list_scene_files() {
+                                    if ui.selectable_label(path == f, &f).clicked() {
+                                        path = f;
+                                    }
+                                }
+                            });
+                        ui.text_edit_singleline(&mut path);
+                        if doc.dirty {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Unsaved changes are replaced (Undo brings them back).",
+                                )
+                                .color(Color32::from_rgb(240, 200, 90)),
+                            );
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Open").clicked() {
+                                match doc.open(&path) {
+                                    Ok(n) => {
+                                        self.message(
+                                            format!("Opened {path} ({n} entities)"),
+                                            false,
+                                        );
+                                        self.select(None);
+                                        close = true;
+                                    }
+                                    Err(e) => self.message(format!("Open failed: {e:#}"), true),
+                                }
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if !close {
+                    self.dialog = Some(Dialog::Open { path });
+                }
+            }
+            Dialog::SaveAs { mut path } => {
+                egui::Window::new("Save scene as")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .default_width(380.0)
+                    .show(ctx, |ui| {
+                        ui.label("Project-relative .json path, e.g. scenes/my_level.json:");
+                        let r = ui.text_edit_singleline(&mut path);
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.horizontal(|ui| {
+                            if ui.button("Save").clicked() || enter {
+                                match doc.save_as(&path) {
+                                    Ok(file) => {
+                                        self.message(format!("Saved {}", file.display()), false);
+                                        close = true;
+                                    }
+                                    Err(e) => self.message(format!("Save failed: {e:#}"), true),
+                                }
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if !close {
+                    self.dialog = Some(Dialog::SaveAs { path });
+                }
+            }
+            Dialog::Help => {
+                egui::Window::new("Controls")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .show(ctx, |ui| {
+                        egui::Grid::new("help").striped(true).show(ui, |ui| {
+                            for (k, v) in HELP {
+                                ui.label(egui::RichText::new(*k).strong());
+                                ui.label(*v);
+                                ui.end_row();
+                            }
+                        });
+                    });
+            }
+        }
+        if !open || close {
+            self.dialog = None;
+        }
+    }
+}
+
+const HELP: &[(&str, &str)] = &[
+    (
+        "Right mouse (hold)",
+        "look around; WASD move, Q/E down/up, Shift faster",
+    ),
+    ("Mouse wheel", "fly speed"),
+    ("Left click", "select (in the view or the hierarchy)"),
+    (
+        "Drag an arrow",
+        "move along that axis; hold Ctrl to snap to 0.5 m",
+    ),
+    ("F / double-click", "focus the selection"),
+    ("F2", "rename the selection"),
+    ("Ctrl+D / Del", "duplicate / delete the selection"),
+    (
+        "Ctrl+Z / Ctrl+Y",
+        "undo / redo (also undoes MCP edits: one shared history)",
+    ),
+    ("Ctrl+S / Ctrl+O", "save / open a scene file"),
+    ("Ctrl+P", "play / stop (play edits are discarded on stop)"),
+    ("Esc (play)", "release the mouse"),
+];
+
+/// Where "spawn at camera" puts a new entity: on the ground (y = 0) where the view
+/// direction meets it, if that is within 30 m, resting on its bottom; otherwise 5 m in
+/// front of the camera.
+#[must_use]
+pub fn spawn_position(cam: &FlyCamera, bounds: Option<&lg_engine::Aabb>) -> Vec3 {
+    let fwd = cam.forward();
+    let bottom = bounds.map_or(0.0, |b| b.min.y);
+    if fwd.y < -0.05 {
+        let t = -cam.position.y / fwd.y;
+        if (0.0..30.0).contains(&t) {
+            let p = cam.position + fwd * t;
+            return Vec3::new(p.x, -bottom, p.z);
+        }
+    }
+    cam.position + fwd * 5.0
+}
+
+fn vec2(v: egui::Vec2) -> Vec2 {
+    Vec2::new(v.x, v.y)
+}
+
+fn vec2_from(p: Pos2) -> Vec2 {
+    Vec2::new(p.x, p.y)
+}
+
+/// The 12 edges of a world box, projected (and near-clipped) onto the viewport.
+fn draw_box(
+    painter: &egui::Painter,
+    view: &ViewCamera,
+    b: &lg_engine::Aabb,
+    stroke: Stroke,
+    to_screen: impl Fn(Vec2) -> Pos2,
+) {
+    let corner = |i: u32| {
+        Vec3::new(
+            if i & 1 == 0 { b.min.x } else { b.max.x },
+            if i & 2 == 0 { b.min.y } else { b.max.y },
+            if i & 4 == 0 { b.min.z } else { b.max.z },
+        )
+    };
+    // Edges connect corners that differ in exactly one bit.
+    for i in 0..8u32 {
+        for bit in [1, 2, 4] {
+            if i & bit == 0
+                && let Some((a, c)) = view.project_segment(corner(i), corner(i | bit))
+            {
+                painter.line_segment([to_screen(a), to_screen(c)], stroke);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_position_on_the_ground_in_front() {
+        let cam = FlyCamera::default(); // above the ground, looking down 28 degrees
+        let b = lg_engine::Aabb::new(Vec3::new(-0.5, -0.5, -0.5), Vec3::splat(0.5));
+        let p = spawn_position(&cam, Some(&b));
+        assert!((p.y - 0.5).abs() < 1e-5, "rests on the ground: {p}");
+        assert!(p.z < cam.position.z, "in front of the camera");
+        let level = FlyCamera {
+            pitch: 0.0,
+            ..FlyCamera::default()
+        };
+        let p = spawn_position(&level, None);
+        assert!((p - (level.position + Vec3::NEG_Z * 5.0)).length() < 1e-4);
+    }
+}

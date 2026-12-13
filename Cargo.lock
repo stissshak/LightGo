@@ -582,6 +582,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "editor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "egui",
+ "lg_assets",
+ "lg_command",
+ "lg_core",
+ "lg_ecs",
+ "lg_engine",
+ "lg_game",
+ "lg_math",
+ "lg_platform",
+ "lg_reflect",
+ "lg_remote",
+ "lg_render",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "egui"
 version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
