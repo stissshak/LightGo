@@ -25,7 +25,8 @@
 //! compression sends only the fields that changed (a player standing still costs 2 bytes).
 
 use lg_core::Tick;
-use lg_engine::combat::{MAX_HEALTH, NUM_WEAPONS, WeaponState};
+use lg_engine::combat::{MAX_ARMOR, MAX_HEALTH, MAX_OVERHEAL, NUM_WEAPONS, WeaponState};
+use lg_engine::pickup::MAX_PICKUPS;
 use lg_engine::{MoveState, PlayerInput};
 use lg_math::Vec3;
 
@@ -269,7 +270,10 @@ impl Default for PublicCombat {
 /// the client just shows them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OwnCombat {
+    /// 0..=200 (above 100 is overheal, decaying 1/s).
     pub health: u8,
+    /// 0..=100; absorbs 2/3 of damage (`lg_engine::combat::absorb_damage`).
+    pub armor: u8,
     /// `Some(t)`: dead, respawns at the start of server tick `t`. `None`: alive.
     pub respawn_tick: Option<Tick>,
     pub weapon: WeaponState,
@@ -281,6 +285,7 @@ impl Default for OwnCombat {
     fn default() -> Self {
         Self {
             health: MAX_HEALTH,
+            armor: 0,
             respawn_tick: None,
             weapon: WeaponState::spawn(),
             kills: 0,
@@ -336,6 +341,58 @@ pub enum GameEventKind {
     Hurt { attacker: u32, damage: u8 },
     /// Something exploded here (visual effect for everyone).
     Explosion { pos: [i32; 3], weapon: u8 },
+    /// `player` took item `item` (index into the level's `PickupItems`). Sent to
+    /// everyone: the taker plays the pickup sound and replays weapon/ammo grants on its
+    /// weapon prediction; others may play a distant pickup sound. The item's *visibility*
+    /// comes from [`ItemStates`], not from this event (events can be dropped when there
+    /// are too many; the bitset is always right).
+    Pickup { item: u8, player: u32 },
+}
+
+/// Availability of every pickup item of the level: bit `i` set = item `i` is there to
+/// take. `count` items in total (<= [`MAX_PICKUPS`], so one `u64` is enough).
+///
+/// Delta coding: a snapshot carries this only when it differs from its baseline's (items
+/// change a few times a minute, so nearly every snapshot spends 0 bytes on them); a full
+/// snapshot carries it whenever `count > 0`. Wire: varint count + `ceil(count / 8)` bytes
+/// (little-endian bits): 9 bytes for 64 items, worst case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ItemStates {
+    pub count: u8,
+    pub bits: u64,
+}
+
+impl ItemStates {
+    /// All `count` items available (a fresh level).
+    #[must_use]
+    pub fn all(count: usize) -> Self {
+        let count = count.min(MAX_PICKUPS);
+        let bits = if count >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << count) - 1
+        };
+        Self {
+            count: count as u8,
+            bits,
+        }
+    }
+
+    /// Is item `i` available? (`false` for indices past `count`.)
+    #[must_use]
+    pub fn available(&self, i: usize) -> bool {
+        i < usize::from(self.count) && self.bits & (1u64 << i) != 0
+    }
+
+    pub fn set(&mut self, i: usize, available: bool) {
+        if i < usize::from(self.count) {
+            if available {
+                self.bits |= 1u64 << i;
+            } else {
+                self.bits &= !(1u64 << i);
+            }
+        }
+    }
 }
 
 /// A gameplay event carried *inside* snapshots (unreliable channel).
@@ -464,6 +521,8 @@ pub struct Snapshot {
     pub projectiles: Vec<ProjectileState>,
     /// Recent events for this client, oldest first (see [`GameEvent`]).
     pub events: Vec<GameEvent>,
+    /// Which pickup items are on the floor (see [`ItemStates`]; delta coded).
+    pub items: ItemStates,
 }
 
 // Own-state field mask bits.
@@ -487,7 +546,9 @@ const SNAP_HAS_OWN: u8 = 1 << 0;
 const SNAP_INPUT_REPEATED: u8 = 1 << 1;
 const SNAP_HAS_SLACK: u8 = 1 << 2;
 const SNAP_HAS_COMBAT: u8 = 1 << 3;
-const SNAP_FLAGS: u8 = 0b1111;
+/// Item states differ from the baseline's (or full snapshot with items): they follow.
+const SNAP_HAS_ITEMS: u8 = 1 << 4;
+const SNAP_FLAGS: u8 = 0b1_1111;
 
 // Remote player masks. Full form: only the two bool bits. Delta form: changed fields + bools.
 const RP_X: u8 = 1 << 0;
@@ -507,6 +568,7 @@ const RP_ALIVE: u8 = 1 << 7;
 const EV_HIT: u8 = 1;
 const EV_HURT: u8 = 2;
 const EV_EXPLOSION: u8 = 3;
+const EV_PICKUP: u8 = 4;
 const EV_HIT_HEADSHOT: u8 = 1 << 0;
 const EV_HIT_KILLED: u8 = 1 << 1;
 const RP_BOOLS: u8 = RP_CROUCHED | RP_ON_GROUND;
@@ -570,7 +632,8 @@ impl Snapshot {
     /// u32     tick
     /// u8      baseline age (tick - baseline tick); 0 = full snapshot, no baseline
     /// varint  tick - last_processed_input
-    /// u8      flags: bit0 own present, bit1 input repeated, bit2 slack present
+    /// u8      flags: bit0 own present, bit1 input repeated, bit2 slack present,
+    ///         bit3 combat present, bit4 item states present
     /// [i8]    input slack (if bit2)
     /// [own]   (if bit0) u8 field mask, u8 bools, then each masked field as raw f32 bits:
     ///         position(12) velocity(12) yaw(4) pitch(4) ground_normal(12) eye_height(4)
@@ -587,19 +650,21 @@ impl Snapshot {
     ///         players in the baseline that did not change at all are omitted.
     ///         Full entries end with 3 extra bytes (bit7 alive + weapon, fire_seq,
     ///         teleport_seq); delta entries carry them only if mask bit7 is set.
-    /// [combat] (if flags bit3) u8 health, u8 dead flag, [zigzag respawn tick - tick],
-    ///         weapon: u8 slot, u8 ammo per weapon, u8 cooldown, u8 reload_left, u8 spray,
+    /// [combat] (if flags bit3) u8 health, u8 armor, u8 dead flag,
+    ///         [zigzag respawn tick - tick], weapon: u8 slot, u8 owned bits,
+    ///         (u8 ammo, u8 reserve) per weapon, u8 cooldown, u8 reload_left, u8 spray,
     ///         u8 since_shot; varint kills, varint deaths
+    /// [items] (if flags bit4) varint count, ceil(count / 8) bytes of availability bits
     /// varint  projectile count, then ascending by id: u16 id, u8 weapon, varint owner,
     ///         varint (tick - spawn tick), zigzag x y z (1/256 m), i16 vx vy vz (1/64 m/s)
     /// varint  event count, then each: u8 type, varint (tick - event tick), payload
     ///         (hit: varint victim, u8 damage, u8 flags; hurt: varint attacker, u8 damage;
-    ///         explosion: zigzag x y z, u8 weapon)
+    ///         explosion: zigzag x y z, u8 weapon; pickup: u8 item, varint player)
     /// ```
     ///
     /// Size budget: the whole snapshot must fit one message (1174 bytes, see
     /// `transport::MAX_MESSAGE_SIZE`). Worst case measured in `lg_game`'s tests: 16
-    /// players + 20 rockets + events, full (no baseline).
+    /// players + 20 rockets + events + 64 pickup items, full (no baseline).
     #[must_use]
     pub fn encode(&self, baseline: Option<&Snapshot>) -> Vec<u8> {
         let baseline =
@@ -622,6 +687,10 @@ impl Snapshot {
         if self.own_combat.is_some() {
             flags |= SNAP_HAS_COMBAT;
         }
+        let base_items = baseline.map(|b| b.items).unwrap_or_default();
+        if self.items != base_items {
+            flags |= SNAP_HAS_ITEMS;
+        }
         w.u8(flags);
         if let Some(slack) = self.input_slack {
             w.i8(slack);
@@ -633,6 +702,12 @@ impl Snapshot {
         }
         if let Some(c) = &self.own_combat {
             encode_combat(&mut w, c, self.tick);
+        }
+        if flags & SNAP_HAS_ITEMS != 0 {
+            let count = usize::from(self.items.count).min(MAX_PICKUPS);
+            w.varint(count as u32);
+            let bytes = self.items.bits.to_le_bytes();
+            w.bytes(&bytes[..count.div_ceil(8)]);
         }
 
         // Players: removed ids, then new/changed entries. Both lists are merges of two
@@ -766,6 +841,12 @@ impl Snapshot {
                     }
                     w.u8(weapon);
                 }
+                GameEventKind::Pickup { item, player } => {
+                    w.u8(EV_PICKUP);
+                    w.varint(back);
+                    w.u8(item);
+                    w.varint(player);
+                }
             }
         }
         w.into_bytes()
@@ -831,6 +912,24 @@ impl Snapshot {
             Some(decode_combat(&mut r, tick)?)
         } else {
             None
+        };
+        let items = if flags & SNAP_HAS_ITEMS != 0 {
+            let count = r.count(MAX_PICKUPS, "items")?;
+            let mut bytes = [0u8; 8];
+            for b in bytes.iter_mut().take(count.div_ceil(8)) {
+                *b = r.u8()?;
+            }
+            let bits = u64::from_le_bytes(bytes);
+            // Bits past `count` must be 0: one canonical encoding per state.
+            if count < 64 && bits >> count != 0 {
+                return Err(DecodeError::BadValue);
+            }
+            ItemStates {
+                count: count as u8,
+                bits,
+            }
+        } else {
+            baseline.map(|b| b.items).unwrap_or_default()
         };
 
         let empty: &[RemotePlayer] = &[];
@@ -962,6 +1061,10 @@ impl Snapshot {
                     pos: [r.zigzag()?, r.zigzag()?, r.zigzag()?],
                     weapon: r.u8()?,
                 },
+                EV_PICKUP => GameEventKind::Pickup {
+                    item: r.u8()?,
+                    player: r.varint()?,
+                },
                 _ => return Err(DecodeError::BadValue),
             };
             events.push(GameEvent {
@@ -997,20 +1100,24 @@ impl Snapshot {
             own_combat,
             projectiles,
             events,
+            items,
         })
     }
 }
 
 fn encode_combat(w: &mut Writer, c: &OwnCombat, tick: Tick) {
     w.u8(c.health);
+    w.u8(c.armor);
     w.u8(u8::from(c.respawn_tick.is_some()));
     if let Some(t) = c.respawn_tick {
         w.zigzag(t.0.wrapping_sub(tick.0) as i32);
     }
     let ws = &c.weapon;
     w.u8(ws.slot);
-    for a in ws.ammo {
-        w.u8(a);
+    w.u8(ws.owned);
+    for (a, r) in ws.ammo.iter().zip(ws.reserve.iter()) {
+        w.u8(*a);
+        w.u8(*r);
     }
     w.u8(ws.cooldown);
     w.u8(ws.reload_left);
@@ -1022,7 +1129,8 @@ fn encode_combat(w: &mut Writer, c: &OwnCombat, tick: Tick) {
 
 fn decode_combat(r: &mut Reader<'_>, tick: Tick) -> Result<OwnCombat, DecodeError> {
     let health = r.u8()?;
-    if health > MAX_HEALTH {
+    let armor = r.u8()?;
+    if health > MAX_OVERHEAL || armor > MAX_ARMOR {
         return Err(DecodeError::BadValue);
     }
     let dead = r.u8()?;
@@ -1035,13 +1143,18 @@ fn decode_combat(r: &mut Reader<'_>, tick: Tick) -> Result<OwnCombat, DecodeErro
         None
     };
     let slot = r.u8()?;
+    let owned = r.u8()?;
     let mut ammo = [0u8; NUM_WEAPONS];
-    for a in &mut ammo {
+    let mut reserve = [0u8; NUM_WEAPONS];
+    for (a, res) in ammo.iter_mut().zip(reserve.iter_mut()) {
         *a = r.u8()?;
+        *res = r.u8()?;
     }
     let weapon = WeaponState {
         slot,
         ammo,
+        reserve,
+        owned,
         cooldown: r.u8()?,
         reload_left: r.u8()?,
         spray: r.u8()?,
@@ -1054,6 +1167,7 @@ fn decode_combat(r: &mut Reader<'_>, tick: Tick) -> Result<OwnCombat, DecodeErro
     let deaths = u16::try_from(r.varint()?).map_err(|_| DecodeError::BadValue)?;
     Ok(OwnCombat {
         health,
+        armor,
         respawn_tick,
         weapon,
         kills,
@@ -1344,6 +1458,8 @@ mod tests {
     fn combat_projectiles_and_events_round_trip() {
         let mut weapon = WeaponState::spawn();
         weapon.ammo[0] = 7;
+        weapon.reserve[0] = 77;
+        weapon.owned = 0b11;
         weapon.cooldown = 3;
         weapon.slot = 1;
         let snap = Snapshot {
@@ -1352,6 +1468,7 @@ mod tests {
             own: Some(state(1)),
             own_combat: Some(OwnCombat {
                 health: 0,
+                armor: 42,
                 respawn_tick: Some(Tick(5150)),
                 weapon,
                 kills: 300,
@@ -1422,6 +1539,65 @@ mod tests {
     }
 
     #[test]
+    fn item_states_are_delta_coded() {
+        let mut items = ItemStates::all(64);
+        items.set(3, false);
+        let full = Snapshot {
+            tick: Tick(100),
+            items,
+            ..Default::default()
+        };
+        let bytes = full.encode(None);
+        assert_eq!(Snapshot::decode(&bytes, None).unwrap(), full);
+        // Same items as the baseline: not sent at all.
+        let same = Snapshot {
+            tick: Tick(101),
+            ..full.clone()
+        };
+        let delta = same.encode(Some(&full));
+        let empty = Snapshot {
+            tick: Tick(101),
+            ..Default::default()
+        }
+        .encode(None);
+        assert_eq!(delta.len(), empty.len(), "unchanged items cost 0 bytes");
+        assert_eq!(Snapshot::decode(&delta, Some(&full)).unwrap(), same);
+        // A change: count + 8 bytes.
+        let mut changed = same.clone();
+        changed.tick = Tick(102);
+        changed.items.set(3, true);
+        changed.items.set(63, false);
+        let delta = changed.encode(Some(&full));
+        assert_eq!(delta.len(), empty.len() + 9);
+        assert_eq!(Snapshot::decode(&delta, Some(&full)).unwrap(), changed);
+        // Few items: few bytes; stray bits past `count` are rejected.
+        let small = Snapshot {
+            tick: Tick(5),
+            items: ItemStates::all(6),
+            ..Default::default()
+        };
+        let mut bytes = small.encode(None);
+        assert_eq!(Snapshot::decode(&bytes, None).unwrap(), small);
+        // The items byte, then 0 removed, 0 players, 0 projectiles, 0 events.
+        let last = bytes.len() - 5;
+        bytes[last] |= 0x80;
+        assert_eq!(Snapshot::decode(&bytes, None), Err(DecodeError::BadValue));
+        // Pickup events round trip.
+        let ev = Snapshot {
+            tick: Tick(9),
+            events: vec![GameEvent {
+                tick: Tick(8),
+                kind: GameEventKind::Pickup {
+                    item: 63,
+                    player: 300,
+                },
+            }],
+            ..Default::default()
+        };
+        assert_eq!(Snapshot::decode(&ev.encode(None), None).unwrap(), ev);
+    }
+
+    #[test]
     fn hostile_combat_values_are_rejected() {
         let snap = Snapshot {
             tick: Tick(10),
@@ -1433,10 +1609,16 @@ mod tests {
         let health_at = 8;
         assert_eq!(bytes[health_at], MAX_HEALTH);
         let mut bad = bytes.clone();
-        bad[health_at] = 101;
+        bad[health_at] = 201; // overheal caps at 200
+        assert_eq!(Snapshot::decode(&bad, None), Err(DecodeError::BadValue));
+        let mut bad = bytes.clone();
+        bad[health_at + 1] = 101; // armor caps at 100
+        assert_eq!(Snapshot::decode(&bad, None), Err(DecodeError::BadValue));
+        let mut bad = bytes.clone();
+        bad[health_at + 4] = 0x80; // owned bit of a weapon that doesn't exist
         assert_eq!(Snapshot::decode(&bad, None), Err(DecodeError::BadValue));
         let mut bad = bytes;
-        bad[health_at + 2] = 9; // weapon slot out of range
+        bad[health_at + 3] = 9; // weapon slot out of range
         assert_eq!(Snapshot::decode(&bad, None), Err(DecodeError::BadValue));
     }
 

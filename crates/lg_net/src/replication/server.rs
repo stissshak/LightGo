@@ -47,6 +47,7 @@ use lg_math::Vec3;
 
 use super::DecodeError;
 use super::messages::{
+    ItemStates,
     GameEvent, InputMessage, MAX_SNAPSHOT_EVENTS, OwnCombat, ProjectileState, PublicCombat,
     RemotePlayer, Snapshot,
 };
@@ -143,6 +144,8 @@ pub struct ServerReplication {
     /// step. The client's prediction holds the same volumes (built from the same level
     /// file), so launches and teleports are predicted, not corrected.
     volumes: GameplayVolumes,
+    /// Pickup availability, the same for everyone (set by the game's pickup rules).
+    items: ItemStates,
 }
 
 const MISSED_LOG: usize = 64;
@@ -167,7 +170,19 @@ impl ServerReplication {
             clients: BTreeMap::new(),
             projectiles: Vec::new(),
             volumes: GameplayVolumes::default(),
+            items: ItemStates::default(),
         }
+    }
+
+    /// Which pickup items are available; goes into every snapshot (delta coded: only
+    /// when it changed since the client's baseline).
+    pub fn set_items(&mut self, items: ItemStates) {
+        self.items = items;
+    }
+
+    #[must_use]
+    pub fn items(&self) -> ItemStates {
+        self.items
     }
 
     /// Set the level's gameplay volumes (jump pads, teleporters). Call once after loading
@@ -440,6 +455,7 @@ impl ServerReplication {
             own_combat: c.own_combat,
             projectiles: self.projectiles.clone(),
             events,
+            items: self.items,
         })
     }
 

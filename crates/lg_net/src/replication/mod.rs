@@ -43,7 +43,7 @@ pub use client::{ClientConfig, ClientReplication, ClientStats, RemoteView, Snaps
 pub use clock::{ClockConfig, ClockSync};
 pub use interpolation::{InterpConfig, InterpState, InterpolationBuffer};
 pub use messages::{
-    GameEvent, GameEventKind, InputMessage, MAX_INPUTS_PER_MESSAGE, MAX_SNAPSHOT_EVENTS,
+    GameEvent, GameEventKind, InputMessage, ItemStates, MAX_INPUTS_PER_MESSAGE, MAX_SNAPSHOT_EVENTS,
     MAX_SNAPSHOT_PLAYERS, MAX_SNAPSHOT_PROJECTILES, OwnCombat, ProjectileState, PublicCombat,
     ReliableMessage, RemotePlayer, Snapshot, move_state_bits_eq,
 };
