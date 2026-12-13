@@ -83,8 +83,8 @@ vec3 sky(vec3 dir) {
 // blend between "sky color" (normal points up) and "bounce from the ground" (points down).
 // This is the classic hemisphere light: two colors and a lerp, no rays.
 vec3 hemisphere_ambient(vec3 n) {
-    vec3 sky_light = vec3(0.20, 0.27, 0.40);
-    vec3 ground_light = vec3(0.10, 0.09, 0.08);
+    vec3 sky_light = vec3(0.30, 0.36, 0.48);
+    vec3 ground_light = vec3(0.14, 0.13, 0.11);
     return mix(ground_light, sky_light, n.y * 0.5 + 0.5);
 }
 

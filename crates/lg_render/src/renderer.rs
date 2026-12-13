@@ -82,9 +82,9 @@ const Z_FAR: f32 = 1000.0;
 const SUN_DIRECTION: Vec3 = Vec3::new(0.55, 0.70, 0.45);
 /// Sun intensity in linear RGB, slightly warm. The units are arbitrary ("what looks right
 /// with exposure 1"); they already include Lambert's 1/pi.
-const SUN_COLOR: Vec3 = Vec3::new(3.0, 2.8, 2.5);
+const SUN_COLOR: Vec3 = Vec3::new(2.6, 2.45, 2.2);
 /// Brightness multiplier before tonemapping (a camera's exposure).
-const EXPOSURE: f32 = 1.0;
+const EXPOSURE: f32 = 0.6;
 
 /// The Vulkan renderer.
 pub struct Renderer {

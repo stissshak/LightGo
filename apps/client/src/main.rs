@@ -214,3 +214,25 @@ fn main() -> Result<()> {
     };
     lg_platform::run(config, Client::new())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The orbit camera must look at the orbit center along its local -Z, with +Y roughly
+    /// up (the convention `lg_render::FrameParams` expects).
+    #[test]
+    fn orbit_camera_looks_at_center() {
+        for degrees in [0.0f32, 35.0, 215.0, 300.0] {
+            let cam = orbit_camera(degrees.to_radians());
+            let looking = cam.rotation * Vec3::NEG_Z;
+            let wanted = (ORBIT_CENTER - cam.translation).normalize();
+            assert!(
+                looking.dot(wanted) > 0.9999,
+                "{degrees} deg: {looking} vs {wanted}"
+            );
+            assert!((cam.rotation * Vec3::Y).y > 0.0, "camera is upside down");
+            assert!(cam.rotation.is_normalized());
+        }
+    }
+}
