@@ -7,7 +7,8 @@
 # IEEE-754 and are fine. See docs/learn/04-game-loop-and-movement.md, "Determinism rules".
 #
 # Clippy reads the clippy.toml closest to the crate being linted, so this only applies to
-# lg_engine (lg_render may use std trig freely for rendering).
+# lg_engine (lg_render may use std trig freely for rendering). crates/lg_game/clippy.toml is
+# a copy of this file: keep the two in sync.
 disallowed-methods = [
     { path = "f32::sin", reason = "platform libm; use sim_math::sin" },
     { path = "f32::cos", reason = "platform libm; use sim_math::cos" },

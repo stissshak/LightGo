@@ -28,8 +28,9 @@ title shows connecting / connected / disconnected. Other players are drawn as co
 figures (the color follows the player id).
 
 Controls: click the window to capture the mouse, mouse to look, WASD to move, Space to
-jump, Ctrl or C to crouch, F3 to toggle the FPS / network line. Escape releases the
-mouse; Escape again quits.
+jump, Ctrl or C to crouch, left mouse to fire, R to reload, 1 / 2 for the rifle / rocket
+launcher (online), F3 to toggle the FPS / network line. Escape releases the mouse; Escape
+again quits.
 
 Simulate a bad network on one machine (on the client, the server, or both):
 
@@ -42,7 +43,11 @@ exit code 0 = fine):
 
 ```sh
 cargo run -p server --example bot_client -- --connect 127.0.0.1:27015 --script circle --secs 30
+cargo run -p server --example bot_client -- --connect 127.0.0.1:27015 --script shoot --secs 20
 ```
+
+`--script shoot` fights: it aims at the nearest visible player and fires the rifle (run two
+of them against each other, or play against one).
 
 Server options: `--port N` or `LIGHTGO_PORT`, `LIGHTGO_LEVEL` (client and server must load
 the same level). Client: `LIGHTGO_CONNECT=host:port` instead of `--connect`, plus the
