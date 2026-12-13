@@ -359,3 +359,25 @@ mod tests {
         assert_eq!(respawn_ticks(0.0, 64), 1);
     }
 }
+
+#[cfg(test)]
+mod json_tests {
+    use super::*;
+
+    /// The scene-file / MCP shape of a pickup (documented in docs/llm/mcp-guide.md).
+    #[test]
+    fn json_shape() {
+        let p = Pickup {
+            kind: PickupKind::Ammo {
+                weapon: 1,
+                amount: 5,
+            },
+            respawn_secs: 30.0,
+            radius: 0.6,
+        };
+        let json = lg_reflect::to_json(&p);
+        println!("{json}");
+        let back: Pickup = lg_reflect::from_json(&json).unwrap();
+        assert_eq!(back, p);
+    }
+}

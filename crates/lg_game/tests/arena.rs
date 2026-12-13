@@ -290,7 +290,7 @@ fn jump_pad_and_teleport_are_predicted_and_snap_remotes() {
 }
 
 /// `scenes/arena_demo.json`: loads, has 2 pads + 2 teleporters with resolved
-/// destinations, survives a save/load round trip unchanged, and its platform pad really
+/// destinations and 6 pickups, survives a save/load round trip unchanged, and its platform pad really
 /// throws a player onto the platform.
 #[test]
 fn arena_demo_scene_round_trips_and_its_pad_reaches_the_platform() {
@@ -342,6 +342,22 @@ fn arena_demo_scene_round_trips_and_its_pad_reaches_the_platform() {
         .next()
         .expect("teleporter saved");
     assert!(tp.destination.ends_with("_exit"));
+
+    // Pickups: 2 health, 1 armor, 1 rocket launcher, 2 ammo; same after the round trip.
+    let items = lg_game::level_pickups(&level).unwrap();
+    let count = |f: fn(&lg_engine::PickupKind) -> bool| {
+        items.items.iter().filter(|i| f(&i.kind)).count()
+    };
+    use lg_engine::PickupKind as K;
+    assert_eq!(count(|k| matches!(k, K::Health { .. })), 2);
+    assert_eq!(count(|k| matches!(k, K::Armor { .. })), 1);
+    assert_eq!(count(|k| matches!(k, K::Weapon { slot: 1 })), 1);
+    assert_eq!(count(|k| matches!(k, K::Ammo { .. })), 2);
+    let items2 = lg_engine::PickupItems::from_world(&world2, lg_game::TICK_RATE_HZ);
+    assert_eq!(
+        items2.items.iter().map(|i| (i.position, i.kind)).collect::<Vec<_>>(),
+        items.items.iter().map(|i| (i.position, i.kind)).collect::<Vec<_>>()
+    );
 
     // Stand on the platform pad (8.75, -4) and do nothing: launched onto the platform,
     // whose top is at y = 1.5 (x 6.5..11, z -16..-11).
