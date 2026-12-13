@@ -8,7 +8,7 @@ That split, raster for what the camera sees directly and rays for everything tha
 a regular camera grid (shadows now, reflections and GI later), is what "hybrid renderer"
 means in practice (Battlefield V, Metro Exodus, most RT games ship this way).
 
-It is a setting: `RenderSettings.primary` = `RayTraced` (default) or `Raster`. Editor:
+It is a setting: `RenderSettings.primary` = `Raster` (the default) or `RayTraced`. Editor:
 View > Anti-aliasing > Primary visibility. Client: `LIGHTGO_PRIMARY=raster|rt`. Tools:
 `set_resource "RenderSettings" {"primary": "Raster"}`.
 
@@ -190,8 +190,9 @@ denoise passes, identical work in both modes, swing as much), so single differen
 noise. Normalized by the à-trous pass time (same work in both modes), raster + shade is
 3-5% cheaper than trace on all three scenes. The raster pass itself costs 0.05 ms; the
 primary ray it replaces is cheap too on these box levels. Shadow rays and the denoiser
-dominate the frame. The default stays `RayTraced` until the gains are measured on heavier
-scenes; switching costs nothing at run time (no pipeline rebuild).
+dominate the frame. Because the images match and raster is never slower here, `Raster` is
+the default; `RayTraced` stays one click away for comparisons and debugging (switching
+costs nothing at run time: both pipelines exist, no rebuild).
 
 ## Further reading
 

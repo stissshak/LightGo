@@ -55,9 +55,10 @@ pub struct RenderSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, lg_reflect::Reflect)]
 pub enum PrimaryVisibility {
     /// A primary ray per pixel (ray query into the TLAS).
-    #[default]
     RayTraced,
-    /// The rasterizer draws a visibility buffer; shading still traces shadow rays.
+    /// The rasterizer draws a visibility buffer; shading still traces shadow rays. The
+    /// default: the same image as RayTraced (RMSE < 1/255), slightly cheaper.
+    #[default]
     Raster,
 }
 
@@ -121,7 +122,7 @@ impl RenderSettings {
             aa,
             render_scale,
             sharpen,
-            primary: PrimaryVisibility::RayTraced,
+            primary: PrimaryVisibility::Raster,
         }
     }
 
@@ -398,23 +399,20 @@ mod tests {
             r.set_path(&mut world, "sharpen", Value::Float(-0.1))
                 .is_err()
         );
-        // Primary visibility (docs/learn/18): enum by variant name, RT by default.
-        assert_eq!(
-            RenderSettings::default().primary,
-            PrimaryVisibility::RayTraced
-        );
-        r.set_path(&mut world, "primary", Value::from("Raster"))
+        // Primary visibility (docs/learn/18): enum by variant name, Raster by default.
+        assert_eq!(RenderSettings::default().primary, PrimaryVisibility::Raster);
+        r.set_path(&mut world, "primary", Value::from("RayTraced"))
             .unwrap();
         assert_eq!(
             world.resource::<RenderSettings>().unwrap().primary,
-            PrimaryVisibility::Raster
+            PrimaryVisibility::RayTraced
         );
         assert!(
             r.set_path(&mut world, "primary", Value::from("PathTraced"))
                 .is_err()
         );
-        let built: RenderSettings = lg_reflect::from_json(r#"{"primary": "Raster"}"#).unwrap();
-        assert_eq!(built.primary, PrimaryVisibility::Raster);
+        let built: RenderSettings = lg_reflect::from_json(r#"{"primary": "RayTraced"}"#).unwrap();
+        assert_eq!(built.primary, PrimaryVisibility::RayTraced);
         // Partial JSON fills the rest from Default.
         let built: RenderSettings = lg_reflect::from_json(r#"{"denoiser": false}"#).unwrap();
         assert_eq!(

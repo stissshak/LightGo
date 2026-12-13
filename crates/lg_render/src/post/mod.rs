@@ -107,10 +107,10 @@ pub struct PostSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrimaryVisibility {
     /// A primary ray per pixel (`rt_scene.comp`).
-    #[default]
     RayTraced,
-    /// The hybrid renderer: a raster visibility pass (`raster_pass.rs`), then the same
-    /// shading with ray traced shadows (`hybrid_shade.comp`).
+    /// The hybrid renderer (the default): a raster visibility pass (`raster_pass.rs`),
+    /// then the same shading with ray traced shadows (`hybrid_shade.comp`).
+    #[default]
     Raster,
 }
 
@@ -141,7 +141,7 @@ impl Default for PostSettings {
             aa: AntiAliasing::Taa,
             render_scale: 1.0,
             sharpen: 0.0,
-            primary: PrimaryVisibility::RayTraced,
+            primary: PrimaryVisibility::Raster,
         }
     }
 }
