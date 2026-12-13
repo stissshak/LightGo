@@ -13,6 +13,20 @@ lg_math.workspace = true
 gltf.workspace = true
 anyhow.workspace = true
 log.workspace = true
+serde_json.workspace = true
+mikktspace.workspace = true
+# Image decoding (PNG/JPEG -> RGBA8), only with the `decode` feature: the renderer turns it
+# on, the server never does, so it neither compiles nor runs an image decoder.
+image = { workspace = true, optional = true, features = ["png", "jpeg"] }
+
+[dev-dependencies]
+# Tests build tiny glTF files with embedded PNG images.
+image = { workspace = true, features = ["png"] }
+
+[features]
+# `ImageAsset::decode`: PNG/JPEG decoding. Off by default (headless users only need the
+# geometry; `cargo tree -p server` must stay free of image codecs).
+decode = ["dep:image"]
 
 [lints]
 workspace = true

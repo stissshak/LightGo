@@ -236,6 +236,8 @@ impl MeshBuilder {
             normals: self.normals,
             indices: self.indices,
             material: None,
+            // No UVs: code-made meshes are untextured (the renderer fills in defaults).
+            ..MeshAsset::default()
         }
     }
 }

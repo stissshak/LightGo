@@ -43,7 +43,14 @@ gpu-allocator = { version = "0.28", default-features = false, features = ["std",
 image = { version = "0.25", default-features = false, features = ["png"] }
 # glTF 2.0 parsing (lg_assets). No default features: we read buffers ourselves and do not
 # need its image decoding; "utils" gives the typed accessor readers.
-gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
+# `KHR_materials_emissive_strength`: emissive factors above 1 (glowing panels);
+# `extras`: our own per-material settings (see lg_assets::MaterialAsset::world_uv_scale).
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras", "KHR_materials_emissive_strength"] }
+# Tangent generation (MikkTSpace, the standard glTF normal maps are baked against) for
+# meshes that have UVs and a normal map but no TANGENT attribute (lg_assets).
+# `glam` backend (an old glam, private to the crate) instead of the default nalgebra: far
+# smaller to compile.
+mikktspace = { version = "0.3", default-features = false, features = ["glam"] }
 # JSON: apps/levelgen (glTF chunk), lg_reflect / lg_command (values, commands, scenes),
 # lg_remote / apps/mcp (wire protocols). `preserve_order`: `serde_json::Value` objects keep
 # insertion order instead of sorting keys, so schemas and replies list fields in declaration

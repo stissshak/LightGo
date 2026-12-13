@@ -340,18 +340,10 @@ mod tests {
     fn doc(root: &Path) -> Doc {
         let mut w = World::new();
         register_world_types(&mut w);
-        let mut scene = lg_assets::SceneAsset {
-            meshes: Vec::new(),
-            materials: Vec::new(),
-            nodes: Vec::new(),
-        };
+        let mut scene = lg_assets::SceneAsset::default();
         scene.meshes.push(lg_assets::MeshAsset {
             name: "cube".into(),
-            positions: vec![],
-            normals: vec![],
-            indices: vec![],
-            material: None,
-            local_aabb: lg_assets::Aabb::EMPTY,
+            ..lg_assets::MeshAsset::default()
         });
         Doc::new(
             w,
