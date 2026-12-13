@@ -257,6 +257,13 @@ impl PlaySession {
         lines
     }
 
+    /// The level's pickup items and whether each is on the floor right now (the server's
+    /// availability bitset, as the session last received it).
+    #[must_use]
+    pub fn pickups(&self) -> Vec<(lg_engine::PickupItem, bool)> {
+        self.session.pickups()
+    }
+
     /// Game sounds since the last call (shots, hits, pickups), for `play_audio.rs`.
     pub fn drain_sounds(&mut self) -> Vec<lg_game::GameSound> {
         self.session.drain_sounds()

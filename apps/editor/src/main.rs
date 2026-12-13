@@ -655,6 +655,9 @@ impl App for Editor {
             &mut self.level_instances,
             &mut self.warned_meshes,
         );
+        if let Some(play) = doc.play() {
+            push_play_pickups(&play.pickups(), &doc.library, &mut self.level_instances);
+        }
         renderer.set_level_instances(&self.level_instances)?;
         self.light_gather
             .update(doc.world(), view.transform.translation, renderer);
@@ -824,6 +827,35 @@ impl Editor {
 }
 
 /// One `LevelInstance` per entity with `Transform` + `StaticMesh` (see the client).
+/// Play mode: one small tinted cube per pickup item that is on the floor right now (the
+/// in-process server's availability), so taken items vanish and come back on respawn.
+/// A static version of the game client's `push_pickup_instances` (no spin/bob here).
+fn push_play_pickups(
+    items: &[(lg_engine::PickupItem, bool)],
+    library: &lg_game::MeshLibrary,
+    out: &mut Vec<LevelInstance>,
+) {
+    let Some(index) = library.index_of("crate_cube/0") else {
+        return;
+    };
+    for (item, _) in items.iter().filter(|(_, available)| *available) {
+        let [r, g, b] = item.kind.color();
+        out.push(LevelInstance {
+            color_override: Some(lg_math::Vec4::new(r, g, b, 1.0)),
+            // High bit: never equal to a level piece's key (see gather_level_instances).
+            key: item.entity.to_bits().wrapping_add(1) | (1 << 63),
+            ..LevelInstance::new(
+                index,
+                Transform {
+                    translation: item.position,
+                    scale: lg_math::Vec3::splat(0.4),
+                    ..Transform::IDENTITY
+                },
+            )
+        });
+    }
+}
+
 fn gather_level_instances(
     world: &World,
     library: &lg_game::MeshLibrary,

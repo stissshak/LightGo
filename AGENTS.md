@@ -225,7 +225,8 @@ include files. `GLSLC=/path/to/glslc` overrides the compiler.
 
 **Run things:**
 ```sh
-cargo run -p client                                    # offline
+cargo run -p client                                    # offline (server rules in-process)
+LIGHTGO_DEMO_BOTS=4 cargo run -p client                # + 4 in-process AimBot players
 cargo run -p server                                    # UDP 0.0.0.0:27015 (LIGHTGO_PORT)
 cargo run -p client -- --connect 127.0.0.1:27015       # online client
 cargo run -p server --example bot_client -- --connect 127.0.0.1:27015 --script shoot --secs 20
@@ -237,9 +238,13 @@ LIGHTGO_LEVEL=scenes/x.json cargo run --release -p client   # play a scene file 
 LIGHTGO_NETSIM="latency=40,jitter=5,loss=2" ...       # simulate a bad network
 ```
 Client env vars are listed at the top of `apps/client/src/main.rs`.
+Offline play and the editor's Play mode host the real `GameServer` in-process
+(`lg_game::LocalHost` over `MemoryNetwork`, see `docs/learn/16` section 7): same rules,
+HUD, kill feed and sounds as online. `LIGHTGO_SIMPLE_OFFLINE=1` keeps the old
+movement-only client simulation (collision follows live tool edits).
 
 **Where tests live:** unit tests in `#[cfg(test)] mod tests` (or `src/tests.rs`) of each
-crate; integration tests in `crates/lg_game/tests/` (online play, combat),
+crate; integration tests in `crates/lg_game/tests/` (online play, combat, local play),
 `crates/lg_net/tests/transport.rs`, `crates/lg_remote/tests/endpoint.rs`,
 `apps/mcp/tests/` (MCP protocol, guide recipes and world numbers); the movement suite is
 `crates/lg_engine/src/movement/tests.rs`. Renderer changes have no automated test: run

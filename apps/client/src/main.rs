@@ -148,13 +148,14 @@ struct Client {
     light_gather: LightGather,
     /// `None` until the platform layer gives us a window.
     renderer: Option<Renderer>,
-    /// Offline [`Game`] or online [`NetGame`].
+    /// Local play / online [`NetGame`], or the simple offline [`Game`].
     session: Option<Box<dyn Session>>,
     /// The player model, if anything needs it (network mode or demo bots).
     player_meshes: Option<PlayerMeshes>,
-    /// Weapon effect meshes (network mode only: offline has no weapons yet).
+    /// Weapon effect meshes (online and local play; not with `LIGHTGO_SIMPLE_OFFLINE`).
     effect_meshes: Option<EffectMeshes>,
-    /// `LIGHTGO_DEMO_BOTS` fake players (render-only), if requested.
+    /// `LIGHTGO_DEMO_BOTS` render-only walkers (only with `LIGHTGO_SIMPLE_OFFLINE=1`;
+    /// otherwise the bots are real players of the in-process server).
     bots: Option<Bots>,
     /// Dynamic instances for this frame (reused, so building it doesn't allocate).
     instances: Vec<DynamicInstance>,
