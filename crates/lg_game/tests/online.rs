@@ -30,9 +30,14 @@ const TICK: Duration = Duration::from_micros(15_625);
 /// How long the clients play before draining.
 const PLAY: Duration = Duration::from_secs(8);
 
-/// Bad-but-playable link, applied to both directions of a client's socket: 40-45 ms each
-/// way (~90 ms RTT), 2% loss each way. Same as the manual check with
-/// `LIGHTGO_NETSIM="latency=40,jitter=5,loss=2"`.
+/// Bad-but-playable link: 40-45 ms each way (~90 ms RTT), 2% loss each way. Same numbers
+/// as the manual check with `LIGHTGO_NETSIM="latency=40,jitter=5,loss=2"`.
+///
+/// It wraps the *server's* socket (both directions, so every client gets this link). Why
+/// not the clients' sockets? The simulator delays incoming packets from the moment they
+/// are *read*. A client that stalls for a frame (see `HITCH_AT`) would then not find the
+/// packets that arrived meanwhile waiting in its socket, as on a real network: they would
+/// get a fresh 40 ms delay after the stall, as if the network had paused too.
 fn netsim(seed: u64) -> SimConfig {
     SimConfig::symmetric(
         LinkConditions {
@@ -60,6 +65,12 @@ struct Player {
     max_remote_error: f32,
     /// Prediction corrections when the start-up phase ended (see `SETTLED`).
     corrections_at_settle: Option<u64>,
+    /// Largest |client clock - target| (ticks) seen after recovering from the hitch.
+    max_clock_error_after_hitch: f64,
+    /// Prediction resets at the start and at the end of the hitch window. A stalled client
+    /// falls behind the server, so the snapshots after the stall *reset* its prediction to
+    /// the server's state (expected; that is the recovery).
+    resets_at_hitch: [Option<u64>; 2],
 }
 
 /// After this, the client clock has its RTT measurement and is on target. Before it,
@@ -67,6 +78,13 @@ struct Player {
 /// the RTT, so the inputs of the first round trip are predicted too late (see
 /// `ClockSync::set_rtt`).
 const SETTLED: Duration = Duration::from_millis(1500);
+
+/// At this time player 0's "renderer" stalls for `HITCH_LEN` (like a window resize or a
+/// screenshot): no frames, so no network reads, then one long frame.
+const HITCH_AT: Duration = Duration::from_secs(4);
+const HITCH_LEN: Duration = Duration::from_millis(320);
+/// Time after the hitch the clock gets to settle before we measure it.
+const HITCH_RECOVERY: Duration = Duration::from_millis(200);
 
 /// Player 0: the demo script (walk, air-strafe jumps, slide along a wall).
 fn demo_script(tick: Tick, first: Tick) -> PlayerInput {
@@ -94,7 +112,7 @@ fn two_clients_play_over_a_lossy_link() {
     let net = MemoryNetwork::new();
     let server_addr = SocketAddr::from(SERVER_ADDR);
     let transport = Server::with_socket(
-        Box::new(net.socket(server_addr)),
+        Box::new(SimulatedSocket::new(net.socket(server_addr), netsim(100))),
         ServerConfig {
             max_clients: MAX_PLAYERS,
             ..ServerConfig::default()
@@ -115,10 +133,7 @@ fn two_clients_play_over_a_lossy_link() {
     .enumerate()
     .map(|(i, (frame_len, input))| {
         let addr = SocketAddr::from(([10, 0, 0, 2 + i as u8], 40_000));
-        let socket: Box<dyn Socket> = Box::new(SimulatedSocket::new(
-            net.socket(addr),
-            netsim(100 + i as u64),
-        ));
+        let socket: Box<dyn Socket> = Box::new(net.socket(addr));
         Player {
             session: NetSession::with_socket(socket, server_addr, world.clone()),
             frame_len,
@@ -129,6 +144,8 @@ fn two_clients_play_over_a_lossy_link() {
             seen: BTreeMap::new(),
             max_remote_error: 0.0,
             corrections_at_settle: None,
+            max_clock_error_after_hitch: 0.0,
+            resets_at_hitch: [None; 2],
         }
     })
     .collect();
@@ -154,19 +171,34 @@ fn two_clients_play_over_a_lossy_link() {
             server_step(&mut server, now, &mut history);
             next_tick += TICK;
         }
-        for p in &mut players {
+        for (i, p) in players.iter_mut().enumerate() {
             if now < p.next_frame {
                 continue;
             }
             let dt = (now - p.last_frame).as_secs_f32();
             p.last_frame = now;
             p.next_frame += p.frame_len;
+            if i == 0 && now - t0 >= HITCH_AT && now - t0 < HITCH_AT + p.frame_len {
+                p.next_frame += HITCH_LEN;
+            }
             let first = &mut p.first_tick;
             let script = p.input;
             p.session.frame(now, dt, &mut |tick, _| {
                 let f = *first.get_or_insert(tick);
                 script(tick, f)
             });
+            let resets = p.session.replication().stats().resets;
+            if now - t0 >= HITCH_AT {
+                p.resets_at_hitch[0].get_or_insert(resets);
+            }
+            if now - t0 >= HITCH_AT + HITCH_LEN + HITCH_RECOVERY {
+                p.resets_at_hitch[1].get_or_insert(resets);
+                let clock = p.session.replication().clock();
+                if let (Some(c), Some(t)) = (clock.client_time(), clock.target_client_tick()) {
+                    p.max_clock_error_after_hitch =
+                        p.max_clock_error_after_hitch.max((c - t).abs());
+                }
+            }
             if now - t0 >= SETTLED && p.corrections_at_settle.is_none() {
                 p.corrections_at_settle = Some(p.session.replication().stats().corrections);
             }
@@ -175,7 +207,13 @@ fn two_clients_play_over_a_lossy_link() {
                 for r in p.session.remote_players() {
                     *p.seen.entry(r.id).or_default() += 1;
                     let auth = server.replication().state(r.id).unwrap().position;
-                    p.max_remote_error = p.max_remote_error.max(auth.distance(r.state.position));
+                    // Not right after the hitch: then the picture is legitimately ~320 ms
+                    // old (that's what a frozen frame is).
+                    let since = (now - t0).saturating_sub(HITCH_AT);
+                    if i != 0 || since.is_zero() || since > HITCH_LEN + HITCH_RECOVERY {
+                        p.max_remote_error =
+                            p.max_remote_error.max(auth.distance(r.state.position));
+                    }
                 }
             }
         }
@@ -247,13 +285,14 @@ fn two_clients_play_over_a_lossy_link() {
         let server_st = server.replication().stats(id).unwrap();
         let net = p.session.transport_stats().unwrap();
         eprintln!(
-            "player {id}: predicted {} ticks, {} corrections ({} after start-up), {} resets, snapshots {} \
+            "player {id}: predicted {} ticks, {} corrections ({} after start-up), {} resets {:?}, snapshots {} \
              (rejected {}), server missed {} late {}, rtt {:?}, loss {:.1}%, saw {:?}, \
-             max remote error {:.2} m",
+             max remote error {:.2} m, clock error after hitch {:.2} ticks",
             p.session.predicted_ticks(),
             st.corrections,
             st.corrections - p.corrections_at_settle.unwrap_or(0),
             st.resets,
+            p.resets_at_hitch,
             st.snapshots_received,
             st.snapshots_rejected,
             server_st.inputs_missed,
@@ -262,6 +301,7 @@ fn two_clients_play_over_a_lossy_link() {
             net.packet_loss * 100.0,
             p.seen,
             p.max_remote_error,
+            p.max_clock_error_after_hitch,
         );
         assert!(
             p.seen.get(&other).copied().unwrap_or(0) > 100,
@@ -291,7 +331,22 @@ fn two_clients_play_over_a_lossy_link() {
             "player {id}: {} corrections after start-up",
             st.corrections - settled
         );
-        assert!(st.resets <= 2, "player {id}: {} resets", st.resets);
+        let [Some(r0), Some(r1)] = p.resets_at_hitch else {
+            panic!("hitch window not reached")
+        };
+        let resets_outside_hitch = st.resets - (r1 - r0);
+        assert!(
+            resets_outside_hitch <= 2,
+            "player {id}: {resets_outside_hitch} resets outside the hitch"
+        );
+        // A long frame must not throw the clock off: the frame time and the late snapshot
+        // arrivals describe the same elapsed time and must not be counted twice (see
+        // `NetSession::frame`). Before that was fixed this was ~16 ticks (clock paused).
+        assert!(
+            p.max_clock_error_after_hitch < 3.0,
+            "player {id}: clock {:.1} ticks off target after a hitch",
+            p.max_clock_error_after_hitch
+        );
     }
     assert_eq!(server.bad_inputs(), 0);
 }

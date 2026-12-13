@@ -24,6 +24,9 @@ use lg_math::Vec3;
 use super::messages::RemotePlayer;
 use super::quant::angle_diff;
 
+/// How far behind the render tick [`InterpolationBuffer::prune`] keeps samples anyway.
+const PRUNE_MARGIN_TICKS: f64 = 2.0;
+
 /// A remote player's drawable state.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct InterpState {
@@ -116,9 +119,17 @@ impl InterpolationBuffer {
     }
 
     /// Forget samples that can no longer matter: keep the newest one at or before
-    /// `render_tick` (the "from" side of the blend) and everything after it.
+    /// `render_tick - PRUNE_MARGIN_TICKS` (the "from" side of the blend) and everything
+    /// after it.
+    ///
+    /// Why the margin: pruning happens when the frame's time is applied, *before* the
+    /// frame's snapshots are read. A late snapshot can then nudge the render tick back a
+    /// little (the server estimate drops, the jitter estimate and so the interpolation
+    /// delay grow). Without the margin the sample we need for the blend could already be
+    /// gone, and the player would be drawn frozen at the next sample for a frame.
     pub fn prune(&mut self, render_tick: f64) {
-        while self.samples.len() >= 2 && f64::from(self.samples[1].0.0) <= render_tick {
+        let keep_from = render_tick - PRUNE_MARGIN_TICKS;
+        while self.samples.len() >= 2 && f64::from(self.samples[1].0.0) <= keep_from {
             self.samples.pop_front();
         }
     }
@@ -221,7 +232,8 @@ mod tests {
         assert_eq!(b.sample(1.0).unwrap().position.x, 0.0);
         assert_eq!(b.sample(2.0).unwrap().position.x, 50.0);
         b.push(Tick(4), at(50.2, 0.0));
-        b.prune(3.0);
+        // Rendering at 3.0 needs 2 and 4; 0 can go (prune keeps a safety margin).
+        b.prune(3.0 + PRUNE_MARGIN_TICKS);
         assert_eq!(b.len(), 2);
         assert!((b.sample(3.0).unwrap().position.x - 50.1).abs() < 1e-4);
     }

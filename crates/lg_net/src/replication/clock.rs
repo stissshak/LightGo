@@ -92,6 +92,16 @@ pub struct ClockSync {
     /// Set by [`ClockSync::sync_client_tick`]: the next advance jumps straight to the
     /// target if behind (start-up, or after the server reset our prediction).
     jump_pending: bool,
+    /// Estimator state from before the first snapshot of the current batch (snapshots
+    /// with no `advance` in between, i.e. received in the same frame). See `on_snapshot`.
+    batch_base: Option<BatchBase>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BatchBase {
+    server_est: Option<f64>,
+    slack_correction: f64,
+    jitter: f64,
 }
 
 impl ClockSync {
@@ -107,6 +117,7 @@ impl ClockSync {
             client_time: None,
             time_scale: 1.0,
             jump_pending: false,
+            batch_base: None,
         }
     }
 
@@ -150,11 +161,40 @@ impl ClockSync {
 
     /// A snapshot for server `tick` arrived now. `input_slack` is the snapshot's field.
     /// Older (reordered) snapshots are ignored: they would drag the estimate backward.
+    ///
+    /// Several snapshots received with no [`ClockSync::advance`] in between (one frame's
+    /// worth) count as **one** measurement: the newest. Why: "arrived now" is only true for
+    /// the newest of a batch. After a frame hitch (say 300 ms with nobody reading the
+    /// socket) ~20 snapshots arrive at once, oldest first. The oldest looks 300 ms late:
+    /// it would snap the server estimate ~20 ticks into the past, and the next ones (still
+    /// stale) would keep dragging it down, so the client clock would then pause to "wait"
+    /// for a server that is really far ahead. So each newer snapshot of a batch first
+    /// undoes the previous one's effect on the estimate, the input-slack integrator and the
+    /// jitter estimate.
+    ///
+    /// Trade-off (measured in `remote_player_is_interpolated_smoothly`): with 0-1 frames of
+    /// network jitter the render tick's per-frame step varies a little more than when
+    /// every snapshot counted (max step deviation 2.4 cm instead of 1.2 cm per frame at
+    /// 7 m/s; limit 3 cm), because the late twin of a pair no longer nudges the estimate.
     pub fn on_snapshot(&mut self, tick: Tick, input_slack: Option<i8>) {
         if self.newest_snapshot.is_some_and(|n| tick <= n) {
             return;
         }
         self.newest_snapshot = Some(tick);
+        match self.batch_base {
+            Some(base) => {
+                self.server_est = base.server_est;
+                self.slack_correction = base.slack_correction;
+                self.jitter = base.jitter;
+            }
+            None => {
+                self.batch_base = Some(BatchBase {
+                    server_est: self.server_est,
+                    slack_correction: self.slack_correction,
+                    jitter: self.jitter,
+                });
+            }
+        }
         let measured = f64::from(tick.0) + self.rtt_ticks() * 0.5;
         match self.server_est {
             None => self.server_est = Some(measured),
@@ -251,6 +291,10 @@ impl ClockSync {
     /// between its current one and this.
     pub fn advance(&mut self, frame_dt: f32) -> Option<Tick> {
         let ticks = f64::from(frame_dt.max(0.0)) * self.hz();
+        if ticks > 0.0 {
+            // Time passes: snapshots from now on are a new batch (see `on_snapshot`).
+            self.batch_base = None;
+        }
         if let Some(s) = &mut self.server_est {
             *s += ticks;
         }
@@ -335,11 +379,36 @@ mod tests {
     }
 
     #[test]
+    fn burst_after_a_hitch_does_not_drag_the_estimate_back() {
+        let mut c = ClockSync::new(ClockConfig::default());
+        c.set_rtt(0.05);
+        for t in 100..200 {
+            c.advance(DT);
+            c.on_snapshot(Tick(t), Some(2));
+        }
+        let before = c.server_tick_estimate().unwrap();
+        // A 320 ms frame (20.5 ticks) during which nobody read the socket, then all 20
+        // snapshots of that time arrive in one go, oldest first.
+        c.advance(0.32);
+        for t in 200..220 {
+            c.on_snapshot(Tick(t), Some(2));
+        }
+        let after = c.server_tick_estimate().unwrap();
+        assert!(
+            (after - (before + 20.5)).abs() < 1.5,
+            "estimate {before} -> {after}: should follow the wall clock, not the oldest snapshot"
+        );
+    }
+
+    #[test]
     fn slack_feedback_moves_target() {
         let mut c = ClockSync::new(ClockConfig::default());
         c.on_snapshot(Tick(10), Some(2));
         let base = c.target_client_tick().unwrap() - 10.0;
         for t in 11..100 {
+            // One snapshot per frame (snapshots without time passing in between are one
+            // batch, see `on_snapshot`).
+            c.advance(DT);
             c.on_snapshot(Tick(t), Some(-1)); // inputs arriving 1 tick late
         }
         let later = c.target_client_tick().unwrap() - c.server_tick_estimate().unwrap();

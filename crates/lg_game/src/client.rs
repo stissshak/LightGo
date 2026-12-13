@@ -8,24 +8,33 @@
 //! # One frame, in order
 //!
 //! 1. `transport.update(now)`: read datagrams, finish the handshake, notice timeouts.
-//! 2. Snapshots -> `receive_snapshot`: remote players get new interpolation samples, and
-//!    our own predicted state is checked against the server's (and corrected if needed).
-//! 3. `set_rtt`: the clock needs the round-trip time to know how far ahead of the server
+//! 2. `set_rtt`: the clock needs the round-trip time to know how far ahead of the server
 //!    we must run (our input for tick `t` must reach the server *before* it simulates `t`).
-//! 4. `advance(frame_dt)`: how many ticks to predict this frame (usually 0, 1 or 2; the
-//!    clock speeds up or slows down a few percent to stay on target).
-//! 5. For each of those ticks: sample input, `predict` (move our player immediately, no
-//!    waiting for the server), send the input message (unreliable: it carries the last 8
-//!    inputs, so a lost packet is covered by the next one).
+//! 3. `advance(frame_dt)`: let the frame's time pass on the clock.
+//! 4. Snapshots -> `receive_snapshot`: remote players get new interpolation samples, our
+//!    own predicted state is checked against the server's (and corrected if needed), and
+//!    the clock re-measures where the server is.
+//! 5. `advance(0)`: how many ticks to predict now (usually 0, 1 or 2; the clock speeds up
+//!    or slows down a few percent to stay on target). For each: sample input, `predict`
+//!    (move our player immediately, no waiting for the server), send the input message
+//!    (unreliable: it carries the last 8 inputs, so a lost packet is covered by the next).
 //! 6. `transport.flush(now)`.
+//!
+//! Why advance the clock *before* reading the snapshots (3 before 4)? A snapshot that we
+//! read now says "the server was at tick s about RTT/2 ago", measured at *now*. If we
+//! applied it first and then added the frame time, the frame time would be counted twice.
+//! For a normal 8 ms frame that's half a tick of error the clock smooths away, but after a
+//! hitch (window resize, screenshot: measured 317 ms) it put the clock 20 ticks ahead of
+//! the server and the client then froze for ~0.3 s waiting for the server to catch up.
 //!
 //! Note the simulation is driven by the *replication clock*, not by `lg_engine::App`'s
 //! `FixedClock`: online, which tick to simulate is decided by where the server is, not by
 //! how much local time has passed.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lg_core::Tick;
 use lg_engine::{AabbWorld, PlayerInput};
@@ -73,6 +82,44 @@ pub struct NetSession {
     predicted_ticks: u64,
     /// Last status we logged, so changes are logged once.
     logged_status: NetStatus,
+    rtt_filter: RttFilter,
+}
+
+/// The clock gets the *lowest* RTT of the last [`RttFilter::WINDOW`], not the latest.
+///
+/// Why: an RTT sample is "ack processed" minus "packet sent", and we only process packets
+/// once per frame. After a frame hitch (window resize, a screenshot: 300 ms) every ack
+/// that waited in the socket looks 300 ms slower, and the transport's smoothed RTT jumps
+/// from ~90 to ~220 ms for a while. The network didn't change; our reading did. Delays
+/// only ever make samples *too high*, never too low, so the minimum over a short window
+/// is a robust estimate (NTP-style clock sync uses the same trick). A real, lasting RTT
+/// increase is adopted once it has lasted the whole window (and the server's input-slack
+/// feedback covers the gap meanwhile).
+#[derive(Debug, Default)]
+struct RttFilter {
+    samples: VecDeque<(Instant, Duration)>,
+}
+
+impl RttFilter {
+    const WINDOW: Duration = Duration::from_secs(2);
+
+    fn push(&mut self, now: Instant, rtt: Duration) -> Duration {
+        if !rtt.is_zero() {
+            self.samples.push_back((now, rtt));
+        }
+        while self
+            .samples
+            .front()
+            .is_some_and(|&(t, _)| now.saturating_duration_since(t) > Self::WINDOW)
+        {
+            self.samples.pop_front();
+        }
+        self.samples
+            .iter()
+            .map(|&(_, r)| r)
+            .min()
+            .unwrap_or(Duration::ZERO)
+    }
 }
 
 impl NetSession {
@@ -115,6 +162,7 @@ impl NetSession {
             bad_snapshots: 0,
             predicted_ticks: 0,
             logged_status: NetStatus::Connecting,
+            rtt_filter: RttFilter::default(),
         }
     }
 
@@ -128,7 +176,15 @@ impl NetSession {
         frame_dt: f32,
         input: &mut dyn FnMut(Tick, u32) -> PlayerInput,
     ) -> u32 {
-        self.network_in(now);
+        // 1. Network in (the packets, not their meaning yet).
+        self.transport.update(now);
+        if self.transport.is_connected() {
+            // 2 + 3. RTT (reads 0 until the transport's first sample), then elapsed time.
+            self.set_rtt_from_transport(now);
+            self.replication.advance(frame_dt);
+        }
+        // 4. Snapshots.
+        self.handle_events();
 
         let mut predicted = 0;
         let connected = self.transport.is_connected();
@@ -141,10 +197,20 @@ impl NetSession {
             self.send_inputs();
         }
         if connected {
-            // 3. RTT for the clock (reads 0 until the transport's first sample).
-            self.set_rtt_from_transport();
-            // 4 + 5. Predict and send.
-            let ticks = self.replication.advance(frame_dt);
+            // 5. Predict and send. `advance(0.0)` moves no time, it just asks "how many
+            // ticks are due now?" with this frame's snapshots taken into account.
+            let ticks = self.replication.advance(0.0);
+            // `RUST_LOG=lg_game::client=trace` shows the clock every frame.
+            let clock = self.replication.clock();
+            log::trace!(
+                "clock: dt {:.1} ms | rtt {:.2} ticks | server est {:?} | target {:?} | client {:?} | scale {:.3} | predict {ticks}",
+                frame_dt * 1000.0,
+                clock.rtt_ticks(),
+                clock.server_tick_estimate(),
+                clock.target_client_tick(),
+                clock.client_time(),
+                clock.time_scale(),
+            );
             for i in 0..ticks {
                 // `advance > 0` implies prediction is running, so `current_tick` is Some.
                 let Some(tick) = self.replication.current_tick().map(Tick::next) else {
@@ -165,9 +231,8 @@ impl NetSession {
         predicted
     }
 
-    /// Steps 1 + 2: read the network, apply snapshots.
-    fn network_in(&mut self, now: Instant) {
-        self.transport.update(now);
+    /// Step 4: hand received snapshots to replication.
+    fn handle_events(&mut self) {
         while let Some(event) = self.transport.receive() {
             match event {
                 ClientEvent::Connected(_) | ClientEvent::Disconnected(_) => {}
@@ -190,9 +255,10 @@ impl NetSession {
         }
     }
 
-    fn set_rtt_from_transport(&mut self) {
+    fn set_rtt_from_transport(&mut self, now: Instant) {
         if let Some(stats) = self.transport.stats() {
-            self.replication.set_rtt(stats.rtt.as_secs_f32());
+            let rtt = self.rtt_filter.push(now, stats.rtt);
+            self.replication.set_rtt(rtt.as_secs_f32());
         }
     }
 
@@ -209,7 +275,8 @@ impl NetSession {
     /// Network-only frame: keep the connection alive and receive snapshots, but predict
     /// nothing (used to let the server catch up at the end of a test).
     pub fn pump(&mut self, now: Instant) {
-        self.network_in(now);
+        self.transport.update(now);
+        self.handle_events();
         self.transport.flush(now);
     }
 
