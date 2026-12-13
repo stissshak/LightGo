@@ -17,7 +17,11 @@
 //! - **nodes**: one [`SceneNode`] per (node, primitive) of the default scene, with the
 //!   node's *world* transform (parents already multiplied in) and world-space AABB.
 //!
+//! [`primitives`] generates simple meshes in code (the stand-in player model).
+//!
 //! Ignored for now: textures, UVs, cameras, lights, skins, animations, morph targets.
+
+pub mod primitives;
 
 use std::path::Path;
 
