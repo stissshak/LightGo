@@ -10,6 +10,8 @@
 //! `docs/learn/03-ray-tracing-basics.md` and `docs/learn/05-scenes-and-shadows.md`.
 
 mod dynamic;
+mod font;
+mod overlay;
 mod renderer;
 mod scene;
 mod screenshot;
@@ -17,5 +19,6 @@ mod trace_pass;
 mod vulkan;
 
 pub use dynamic::{DynamicInstance, MaterialDesc, MeshHandle};
+pub use overlay::{Anchor, Color, Overlay, OverlayVertex, srgb_to_linear, text_size};
 pub use renderer::{FrameParams, PresentModePreference, Renderer, RendererOptions, WaitStats};
 pub use vulkan::device::NoSuitableGpuError;
