@@ -22,5 +22,6 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
 - Gameplay never reads wall-clock time; it uses `Tick` and `FixedClock::dt()`.
 - Every `unsafe` block has a `// SAFETY:` comment.
 - Gate before merge: `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo fmt --check`, no validation-layer errors in debug runs.
+  `cargo fmt --check`, no validation-layer errors in debug runs, and for `lg_ecs` (or any crate
+  with storage `unsafe`): `cargo +nightly miri test -p <crate>`.
 - Dev machine has an NVIDIA RTX 4060 Laptop plus an Intel iGPU: always prefer the discrete GPU.
