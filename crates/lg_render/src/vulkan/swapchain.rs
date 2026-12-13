@@ -90,7 +90,10 @@ impl Swapchain {
             if caps.current_extent.width == u32::MAX {
                 "chosen by us".to_owned()
             } else {
-                format!("{}x{}", caps.current_extent.width, caps.current_extent.height)
+                format!(
+                    "{}x{}",
+                    caps.current_extent.width, caps.current_extent.height
+                )
             },
             caps.supported_usage_flags
         );
