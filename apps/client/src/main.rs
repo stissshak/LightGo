@@ -302,6 +302,14 @@ fn frame_input(input: &InputState) -> FrameInput {
         fire: button(MouseButton::Left),
         alt_fire: button(MouseButton::Right),
         reload: key(KeyCode::KeyR),
+        // Keys 1/2 select the rifle/launcher (see `PlayerInput::weapon_slot`).
+        weapon_slot: if key(KeyCode::Digit1) {
+            1
+        } else if key(KeyCode::Digit2) {
+            2
+        } else {
+            0
+        },
     }
 }
 

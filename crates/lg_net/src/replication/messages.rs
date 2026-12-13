@@ -58,10 +58,11 @@ const INPUT_BODY_LEN: usize = PlayerInput::ENCODED_LEN - 4;
 /// | 4     | `newest_tick` (u32)                                         |
 /// | 4     | `last_snapshot` tick, `u32::MAX` = none yet                 |
 /// | 1     | input count `n` (0..=16)                                    |
-/// | 7 * n | inputs, oldest first; input `i` has tick `newest - (n-1-i)` |
+/// | 8 * n | inputs, oldest first; input `i` has tick `newest - (n-1-i)` |
 ///
-/// With the default 8 inputs: 10 + 56 = **66 bytes** (~4.2 KB/s at 64 Hz, before the
-/// transport's header).
+/// With the default 8 inputs: 10 + 64 = **74 bytes** (~4.7 KB/s at 64 Hz, before the
+/// transport's header). (Milestone 6 added one byte per input: `view_age`, for lag
+/// compensation; it was 66 bytes before.)
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct InputMessage {
     /// Consecutive ticks, oldest first. The encoder trusts only the newest tick and
@@ -107,7 +108,7 @@ impl InputMessage {
         w.u32(self.last_snapshot.map_or(u32::MAX, |t| t.0));
         w.u8(n as u8);
         for input in inputs {
-            // Reuse lg_engine's 11-byte input encoding, minus the tick.
+            // Reuse lg_engine's 12-byte input encoding, minus the tick.
             w.bytes(&input.to_bytes()[4..]);
         }
         w.into_bytes()
@@ -669,6 +670,8 @@ mod tests {
             jump: t.is_multiple_of(3),
             crouch: t.is_multiple_of(2),
             buttons: Buttons::FIRE,
+            weapon_slot: (t % 3) as u8,
+            view_age: (t * 7) as u8,
         }
         .quantized()
     }
@@ -678,7 +681,7 @@ mod tests {
         let inputs: Vec<_> = (100..108).map(input).collect();
         let msg = InputMessage::new(&inputs, Some(Tick(95)));
         let bytes = msg.encode();
-        assert_eq!(bytes.len(), 66);
+        assert_eq!(bytes.len(), 74);
         let back = InputMessage::decode(&bytes).unwrap();
         assert_eq!(back, msg);
         assert_eq!(back.newest_tick(), Some(Tick(107)));
