@@ -671,6 +671,7 @@ dependencies = [
  "anyhow",
  "egui",
  "lg_assets",
+ "lg_audio",
  "lg_command",
  "lg_core",
  "lg_ecs",

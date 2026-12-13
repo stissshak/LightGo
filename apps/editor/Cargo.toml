@@ -19,6 +19,8 @@ lg_math.workspace = true
 lg_reflect.workspace = true
 lg_command.workspace = true
 lg_remote.workspace = true
+# Play-mode footsteps (opened on the first Play).
+lg_audio.workspace = true
 egui.workspace = true
 serde_json.workspace = true
 log.workspace = true

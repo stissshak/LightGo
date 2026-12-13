@@ -55,6 +55,7 @@ mod inspector;
 mod lights;
 mod picking;
 mod play;
+mod play_audio;
 mod remote;
 mod settings;
 mod ui;
@@ -115,6 +116,8 @@ struct Editor {
     light_gather: LightGather,
     /// The play session's camera this frame (`None` while editing).
     play_camera: Option<lg_engine::CameraSnapshot>,
+    /// Play-mode sound (`play_audio.rs`), opened on the first Play.
+    play_audio: Option<play_audio::PlayAudio>,
     /// The play session holds the mouse.
     play_captured: bool,
     /// Play started or stopped since the last rendered frame: a camera cut for the
@@ -170,6 +173,7 @@ impl Editor {
             warned_meshes: HashSet::new(),
             light_gather: LightGather::default(),
             play_camera: None,
+            play_audio: None,
             play_captured: false,
             camera_cut: false,
             camera_cut_due: false,
@@ -227,6 +231,9 @@ impl Editor {
         if doc.is_playing() {
             doc.stop_play();
             self.play_camera = None;
+            if let Some(a) = &mut self.play_audio {
+                a.stop();
+            }
             if self.play_captured {
                 window.set_cursor_captured(false);
                 self.play_captured = false;
@@ -271,7 +278,11 @@ impl Editor {
             } else {
                 FrameInput::default()
             };
-            self.play_camera = Some(play.frame(&frame_input, dt));
+            let camera = play.frame(&frame_input, dt);
+            self.play_audio
+                .get_or_insert_with(play_audio::PlayAudio::new)
+                .frame(play.world(), &camera, dt);
+            self.play_camera = Some(camera);
             return;
         }
 
