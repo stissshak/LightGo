@@ -83,6 +83,10 @@ impl PlaySession {
         // Registration order = run order (lg_ecs has no system ordering): collision first,
         // then input, then movement. As in the client.
         app.add_system(Stage::FixedUpdate, level_collision_system);
+        // Jump pads / teleporters: rebuild the `GameplayVolumes` resource the movement
+        // system reads (only when the level's volumes changed). Before movement, so a
+        // pad edited live (remote MCP) takes effect in the same tick.
+        app.add_system(Stage::FixedUpdate, lg_game::gameplay_volumes_system);
         app.add_system(Stage::FixedUpdate, local_input_system);
         app.add_plugin(MovementPlugin);
         // Viewer settings (denoiser, debug view) exist in the play world too, so the copy

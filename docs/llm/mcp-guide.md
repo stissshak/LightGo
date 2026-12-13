@@ -259,7 +259,7 @@ LIGHTGO_LEVEL=scenes/llm_test.json cargo run --release -p client
 # add `-- --remote` to keep editing it live
 ```
 
-Scene levels are offline only (the dedicated server loads glTF levels). Loading skips saved
+Scene levels also work online if the server runs with the same `LIGHTGO_LEVEL`. Loading skips saved
 `Player` entities and checks every mesh name first. `load_scene {"path": ...}` adds a
 file's entities to the current world (one undo step; `keep_ids: false` if its ids are
 taken); offline, `"replace": true` starts over from the file.
@@ -309,6 +309,48 @@ fraction of the view traced, upscaled by the TAA or a bicubic filter) and `sharp
 `{"aa": "Smaa", "render_scale": 1.0, "sharpen": 0}` (the "Competitive" preset). The game
 client saves these three when they change (its `client_settings.json`).
 
+### 4.10 Jump pads and teleporters
+
+A gameplay volume is an entity with a `TriggerVolume` (`center`, `half_extents`: a box in
+the entity's local space, scaled by its `Transform` like a `BoxCollider`) that players
+*overlap* instead of collide with, plus what it does: `JumpPad` (`launch_velocity`, m/s,
+replaces the player's velocity) or `Teleporter` (`destination`: the **name** of the exit
+entity; `keep_velocity`, `exit_speed`). A visible pad is a flat level piece with the
+trigger on top: scale (2, 0.2, 2), trigger `center` (0, 0.75, 0) so it sits just above
+the top face.
+
+```json
+{"name": "spawn", "arguments": {"name": "Pad", "components": {"Transform": {"translation": [0, 0.1, 0], "scale": [2, 0.2, 2]}, "StaticMesh": {"mesh": "crate_cube/0"}, "BoxCollider": {}, "MaterialOverride": {"base_color": [0.1, 0.8, 0.25, 1], "emissive": [0.2, 1.6, 0.5]}, "TriggerVolume": {"center": [0, 0.75, 0], "half_extents": [0.5, 0.5, 0.5]}, "JumpPad": {"launch_velocity": [10.54, 12.65, 0]}}}}
+```
+
+`launch_velocity` for "land on a point `target`, peaking `h` m above the pad": with
+`g = MoveConfig.gravity` (20 by default), `vy = sqrt(2*g*h)`, flight time
+`T = vy/g + sqrt(2*(apex - target_y)/g)` (apex = pad height + h, at least `target_y`),
+horizontal velocity = horizontal distance / `T` (per axis). The example above flies from
+the origin to (10, 3, 0) with h = 4: vy = 12.65, T = 0.632 + 0.316 = 0.949 s, vx = 10.54.
+Straight up `[0, vy, 0]` needs only the first formula (default 12 = about 3.6 m high).
+
+A teleporter pair: two pads, each sending to an exit marker (an entity with just a
+`Transform`) next to the *other* pad. The player lands with their feet on the exit's
+position facing its **-Z** (aim it with `yaw_pitch_roll_deg`). Put every exit *outside*
+all trigger volumes, or the player bounces straight back.
+
+```json
+{"name": "batch", "arguments": {"commands": [
+  {"op": "spawn", "name": "TeleA", "components": {"Transform": {"translation": [-10, 0.1, 0], "scale": [2, 0.2, 2]}, "StaticMesh": {"mesh": "crate_cube/0"}, "BoxCollider": {}, "MaterialOverride": {"base_color": [0.5, 0.15, 0.9, 1], "emissive": [1, 0.3, 1.8]}, "TriggerVolume": {"center": [0, 0.75, 0], "half_extents": [0.5, 0.5, 0.5]}, "Teleporter": {"destination": "TeleB_exit"}}},
+  {"op": "spawn", "name": "TeleB", "components": {"Transform": {"translation": [10, 0.1, 0], "scale": [2, 0.2, 2]}, "StaticMesh": {"mesh": "crate_cube/0"}, "BoxCollider": {}, "MaterialOverride": {"base_color": [0.5, 0.15, 0.9, 1], "emissive": [1, 0.3, 1.8]}, "TriggerVolume": {"center": [0, 0.75, 0], "half_extents": [0.5, 0.5, 0.5]}, "Teleporter": {"destination": "TeleA_exit"}}},
+  {"op": "spawn", "name": "TeleA_exit", "components": {"Transform": {"translation": [-10, 0, 3], "rotation": {"yaw_pitch_roll_deg": [180, 0, 0]}}}},
+  {"op": "spawn", "name": "TeleB_exit", "components": {"Transform": {"translation": [10, 0, 3], "rotation": {"yaw_pitch_roll_deg": [180, 0, 0]}}}}
+]}}
+```
+
+(Exits 3 m beside their pads, facing +Z, away from the pad.) A teleporter whose
+`destination` names no entity does nothing (a warning in `get_logs`). Volumes act on the
+next tick in play mode. Online, the server and every client build the same volumes from
+the same scene file, so pad launches and teleports are predicted without corrections;
+change them in the scene file, not on one machine. In the editor: Create > Jump Pad /
+Teleporter / Trigger Volume.
+
 ## 5. Troubleshooting
 
 Tool failures come back as `error (<kind>): <message>`; the message says what would be
@@ -354,6 +396,6 @@ Level symptoms:
   per-entity color.
 - Collision: axis-aligned boxes for player movement; no physics for objects, no slopes.
 - Online clients are read-only; editing the server's level is not supported.
-- Scene files hold entities only (no resources); scene levels are offline only.
+- Scene files hold entities only (no resources); online, server and client must load the same scene file.
 - No lights, sky or camera tools; the camera is the player's eyes.
 - `pause`/`step` freeze the whole simulation, the player included.
