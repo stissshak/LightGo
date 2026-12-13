@@ -137,11 +137,21 @@ Background: `docs/learn/07-weapons-and-lag-compensation.md`.
   `level-conventions.md`; `apps/mcp/tests/guide.rs` runs the guide's recipes verbatim.
 
 **Materials and textures** (`docs/learn/13-pbr-materials.md`): GPU structs must match the
-shader byte for byte (`GpuMaterial` 96 B, `GpuMeshInfo` 32 B, `GpuInstanceData` 64 B, size
+shader byte for byte (`GpuMaterial` 96 B, `GpuMeshInfo` 32 B, `GpuInstanceData` 112 B, size
 tests in `scene.rs`/`dynamic.rs`); the BRDF and ray cone LOD have CPU copies with tests in
 `crates/lg_render/src/pbr.rs`: change both together. Never enable `lg_assets/decode` from a
 crate the server links (`apps/server/tests/headless_deps.rs` checks `cargo tree`).
 Extra glTF files for a scene go in its `mesh_libraries` (names `<stem>/<mesh>/<prim>`).
+
+**Denoiser** (`docs/learn/14-denoising.md`, `crates/lg_render/src/denoise/`): `rt_scene.comp`
+writes a G-buffer + split lighting (`shaders/gbuffer.glsl`, one descriptor set); four
+compute passes (`denoise_*.comp`) filter it. The binding table in `denoise/pass.rs`, the
+push constants (`DenoisePush` 64 B, trace push 212 B) and the CPU math copies in
+`denoise/math.rs` have tests that tie them to the shaders: change both together. Moving
+things need a stable `key` (`LevelInstance`/`DynamicInstance`) for motion vectors; a
+teleport/cut of the camera sets `FrameParams::reset_history`. Debug with
+`LIGHTGO_DEBUG_VIEW=motion|history|variance|noisy|...`; per-pass GPU ms are in the
+client's once-a-second log line.
 
 **Add a shader:** put `name.<stage>` (`.comp`, `.vert`, `.frag`, `.rgen`, ...) in
 `shaders/`; `crates/lg_render/build.rs` compiles every stage file with `glslc
