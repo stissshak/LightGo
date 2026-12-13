@@ -781,7 +781,11 @@ fn resources_get_set_and_undo() {
     let mut w = world();
     let mut h = History::new();
     // Registered but absent: a clear error, and list_resources says so.
-    let e = fail(&mut h, &mut w, r#"{"op": "get_resource", "resource": "MoveConfig"}"#);
+    let e = fail(
+        &mut h,
+        &mut w,
+        r#"{"op": "get_resource", "resource": "MoveConfig"}"#,
+    );
     assert_eq!(e.kind(), "resource_missing");
     let Response::Resources { resources } = run(&mut h, &mut w, r#"{"op": "list_resources"}"#)
     else {
@@ -796,7 +800,12 @@ fn resources_get_set_and_undo() {
         &mut w,
         r#"{"op": "get_resource", "resource": "MoveConfig", "path": "gravity"}"#,
     );
-    assert_eq!(r, Response::Value { value: Value::Float(20.0) });
+    assert_eq!(
+        r,
+        Response::Value {
+            value: Value::Float(20.0)
+        }
+    );
 
     run(
         &mut h,
@@ -809,7 +818,10 @@ fn resources_get_set_and_undo() {
         r#"{"op": "set_resource", "resource": "MoveConfig", "value": {"max_speed": 9, "auto_bunnyhop": true}}"#,
     );
     let cfg = *w.resource::<MoveConfig>().unwrap();
-    assert_eq!((cfg.gravity, cfg.max_speed, cfg.auto_bunnyhop), (15.0, 9.0, true));
+    assert_eq!(
+        (cfg.gravity, cfg.max_speed, cfg.auto_bunnyhop),
+        (15.0, 9.0, true)
+    );
     assert_eq!(
         h.drain_events().last(),
         Some(&ChangeEvent::ResourceChanged {
@@ -842,7 +854,8 @@ fn execute_value_adds_euler_helpers_and_accepts_them_back() {
     let mut w = world();
     let mut h = History::new();
     let ok = |h: &mut History, w: &mut World, j: serde_json::Value| {
-        h.execute_value(w, &j).unwrap_or_else(|e| panic!("{e}: {j}"))
+        h.execute_value(w, &j)
+            .unwrap_or_else(|e| panic!("{e}: {j}"))
     };
     ok(
         &mut h,
@@ -855,9 +868,17 @@ fn execute_value_adds_euler_helpers_and_accepts_them_back() {
         serde_json::json!({"op": "set_field", "entity": "Lamp", "component": "Transform",
                            "path": "rotation", "value": {"yaw_pitch_roll_deg": [90, 0, 0]}}),
     );
-    let got = ok(&mut h, &mut w, serde_json::json!({"op": "get_entity", "entity": "Lamp"}));
+    let got = ok(
+        &mut h,
+        &mut w,
+        serde_json::json!({"op": "get_entity", "entity": "Lamp"}),
+    );
     let rot = &got["entity"]["values"]["Transform"]["rotation"];
-    assert_eq!(rot["euler_deg"], serde_json::json!([90.0, 0.0, 0.0]), "{got}");
+    assert_eq!(
+        rot["euler_deg"],
+        serde_json::json!([90.0, 0.0, 0.0]),
+        "{got}"
+    );
     // Keys keep declaration order (preserve_order).
     let keys: Vec<&String> = rot.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["x", "y", "z", "w", "euler_deg"]);

@@ -416,7 +416,11 @@ mod tests {
         assert_eq!(branches.len(), OPS.len());
         assert_eq!(branches[7]["properties"]["commands"]["items"]["$ref"], "#");
         // Declaration order is kept (serde_json `preserve_order`).
-        let keys: Vec<&String> = branches[5]["properties"].as_object().unwrap().keys().collect();
+        let keys: Vec<&String> = branches[5]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
         assert_eq!(keys, ["op", "entity", "component", "path", "value"]);
         assert!(op_params_schema("nope").is_none());
     }

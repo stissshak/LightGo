@@ -971,6 +971,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lg_remote"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "lg_command",
+ "lg_core",
+ "lg_ecs",
+ "lg_engine",
+ "lg_math",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "lg_render"
 version = "0.1.0"
 dependencies = [

@@ -97,8 +97,8 @@ impl History {
         world: &mut World,
         json: &serde_json::Value,
     ) -> Result<serde_json::Value, CommandError> {
-        let cmd: Command = Command::deserialize(json)
-            .map_err(|e| CommandError::InvalidCommand(e.to_string()))?;
+        let cmd: Command =
+            Command::deserialize(json).map_err(|e| CommandError::InvalidCommand(e.to_string()))?;
         let mut response = self.execute(world, &cmd)?;
         add_euler_helpers(world, &cmd, &mut response);
         // Serializing our own types cannot fail (no non-string map keys, no I/O).
@@ -200,9 +200,7 @@ fn add_euler_helpers(world: &World, cmd: &Command, response: &mut Response) {
         }
         (
             Command::GetField {
-                component,
-                path: p,
-                ..
+                component, path: p, ..
             },
             Response::Value { value },
         ) => {

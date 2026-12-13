@@ -501,7 +501,11 @@ fn quat_accepts_yaw_pitch_roll_and_ignores_euler_helper() {
     let rot = v.as_map().unwrap().get("rotation").unwrap().clone();
     let euler = rot.as_map().unwrap().get("euler_deg").unwrap().clone();
     assert_eq!(euler.to_string(), "[0.0,0.0,45.0]");
-    assert_eq!(Transform::from_value(&v).unwrap(), t, "helper is ignored on input");
+    assert_eq!(
+        Transform::from_value(&v).unwrap(),
+        t,
+        "helper is ignored on input"
+    );
 
     // Mixing forms is an error with a clear message; bad shapes say where.
     let e = Quat::from_value(

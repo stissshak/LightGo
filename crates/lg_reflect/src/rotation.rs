@@ -126,9 +126,8 @@ mod tests {
         let up = quat_from_yaw_pitch_roll_deg(0.0, 30.0, 0.0) * lg_math::Vec3::NEG_Z;
         assert!(up.y > 0.49 && up.y < 0.51, "{up}");
         for ypr in [[10.0, 20.0, 30.0], [-170.0, 45.0, 0.0], [0.0, -80.0, 15.0]] {
-            let back = quat_to_yaw_pitch_roll_deg(quat_from_yaw_pitch_roll_deg(
-                ypr[0], ypr[1], ypr[2],
-            ));
+            let back =
+                quat_to_yaw_pitch_roll_deg(quat_from_yaw_pitch_roll_deg(ypr[0], ypr[1], ypr[2]));
             for (a, b) in ypr.iter().zip(back) {
                 assert!((a - b).abs() < 1e-3, "{ypr:?} -> {back:?}");
             }

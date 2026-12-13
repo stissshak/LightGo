@@ -157,7 +157,11 @@ mod tests {
         let start = next_seq();
         let t = "ring_test_target";
         for i in 0..(CAPACITY + 10) {
-            let level = if i % 10 == 0 { Level::Warn } else { Level::Debug };
+            let level = if i % 10 == 0 {
+                Level::Warn
+            } else {
+                Level::Debug
+            };
             push(level, t, &format!("line {i}"));
         }
         let all = tail(&LogQuery {
@@ -166,7 +170,10 @@ mod tests {
             ..LogQuery::default()
         });
         assert!(all.len() <= CAPACITY);
-        assert_eq!(all.last().unwrap().message, format!("line {}", CAPACITY + 9));
+        assert_eq!(
+            all.last().unwrap().message,
+            format!("line {}", CAPACITY + 9)
+        );
         assert!(all.windows(2).all(|w| w[0].seq < w[1].seq), "oldest first");
 
         let warns = tail(&LogQuery {

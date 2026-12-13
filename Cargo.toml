@@ -22,6 +22,7 @@ lg_render = { path = "crates/lg_render" }
 lg_reflect = { path = "crates/lg_reflect" }
 lg_reflect_derive = { path = "crates/lg_reflect_derive" }
 lg_command = { path = "crates/lg_command" }
+lg_remote = { path = "crates/lg_remote" }
 
 # External
 ash = "0.38"

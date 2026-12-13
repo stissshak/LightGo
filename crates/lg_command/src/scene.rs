@@ -232,7 +232,10 @@ impl ScenePaths {
 
     /// `root` with a custom allowlist of top-level folder names.
     #[must_use]
-    pub fn with_allowed(root: impl Into<PathBuf>, allowed: impl IntoIterator<Item = String>) -> Self {
+    pub fn with_allowed(
+        root: impl Into<PathBuf>,
+        allowed: impl IntoIterator<Item = String>,
+    ) -> Self {
         Self {
             root: root.into(),
             allowed: allowed
@@ -319,7 +322,10 @@ impl ScenePaths {
             Err(_) => parent_c.join(full.file_name().unwrap_or_default()),
         };
         if !file_c.starts_with(&base_c) {
-            return Err(self.deny(path, "resolves (through a symlink) outside the allowed folder"));
+            return Err(self.deny(
+                path,
+                "resolves (through a symlink) outside the allowed folder",
+            ));
         }
         Ok(file_c)
     }
