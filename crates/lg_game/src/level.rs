@@ -345,7 +345,7 @@ impl LoadedLevel {
         }
     }
 
-    /// Is this a scene-file level (offline only: the server loads glTF levels)?
+    /// Is this a scene-file level (entities from a `.json` scene) rather than a glTF one?
     #[must_use]
     pub fn is_scene_file(&self) -> bool {
         self.scene.is_some()

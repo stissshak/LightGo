@@ -27,7 +27,7 @@ pub struct NetGame {
     camera: Transform,
     fov_y: f32,
     max_pitch: f32,
-    /// The level as entities, built from the same glTF file as the collision below. Online
+    /// The level as entities, built from the same file as the collision below. Online
     /// it never changes (the server owns the level; there is no level replication yet), so
     /// it is only drawn and offered to remote tools *read-only*.
     level: World,
@@ -37,26 +37,22 @@ impl NetGame {
     /// Start connecting to `server`. Collision comes from `level` exactly like on the
     /// server (same function, same file), so our prediction agrees with it.
     pub fn connect(server: SocketAddr, level: &LoadedLevel) -> Result<Self> {
-        // The server loads glTF levels only; a scene file here would give us collision
-        // the server does not have, and every prediction near an edited box would fail.
-        anyhow::ensure!(
-            !level.is_scene_file(),
-            "{} is a scene file: scene-file levels are offline-only for now (the server \
-             loads glTF levels). Unset LIGHTGO_LEVEL or point it at a .glb to play online",
-            level.path.display()
-        );
-        let world = lg_game::collision_from_scene(&level.meshes);
+        // Collision and gameplay volumes exactly like the server builds them (same
+        // function, same file: glTF or scene file). The server must run with the same
+        // LIGHTGO_LEVEL, or prediction disagrees at every edited box and every pad.
+        let (world, volumes) = lg_game::level_simulation(level)?;
         let mut level_world = World::new();
         register_world_types(&mut level_world);
-        lg_game::spawn_gltf_nodes(&mut level_world, &level.meshes);
-        // Lights are visual only (the server never sees them): the default sun.
-        lg_game::ensure_default_lighting(&mut level_world);
+        // The same entities for drawing (and read-only tools). For a glTF level that is
+        // one entity per node plus the default sun; a scene brings its own lights.
+        lg_game::spawn_level(&mut level_world, level)?;
         let sim = SimConfig::from_env();
         if sim.is_some() {
             log::warn!("Network simulator ON (LIGHTGO_NETSIM)");
         }
-        let session = NetSession::connect(server, sim, world)
+        let mut session = NetSession::connect(server, sim, world)
             .with_context(|| format!("cannot open a UDP socket to reach {server}"))?;
+        session.set_volumes(volumes);
         log::info!("Connecting to {server}...");
         let move_cfg = lg_game::move_config();
         Ok(Self {

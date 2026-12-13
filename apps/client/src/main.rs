@@ -45,7 +45,8 @@
 //!   every 1.5 s: a scripted moving camera for screenshots of the denoiser's ghosting.
 //! - `LIGHTGO_LEVEL=path/to/level.glb` loads another glTF/GLB file;
 //!   `LIGHTGO_LEVEL=scenes/foo.json` loads a scene file (e.g. saved with the MCP
-//!   `save_scene` tool) whose meshes come from the default test level (offline only).
+//!   `save_scene` tool) whose meshes come from the default test level. Online, the server
+//!   must use the same `LIGHTGO_LEVEL` (collision and jump pads/teleporters come from it).
 //! - `LIGHTGO_REMOTE=1` is the same as `--remote`. `LIGHTGO_REMOTE_PORT` /
 //!   `LIGHTGO_REMOTE_TOKEN` choose the port and require a token (see `lg_remote`).
 //! - `LIGHTGO_SENSITIVITY=0.05` mouse sensitivity in degrees per pixel (default ≈ 0.044,

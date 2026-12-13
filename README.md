@@ -117,7 +117,8 @@ Edit a level live: run the editor (it hosts the endpoint), or start the game cli
 `--remote` (or `LIGHTGO_REMOTE=1`; off by default), then ask the LLM to move, recolor, add or delete level pieces (they are entities
 with `StaticMesh`, `BoxCollider`, `MaterialOverride`), pause/step, take screenshots, and
 `save_scene` to `scenes/foo.json`. Play that file with
-`LIGHTGO_LEVEL=scenes/foo.json cargo run --release -p client` (offline only). With
+`LIGHTGO_LEVEL=scenes/foo.json cargo run --release -p client` (online too, if the server
+runs with the same `LIGHTGO_LEVEL`). With
 `--connect` the remote control is read-only (the server owns the world).
 
 ```sh

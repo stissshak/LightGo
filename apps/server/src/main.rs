@@ -44,15 +44,18 @@ fn main() -> Result<()> {
     lg_core::log_init::init();
     let port = port_from_args()?;
 
-    // Collision from the level file. Same function as the client: identical box list.
+    // Collision + gameplay volumes (jump pads, teleporters) from the level file: a glTF
+    // level or a scene file (`.json`). Same function as the client (`level_simulation`):
+    // identical box list and volumes, so client prediction agrees with us.
     let level_path = lg_game::level_path();
-    let scene = lg_assets::load_gltf(&level_path)
+    let level = lg_game::load_level(&level_path)
         .with_context(|| format!("failed to load level {}", level_path.display()))?;
-    let world = lg_game::collision_from_scene(&scene);
+    let (world, volumes) = lg_game::level_simulation(&level)?;
     log::info!(
-        "Loaded {}: {} collision box(es)",
+        "Loaded {}: {} collision box(es), {} gameplay volume(s)",
         level_path.display(),
-        world.boxes.len()
+        world.boxes.len(),
+        volumes.volumes.len()
     );
 
     let sim = SimConfig::from_env();
@@ -83,6 +86,7 @@ fn main() -> Result<()> {
     }
 
     let mut server = GameServer::new(transport, world);
+    server.set_volumes(volumes);
     run(&mut server, &stop);
 
     log::info!(
