@@ -23,6 +23,25 @@ without warnings, no Vulkan validation-layer errors in a debug run of the client
 (`LIGHTGO_SMOKE_TEST_SECS=4 cargo run -p client`, then read the log), and Miri for `lg_ecs`
 or any crate whose `unsafe` code changed.
 
+## CI
+
+`.github/workflows/ci.yml` (GitHub Actions; every PR and push to `main`):
+- `check` on `ubuntu-latest` and `windows-latest`: `cargo build --workspace --all-targets`,
+  `cargo test --workspace`, `cargo clippy --all-targets -- -D warnings` (all `--locked`),
+  plus `cargo fmt --check` and `cargo doc --no-deps --workspace` with
+  `RUSTDOCFLAGS=-D warnings` on Linux. glslc: apt `glslc` (Linux), LunarG Vulkan SDK
+  (Windows, via `GLSLC`).
+- `miri`: `cargo +nightly miri test -p lg_ecs`.
+- `release` (pushes to `main` only, after `check`): release `client`, `server`, `editor`,
+  `lightgo-mcp` + `assets/`, `scenes/` uploaded as artifacts per OS.
+
+The toolchain comes from `rust-toolchain.toml` (1.93 + clippy, rustfmt); bump it there,
+deliberately (new clippy lints, egui's MSRV). CI runners have **no GPU and no display**:
+tests must never create a window or a Vulkan device. A test that truly needs one must skip
+(return early, printing why) when `LIGHTGO_NO_GPU=1` is set (CI sets it) or no Vulkan device
+exists, and still run locally. CI does not replace the validation-layer smoke run of the
+merge gate. Keep `Cargo.lock` committed and current (`--locked`).
+
 ## Workspace map
 
 | path | what | depends on render/platform? |
