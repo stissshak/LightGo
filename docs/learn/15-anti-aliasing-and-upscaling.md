@@ -263,7 +263,7 @@ ever needed.
 | preset | aa | render scale | sharpen |
 |---|---|---|---|
 | Competitive | SMAA | 1.0 | 0 |
-| Balanced (default) | TAA | 1.0 | 0.2 |
+| Balanced (default) | TAA | 1.0 | 0.5 |
 | Performance | TAA | 0.67 | 0.5 |
 
 - `RenderSettings` resource: `aa`, `render_scale`, `sharpen` (reflected: MCP

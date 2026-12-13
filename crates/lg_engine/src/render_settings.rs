@@ -162,7 +162,7 @@ impl QualityPreset {
         match self {
             Self::Competitive => (AntiAliasing::Smaa, 1.0, 0.0),
             // TAA's history resampling softens a little; a light CAS gives it back.
-            Self::Balanced => (AntiAliasing::Taa, 1.0, 0.2),
+            Self::Balanced => (AntiAliasing::Taa, 1.0, 0.5),
             Self::Performance => (AntiAliasing::Taa, 0.67, 0.5),
         }
     }

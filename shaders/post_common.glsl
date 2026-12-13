@@ -43,12 +43,20 @@ layout(push_constant) uniform PostPush {
 const uint POST_FLAG_RESET = 1u;
 
 // Tunables of the TAA (CPU copies and tests: post/math.rs).
-const float TAA_CLIP_GAMMA = 1.0;
+const float TAA_CLIP_GAMMA = 1.25;
 const float TAA_ALPHA_STILL = 0.1;
 const float TAA_ALPHA_MOVING = 0.2;
 const float TAA_SPEED_FOR_MOVING = 8.0;
 const float TAA_FILTER_SHARPNESS = 2.29;
 const float TAA_COLOR_SHARPNESS = 9.0;
+const float TAA_COLOR_SHARPNESS_NATIVE = 40.0;
+
+// Color-kernel exponent factor (CPU copy and tests: `color_sharpness`): a delta at native
+// resolution (nothing to interpolate, neighbors would only smear), wide when upscaling.
+float taa_color_sharpness(float render_per_output) {
+    float t = clamp((render_per_output - 0.8) / 0.2, 0.0, 1.0);
+    return mix(TAA_COLOR_SHARPNESS, TAA_COLOR_SHARPNESS_NATIVE, t);
+}
 
 // One over the size of every post image (they all have the swapchain's size).
 vec2 post_texel_size() {

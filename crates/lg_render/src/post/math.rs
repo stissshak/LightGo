@@ -170,8 +170,11 @@ pub fn perceptual_luma(c: Vec3) -> f32 {
 
 /// Variance clipping box half-width in standard deviations (Salvi 2016 suggests 1..1.25).
 /// Smaller rejects more stale history (less ghosting) but also more *good* history on
-/// sub-pixel detail (more flicker).
-pub const TAA_CLIP_GAMMA: f32 = 1.0;
+/// sub-pixel detail (more flicker). Measured (docs/learn/15, "Why TAA looks soft"): at
+/// 1.0 the box clips the *true* value of thin texture detail (a dark mortar line among
+/// bright bricks lies outside mean ± 1σ of its own neighborhood), pulling it toward the
+/// local mean every frame, a small extra blur. 1.25 keeps more of it.
+pub const TAA_CLIP_GAMMA: f32 = 1.25;
 /// Weight of the current frame for a still pixel (1/alpha ~ the frames averaged).
 pub const TAA_ALPHA_STILL: f32 = 0.1;
 /// Weight of the current frame for a fast-moving pixel: every reprojection resamples the
@@ -189,6 +192,24 @@ pub const TAA_FILTER_SHARPNESS: f32 = 2.29;
 /// purpose: the history should average *point* samples taken inside the pixel (that is
 /// supersampling); the wide filter here made the converged image visibly blurry.
 pub const TAA_COLOR_SHARPNESS: f32 = 9.0;
+
+/// [`TAA_COLOR_SHARPNESS`] at native resolution (render = output): `exp(-40 d²)`
+/// (σ ≈ 0.11 px), practically "the one sample nearest to the pixel center" (a delta).
+/// At native every output pixel has its own render pixel, so there is nothing to
+/// interpolate: any neighbor weight only smears this frame's sample into the pixel
+/// next to it, which the history then keeps (measured: one frame of native TAA had
+/// ~45% less high-frequency energy than the frame without the neighbor weights).
+pub const TAA_COLOR_SHARPNESS_NATIVE: f32 = 40.0;
+
+/// Color-kernel exponent factor for `render_per_output` render pixels per output pixel
+/// (1 = native, 0.5 = half resolution): the delta-like native kernel at 1, the wider
+/// one as soon as the TAA upscales (then samples are sparse and the kernel must reach
+/// the neighbors to fill the gaps), blended in between so the look does not jump.
+#[must_use]
+pub fn color_sharpness(render_per_output: f32) -> f32 {
+    let t = ((render_per_output - 0.8) / 0.2).clamp(0.0, 1.0);
+    TAA_COLOR_SHARPNESS + (TAA_COLOR_SHARPNESS_NATIVE - TAA_COLOR_SHARPNESS) * t
+}
 
 /// Weight of a sample `d` output pixels from the output pixel's center in the wide
 /// filter: 1 at the center, ~0.32 half a diagonal away. The largest one over the 3x3
@@ -531,6 +552,22 @@ mod tests {
     }
 
     #[test]
+    fn color_kernel_is_a_delta_at_native_and_wide_when_upscaling() {
+        assert_eq!(color_sharpness(1.0), TAA_COLOR_SHARPNESS_NATIVE);
+        assert_eq!(color_sharpness(0.67), TAA_COLOR_SHARPNESS);
+        assert_eq!(color_sharpness(0.5), TAA_COLOR_SHARPNESS);
+        let mid = color_sharpness(0.9);
+        assert!(mid > TAA_COLOR_SHARPNESS && mid < TAA_COLOR_SHARPNESS_NATIVE);
+        // At native, the worst jitter (0.5, 0.5) puts the own sample and a neighbor at
+        // distances 0.707 and 0.707 (a tie: fine); a typical jitter (0.3, 0.2) gives the
+        // own sample > 99% of the weight against its nearest neighbor (0.7, 0.2).
+        let k = color_sharpness(1.0);
+        let own = (-k * Vec2::new(0.3, 0.2).length_squared()).exp();
+        let neighbor = (-k * Vec2::new(0.7, 0.2).length_squared()).exp();
+        assert!(neighbor / own < 0.01, "{}", neighbor / own);
+    }
+
+    #[test]
     fn shader_constants_match() {
         // The GLSL copies of the tunables (a typo there would silently change the look).
         let common = include_str!("../../../../shaders/post_common.glsl");
@@ -541,6 +578,7 @@ mod tests {
             ("TAA_SPEED_FOR_MOVING", TAA_SPEED_FOR_MOVING),
             ("TAA_FILTER_SHARPNESS", TAA_FILTER_SHARPNESS),
             ("TAA_COLOR_SHARPNESS", TAA_COLOR_SHARPNESS),
+            ("TAA_COLOR_SHARPNESS_NATIVE", TAA_COLOR_SHARPNESS_NATIVE),
         ] {
             let line = format!("const float {name} = {value:?};");
             assert!(common.contains(&line), "post_common.glsl lacks `{line}`");
