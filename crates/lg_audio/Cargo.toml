@@ -1,0 +1,17 @@
+[package]
+name = "lg_audio"
+description = "LightGo audio: 3D positional sound effects (kira), with a silent fallback."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+lg_math.workspace = true
+log.workspace = true
+kira.workspace = true
+# Bit-identical sin/exp for the sound generator (same bytes on every OS).
+libm.workspace = true
+
+[lints]
+workspace = true
