@@ -1,7 +1,8 @@
 //! LightGo renderer.
 //!
 //! Milestone 3: a Vulkan 1.3 backend that ray traces a glTF scene (loaded by `lg_assets`)
-//! with sun shadows. A compute shader uses ray queries against a per-frame TLAS, writes into
+//! with ray traced shadows from any number of lights ([`Renderer::set_lighting`], see
+//! `docs/learn/12-lights.md`). A compute shader uses ray queries against a per-frame TLAS, writes into
 //! a storage image, which is blitted to the swapchain. A 2D [`Overlay`] (HUD: rectangles,
 //! lines, bitmap-font text) is then rasterized on top of the swapchain image. The public
 //! surface is [`Renderer`] (`load_scene`, `add_mesh`, `render_frame(&FrameParams)`) and
@@ -22,6 +23,7 @@ mod egui_pass;
 #[cfg(feature = "egui")]
 mod egui_textures;
 mod font;
+mod lights;
 mod overlay;
 mod overlay_pass;
 mod renderer;
@@ -31,6 +33,7 @@ mod trace_pass;
 mod vulkan;
 
 pub use dynamic::{DynamicInstance, MaterialDesc, MeshHandle};
+pub use lights::{Environment, Light, LightType, MAX_LIGHTS};
 pub use overlay::{Anchor, Color, Overlay, OverlayVertex, srgb_to_linear, text_size};
 pub use renderer::{
     FrameParams, LevelInstance, PresentModePreference, Renderer, RendererOptions, Screenshot,

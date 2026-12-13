@@ -49,6 +49,8 @@ impl NetGame {
         let mut level_world = World::new();
         register_world_types(&mut level_world);
         lg_game::spawn_gltf_nodes(&mut level_world, &level.meshes);
+        // Lights are visual only (the server never sees them): the default sun.
+        lg_game::ensure_default_lighting(&mut level_world);
         let sim = SimConfig::from_env();
         if sim.is_some() {
             log::warn!("Network simulator ON (LIGHTGO_NETSIM)");

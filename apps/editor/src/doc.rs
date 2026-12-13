@@ -237,7 +237,10 @@ impl Doc {
         let file = self.paths.resolve(path, false)?;
         let text = std::fs::read_to_string(&file)
             .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
-        let scene = Scene::from_json(&text)?;
+        let mut scene = Scene::from_json(&text)?;
+        // Like every level load: a scene without a directional light gets the default
+        // sun, inside the same undo step.
+        lg_game::add_default_sun(&mut scene);
         let count = scene.entities.len();
         let mut commands = self.despawn_all_commands();
         commands.push(Command::ImportScene {
