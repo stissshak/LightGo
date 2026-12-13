@@ -280,9 +280,11 @@ impl Editor {
                 FrameInput::default()
             };
             let camera = play.frame(&frame_input, dt);
-            self.play_audio
-                .get_or_insert_with(play_audio::PlayAudio::new)
-                .frame(play.world(), &camera, dt);
+            let audio = self
+                .play_audio
+                .get_or_insert_with(play_audio::PlayAudio::new);
+            audio.frame(play.world(), &camera, dt);
+            audio.game_sounds(play.drain_sounds());
             self.play_camera = Some(camera);
             return;
         }
@@ -541,8 +543,31 @@ impl App for Editor {
         let raw = egui_input.take_input(window);
         let ui_state = &mut self.ui;
         let mut requests = ui::UiRequests::default();
+        // Play mode: the game's HUD data (health, ammo, death timer, kill feed) as text in
+        // the viewport's top-left corner, from the in-process server session.
+        let hud = doc.play().map(play::PlaySession::hud_lines);
         let output = self.egui_ctx.run_ui(raw, |ui| {
             requests = ui_state.show(ui, doc, &info);
+            if let Some(lines) = &hud {
+                let at = ui_state.viewport.rect.left_top() + egui::vec2(8.0, 8.0);
+                egui::Area::new(egui::Id::new("play_hud"))
+                    .fixed_pos(at)
+                    .interactable(false)
+                    .show(ui.ctx(), |ui| {
+                        for line in lines {
+                            // No wrapping: an Area has no width of its own.
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(line)
+                                        .monospace()
+                                        .color(egui::Color32::WHITE)
+                                        .background_color(egui::Color32::from_black_alpha(160)),
+                                )
+                                .extend(),
+                            );
+                        }
+                    });
+            }
         });
         egui_input.handle_output(window, output.platform_output);
         let primitives = self
@@ -634,6 +659,9 @@ impl App for Editor {
             &mut self.level_instances,
             &mut self.warned_meshes,
         );
+        if let Some(play) = doc.play() {
+            push_play_pickups(&play.pickups(), &doc.library, &mut self.level_instances);
+        }
         renderer.set_level_instances(&self.level_instances)?;
         self.light_gather
             .update(doc.world(), view.transform.translation, renderer);
@@ -803,6 +831,35 @@ impl Editor {
 }
 
 /// One `LevelInstance` per entity with `Transform` + `StaticMesh` (see the client).
+/// Play mode: one small tinted cube per pickup item that is on the floor right now (the
+/// in-process server's availability), so taken items vanish and come back on respawn.
+/// A static version of the game client's `push_pickup_instances` (no spin/bob here).
+fn push_play_pickups(
+    items: &[(lg_engine::PickupItem, bool)],
+    library: &lg_game::MeshLibrary,
+    out: &mut Vec<LevelInstance>,
+) {
+    let Some(index) = library.index_of("crate_cube/0") else {
+        return;
+    };
+    for (item, _) in items.iter().filter(|(_, available)| *available) {
+        let [r, g, b] = item.kind.color();
+        out.push(LevelInstance {
+            color_override: Some(lg_math::Vec4::new(r, g, b, 1.0)),
+            // High bit: never equal to a level piece's key (see gather_level_instances).
+            key: item.entity.to_bits().wrapping_add(1) | (1 << 63),
+            ..LevelInstance::new(
+                index,
+                Transform {
+                    translation: item.position,
+                    scale: lg_math::Vec3::splat(0.4),
+                    ..Transform::IDENTITY
+                },
+            )
+        });
+    }
+}
+
 fn gather_level_instances(
     world: &World,
     library: &lg_game::MeshLibrary,

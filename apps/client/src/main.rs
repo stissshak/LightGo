@@ -60,8 +60,12 @@
 //! - `LIGHTGO_PRESENT_MODE=mailbox` renders uncapped (MAILBOX) instead of vsync (FIFO, the
 //!   default; `vsync` selects it explicitly). Handy for measuring raw render speed, which
 //!   vsync hides.
-//! - `LIGHTGO_DEMO_BOTS=4` spawns 4 render-only fake players walking in circles in front
-//!   of the spawn point (see `bots.rs`): a renderer test for moving objects, no networking.
+//! - `LIGHTGO_DEMO_BOTS=4` adds 4 bot players to offline play: real players on the
+//!   in-process server (`lg_game::LocalHost`, driven by `lg_game::AimBot`) that move,
+//!   shoot, can be shot, die and respawn. With `LIGHTGO_SIMPLE_OFFLINE=1` they are the old
+//!   render-only walkers of `bots.rs` instead.
+//! - `LIGHTGO_SIMPLE_OFFLINE=1`: offline play without the server rules (movement only;
+//!   collision follows level edits made by tools while playing).
 //! - `LIGHTGO_CONNECT=host:port` is the same as `--connect host:port`.
 //! - `LIGHTGO_HUD_DEMO=1` fills the HUD (`hud.rs`) with demo values (health, ammo, kill
 //!   feed, hit marker) for screenshots; `LIGHTGO_HUD_DEMO=dead` shows the death screen.
@@ -144,13 +148,14 @@ struct Client {
     light_gather: LightGather,
     /// `None` until the platform layer gives us a window.
     renderer: Option<Renderer>,
-    /// Offline [`Game`] or online [`NetGame`].
+    /// Local play / online [`NetGame`], or the simple offline [`Game`].
     session: Option<Box<dyn Session>>,
     /// The player model, if anything needs it (network mode or demo bots).
     player_meshes: Option<PlayerMeshes>,
-    /// Weapon effect meshes (network mode only: offline has no weapons yet).
+    /// Weapon effect meshes (online and local play; not with `LIGHTGO_SIMPLE_OFFLINE`).
     effect_meshes: Option<EffectMeshes>,
-    /// `LIGHTGO_DEMO_BOTS` fake players (render-only), if requested.
+    /// `LIGHTGO_DEMO_BOTS` render-only walkers (only with `LIGHTGO_SIMPLE_OFFLINE=1`;
+    /// otherwise the bots are real players of the in-process server).
     bots: Option<Bots>,
     /// Dynamic instances for this frame (reused, so building it doesn't allocate).
     instances: Vec<DynamicInstance>,
@@ -264,18 +269,25 @@ impl App for Client {
         renderer.load_scene(&level.meshes)?;
         self.library = level.library.clone();
         let bot_count = bots::count_from_env();
-        if self.connect.is_some() || bot_count.is_some() {
-            self.player_meshes = Some(PlayerMeshes::new(&mut renderer)?);
-        }
-        if self.connect.is_some() {
+        // Offline play hosts the server's rules in-process (`NetGame::local`), so it has
+        // weapons, other players (the demo bots) and effects just like online play.
+        // `LIGHTGO_SIMPLE_OFFLINE=1` keeps the old movement-only local simulation (its
+        // collision follows level edits made by tools while playing).
+        let simple_offline = self.connect.is_none()
+            && std::env::var("LIGHTGO_SIMPLE_OFFLINE").is_ok_and(|v| v == "1");
+        self.player_meshes = Some(PlayerMeshes::new(&mut renderer)?);
+        if !simple_offline {
             self.effect_meshes = Some(EffectMeshes::new(&mut renderer)?);
         }
-        if let (Some(count), Some(meshes)) = (bot_count, self.player_meshes) {
+        if let (true, Some(count), Some(meshes)) = (simple_offline, bot_count, self.player_meshes) {
+            // Render-only walkers: the simple simulation has no other players.
             self.bots = Some(Bots::new(meshes, count));
         }
         let mut session: Box<dyn Session> = match self.connect {
             Some(server) => Box::new(NetGame::connect(server, &level)?),
-            None => Box::new(Game::new(&level)?),
+            None if simple_offline => Box::new(Game::new(&level)?),
+            // Demo bots become real in-process players (lg_game::AimBot) that fight.
+            None => Box::new(NetGame::local(&level, bot_count.unwrap_or(0))?),
         };
         if self.remote_requested {
             let hooks = ClientHooks::new(

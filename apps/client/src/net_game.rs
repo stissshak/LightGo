@@ -1,4 +1,11 @@
-//! Network mode: play on a dedicated server (`--connect ADDR`).
+//! Network mode: play on a dedicated server (`--connect ADDR`), and local play: the same
+//! code with the server hosted in-process ([`NetGame::local`], `lg_game::LocalHost`).
+//!
+//! Why is offline play a "network" game? Because then offline play runs the *server's*
+//! rules (damage, death, respawn, pickups, lag compensation) instead of a second,
+//! simplified copy of them, and the HUD, kill feed, sounds and effects below work
+//! unchanged. The "network" is an in-memory queue, so the only cost is packing a few
+//! small packets per tick (~0.1 ms per tick for a player and 4 bots, release build).
 //!
 //! The simulation of our own player runs here too, but only as a *prediction*: the server
 //! is the authority, and [`NetSession`] (in `lg_game`, shared with the headless test bot)
@@ -12,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use lg_ecs::World;
 use lg_engine::{Camera, FrameInput, InputMapper, reflect::register_world_types};
-use lg_game::{LoadedLevel, NetSession, NetStatus};
+use lg_game::{LoadedLevel, LocalHost, NetSession, NetStatus};
 use lg_math::{Quat, Transform, Vec3};
 use lg_net::transport::SimConfig;
 
@@ -31,6 +38,8 @@ pub struct NetGame {
     /// it never changes (the server owns the level; there is no level replication yet), so
     /// it is only drawn and offered to remote tools *read-only*.
     level: World,
+    /// Local play: the in-process server (and bots) this session talks to. `None` online.
+    local: Option<LocalHost>,
 }
 
 impl NetGame {
@@ -66,6 +75,34 @@ impl NetGame {
             fov_y: Camera::default().fov_y,
             max_pitch: move_cfg.max_pitch,
             level: level_world,
+            local: None,
+        })
+    }
+
+    /// Local play: host the server's rules in-process (`lg_game::LocalHost`) with `bots`
+    /// bot players, and play on it like on a real server.
+    pub fn local(level: &LoadedLevel, bots: u32) -> Result<Self> {
+        let (world, volumes) = lg_game::level_simulation(level)?;
+        let items = lg_game::level_pickups(level)?;
+        let mut level_world = World::new();
+        register_world_types(&mut level_world);
+        lg_game::spawn_level(&mut level_world, level)?;
+        let (host, session) = LocalHost::new(world, volumes, items, bots);
+        log::info!(
+            "Local play: server rules in-process, {} bot(s)",
+            host.num_bots()
+        );
+        let move_cfg = lg_game::move_config();
+        Ok(Self {
+            session,
+            mapper: InputMapper::default(),
+            // Only shown in the title online; local play has its own title.
+            server: SocketAddr::from(([127, 0, 0, 1], 0)),
+            camera: Transform::from_translation(Vec3::Y * move_cfg.stand_eye_height),
+            fov_y: Camera::default().fov_y,
+            max_pitch: move_cfg.max_pitch,
+            level: level_world,
+            local: Some(host),
         })
     }
 
@@ -93,20 +130,37 @@ impl NetGame {
 }
 
 impl Session for NetGame {
-    /// `sim` is ignored: the server owns time (the remote hooks refuse pause/step online).
-    fn frame(&mut self, input: &FrameInput, frame_time: Duration, _sim: &mut SimControl) -> View {
+    /// Online, `sim` is ignored: the server owns time (the remote hooks refuse pause/step
+    /// online). In local play we own the server, so pausing works: the in-process server's
+    /// virtual clock simply doesn't advance (see `lg_game::local`).
+    fn frame(&mut self, input: &FrameInput, frame_time: Duration, sim: &mut SimControl) -> View {
         let playing = matches!(self.session.status(), NetStatus::Playing(_));
-        self.mapper.push_frame(input);
+        let (now, dt) = match &mut self.local {
+            None => (Instant::now(), frame_time),
+            Some(host) if sim.paused => {
+                // Paused: only the requested single steps pass (at most 8 per frame, like
+                // the old offline game), and input is dropped rather than buffered.
+                let steps = sim.pending_steps.min(8);
+                sim.pending_steps -= steps;
+                let dt = host.tick_duration() * steps;
+                (host.advance(dt), dt)
+            }
+            Some(host) => (host.advance(frame_time), frame_time),
+        };
+        if self.local.is_some() && sim.paused {
+            self.mapper.clear();
+        } else {
+            self.mapper.push_frame(input);
+        }
         if !playing {
             // Not controlling anyone yet (or anymore): don't let input pile up for later.
             self.mapper.clear();
         }
         let mapper = &mut self.mapper;
-        self.session.frame(
-            Instant::now(),
-            frame_time.as_secs_f32(),
-            &mut |tick, left| mapper.next_tick(tick, left),
-        );
+        self.session
+            .frame(now, dt.as_secs_f32(), &mut |tick, left| {
+                mapper.next_tick(tick, left)
+            });
         self.update_camera();
 
         let stand_height = lg_game::move_config().stand_height;
@@ -242,8 +296,12 @@ impl Session for NetGame {
         &mut self.level
     }
 
+    /// Local play counts as offline: tools may pause/step it and edit the level
+    /// entities. (Edits change what is drawn; the in-process server keeps the collision it
+    /// was started with, like a real server does. `LIGHTGO_SIMPLE_OFFLINE=1` gives the
+    /// old local simulation whose collision follows edits.)
     fn is_online(&self) -> bool {
-        true
+        self.local.is_none()
     }
 
     fn pickups(&self) -> Vec<(lg_engine::PickupItem, bool)> {
@@ -255,6 +313,9 @@ impl Session for NetGame {
     }
 
     fn title(&self) -> String {
+        if self.local.is_some() {
+            return "LightGo".to_owned();
+        }
         match self.session.status() {
             NetStatus::Connecting => format!("LightGo - connecting to {}...", self.server),
             NetStatus::Joining(id) | NetStatus::Playing(id) => {
@@ -327,6 +388,9 @@ impl Drop for NetGame {
     /// Closing the window: tell the server right away, instead of letting it wait for the
     /// 5 s timeout with our player standing around.
     fn drop(&mut self) {
-        self.session.disconnect(Instant::now());
+        match &mut self.local {
+            Some(host) => host.shutdown(&mut self.session),
+            None => self.session.disconnect(Instant::now()),
+        }
     }
 }

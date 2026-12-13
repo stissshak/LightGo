@@ -325,6 +325,53 @@ it exactly as the server did.
 - **Listen for it.** Others' pickups play a quieter positional sound: in Quake, hearing
   the mega health being taken is how you start its 35 s timer in your head.
 
+## 7. Local play: running the server rules in-process
+
+Pickups, damage, death and respawn are *server* rules (`lg_game::server`,
+`combat.rs`, `pickups.rs`). Offline play used to be a different program path: the
+client's own `Game` simulated movement only, so items were decoration and nobody could
+be hurt. Two ways to fix that:
+
+1. **Extract a `LocalGame`** that calls the same rule functions directly (combat, pickups,
+   respawn) without a network. Cheaper per tick, but it is a *second caller* of every
+   rule, with its own ordering and its own copy of "what happens in a tick". Every future
+   rule has to be wired twice, and the two drift apart.
+2. **Host the real `GameServer` in-process** and connect the local player with a real
+   `NetSession` over `lg_net`'s `MemoryNetwork` (packets are byte buffers in a shared
+   queue: no sockets, no latency, no loss).
+
+LightGo does (2): `lg_game::LocalHost`. Offline play is then *by construction* the same
+game as online: same tick order, same lag compensation, same snapshots. The client's
+online code (`apps/client/src/net_game.rs`) is reused as-is for the HUD, kill feed,
+effects and sounds; `NetGame::local` only adds "tick the in-process server first".
+
+**Bots for free.** Each demo bot (`LIGHTGO_DEMO_BOTS=N`) is one more `NetSession` driven
+by `lg_game::AimBot`, the same bot the headless tests use. They aim at what *their*
+client draws, so they even exercise lag compensation, and they can be shot, die and
+respawn like anyone else.
+
+**Time.** Gameplay never reads the wall clock, and the transport's timeouts would fire
+during a long pause if it did. `LocalHost` keeps a *virtual* clock that only moves by the
+frame times it is given: paused = advance by zero, single step = advance by exactly one
+tick (`1/64 s`). So the remote-control `pause`/`step` still work offline.
+
+**Cost.** Measured in `crates/lg_game/tests/local.rs`: about 0.09 ms per tick for the
+server plus five sessions (player + 4 bots) in a release build, i.e. ~6 ms of CPU per
+second. Encoding a snapshot is cheap next to rendering a frame.
+
+**Trade-off.** The in-process server builds collision once, from the level file, like a
+real server: tools that move boxes while you play change what is drawn but not what you
+bump into. `LIGHTGO_SIMPLE_OFFLINE=1` keeps the old movement-only simulation whose
+collision follows live edits (handy when blocking out a level with the MCP tools).
+
+### Exercises (local play)
+
+1. Make collision follow live edits in local play: when `LevelCollision` changes, hand the
+   new `AabbWorld` to both the server and the local session in the same frame. Why must
+   both change *on the same tick*?
+2. Measure the overhead in a debug build. Which part dominates: encoding, decoding or the
+   simulation?
+
 
 1. Make a "kill floor": a `TriggerVolume` with a new `Hazard { damage_per_second }`.
    Where must the damage be applied, and does it need prediction?
