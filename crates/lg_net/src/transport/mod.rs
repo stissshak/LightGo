@@ -68,7 +68,7 @@ pub use socket::{MemoryNetwork, MemorySocket, Socket, UdpSocket};
 /// Magic + version at the start of every packet. Bump the low byte whenever the wire
 /// format changes, so old and new builds ignore each other instead of misreading bytes.
 /// `0x4C47` is "LG".
-pub const PROTOCOL_ID: u32 = 0x4C47_0003;
+pub const PROTOCOL_ID: u32 = 0x4C47_0004;
 
 /// Largest packet we ever send or accept, in bytes (UDP payload).
 ///

@@ -12,6 +12,9 @@
 //! - an icon for every teleporter **exit**: an exit marker is usually an empty entity
 //!   (Name + Transform), which would otherwise be invisible and unclickable.
 //!
+//! - an icon for every [`Pickup`] item spawner (no mesh in the scene either: the game
+//!   client draws items itself, spinning, and hides taken ones), colored by kind.
+//!
 //! Everything is drawn with the egui painter on top of the 3D view (no renderer changes).
 
 use std::collections::HashSet;
@@ -19,7 +22,9 @@ use std::collections::HashSet;
 use egui::{Color32, Pos2, Stroke};
 use lg_command::{Command, EntityId};
 use lg_ecs::World;
-use lg_engine::{Aabb, BoxCollider, JumpPad, MaterialOverride, Teleporter, TriggerVolume};
+use lg_engine::{
+    Aabb, BoxCollider, JumpPad, MaterialOverride, Pickup, PickupKind, Teleporter, TriggerVolume,
+};
 use lg_math::{Transform, Vec2, Vec3, Vec4};
 use lg_reflect::{Map, Reflect, Value};
 
@@ -43,6 +48,9 @@ pub enum Kind {
     Trigger,
     /// Not a volume: an entity some teleporter sends players to.
     Exit,
+    /// Not a volume either: an item spawner ([`Pickup`]). Created from the Create >
+    /// Pickup submenu ([`PICKUP_PRESETS`]), not from [`Kind::CREATABLE`].
+    Pickup,
 }
 
 impl Kind {
@@ -56,6 +64,7 @@ impl Kind {
             Kind::Teleporter => "Teleporter",
             Kind::Trigger => "Trigger Volume",
             Kind::Exit => "Teleporter Exit",
+            Kind::Pickup => "Pickup",
         }
     }
 
@@ -65,7 +74,7 @@ impl Kind {
             Kind::JumpPad => "A flat pad that launches players (JumpPad + TriggerVolume)",
             Kind::Teleporter => "A pad that teleports players, plus its exit marker",
             Kind::Trigger => "A bare trigger box (TriggerVolume), for future rules",
-            Kind::Exit => "",
+            Kind::Exit | Kind::Pickup => "",
         }
     }
 
@@ -74,7 +83,101 @@ impl Kind {
             Kind::JumpPad => PAD_COLOR,
             Kind::Teleporter | Kind::Exit => TELEPORT_COLOR,
             Kind::Trigger => TRIGGER_COLOR,
+            Kind::Pickup => PICKUP_COLOR,
         }
+    }
+}
+
+/// Icon color of pickups (the icon's marker shows the kind's own color).
+const PICKUP_COLOR: Color32 = Color32::from_rgb(235, 235, 235);
+
+/// The Create > Pickup submenu: label, hover text and the item it creates. Values are
+/// Quake-ish defaults; tune them in the inspector afterwards.
+pub const PICKUP_PRESETS: [(&str, &str, PickupKind, f32); 6] = [
+    (
+        "Health (+25)",
+        "Small health pack: +25 up to 100, back after 20 s",
+        PickupKind::Health {
+            amount: 25,
+            overheal: false,
+        },
+        20.0,
+    ),
+    (
+        "Mega Health (+100)",
+        "+100 up to 200 (overheal decays 1/s), back after 35 s",
+        PickupKind::Health {
+            amount: 100,
+            overheal: true,
+        },
+        35.0,
+    ),
+    (
+        "Armor (+50)",
+        "+50 armor up to 100 (absorbs 2/3 of damage), back after 25 s",
+        PickupKind::Armor { amount: 50 },
+        25.0,
+    ),
+    (
+        "Rocket Launcher",
+        "The launcher (or 6 rockets if already owned), back after 15 s",
+        PickupKind::Weapon { slot: 1 },
+        15.0,
+    ),
+    (
+        "Rifle Ammo (+60)",
+        "60 reserve rifle rounds, back after 30 s",
+        PickupKind::Ammo {
+            weapon: 0,
+            amount: 60,
+        },
+        30.0,
+    ),
+    (
+        "Rockets (+5)",
+        "5 reserve rockets, back after 30 s",
+        PickupKind::Ammo {
+            weapon: 1,
+            amount: 5,
+        },
+        30.0,
+    ),
+];
+
+/// Item height above the ground for a new pickup (m): the item floats at waist height
+/// of the bob animation, and the default radius (0.6) reaches a standing player's feet.
+const PICKUP_HEIGHT: f32 = 0.5;
+
+/// The command that creates a pickup of `kind` resting at `ground` (one undo step):
+/// Name + Transform + [`Pickup`]. No mesh: the game draws items itself.
+#[must_use]
+pub fn create_pickup_command(
+    label: &str,
+    kind: PickupKind,
+    respawn_secs: f32,
+    ground: Vec3,
+    taken: &HashSet<String>,
+) -> Command {
+    let name = crate::hierarchy::unique_name(label, taken);
+    let mut c = Map::new();
+    c.insert(
+        "Transform",
+        Transform::from_translation(Vec3::new(ground.x, ground.y + PICKUP_HEIGHT, ground.z))
+            .to_value(),
+    );
+    c.insert(
+        "Pickup",
+        Pickup {
+            kind,
+            respawn_secs,
+            ..Pickup::default()
+        }
+        .to_value(),
+    );
+    Command::Spawn {
+        name: Some(name),
+        id: None,
+        components: c,
     }
 }
 
@@ -87,6 +190,8 @@ pub struct Icon {
     pub screen: Vec2,
     /// Distance from the camera along its view axis: nearer icons win clicks.
     pub depth: f32,
+    /// For [`Kind::Pickup`]: the item's display color (linear RGB); unused otherwise.
+    pub pickup_color: [f32; 3],
 }
 
 /// Where a volume entity's icon sits: the center of its trigger box (that is where the
@@ -107,18 +212,20 @@ pub fn icons(world: &World, view: &ViewCamera, to_screen: impl Fn(Vec2) -> Vec2)
         .filter(|d| !d.is_empty())
         .collect();
     let mut out = Vec::new();
-    for (e, id, t, trigger, pad, tele) in world.query_ref::<(
+    for (e, id, t, trigger, pad, tele, pickup) in world.query_ref::<(
         lg_ecs::Entity,
         &EntityId,
         &Transform,
         Option<&TriggerVolume>,
         Option<&JumpPad>,
         Option<&Teleporter>,
+        Option<&Pickup>,
     )>() {
-        let kind = match (trigger, pad, tele) {
-            (_, Some(_), _) => Kind::JumpPad,
-            (_, _, Some(_)) => Kind::Teleporter,
-            (Some(_), _, _) => Kind::Trigger,
+        let kind = match (trigger, pad, tele, pickup) {
+            (_, Some(_), _, _) => Kind::JumpPad,
+            (_, _, Some(_), _) => Kind::Teleporter,
+            (Some(_), _, _, _) => Kind::Trigger,
+            (_, _, _, Some(_)) => Kind::Pickup,
             _ => {
                 let is_exit = world
                     .get::<lg_command::Name>(e)
@@ -138,6 +245,7 @@ pub fn icons(world: &World, view: &ViewCamera, to_screen: impl Fn(Vec2) -> Vec2)
                 kind,
                 screen: to_screen(ndc),
                 depth,
+                pickup_color: pickup.map_or([1.0; 3], |p| p.kind.color()),
             });
         }
     }
@@ -194,6 +302,14 @@ pub fn draw_icons(painter: &egui::Painter, icons: &[Icon], selected: Option<u64>
                 painter.line_segment([c + egui::vec2(-3.0, 3.0), c + egui::vec2(3.0, -3.0)], ink);
             }
             Kind::Trigger => {}
+            Kind::Pickup => {
+                // A "+" in the item's own color (green health, blue armor, ...).
+                let [r, g, b] = icon.pickup_color;
+                let srgb = |x: f32| (x.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
+                let ink = Stroke::new(2.5, Color32::from_rgb(srgb(r), srgb(g), srgb(b)));
+                painter.line_segment([c + egui::vec2(-4.0, 0.0), c + egui::vec2(4.0, 0.0)], ink);
+                painter.line_segment([c + egui::vec2(0.0, -4.0), c + egui::vec2(0.0, 4.0)], ink);
+            }
         }
     }
 }
@@ -355,7 +471,7 @@ const EXIT_OFFSET: Vec3 = Vec3::new(6.0, 0.0, 0.0);
 pub fn local_bounds(kind: Kind) -> Aabb {
     match kind {
         Kind::JumpPad | Kind::Teleporter => Aabb::new(PAD_SCALE * -0.5, PAD_SCALE * 0.5),
-        Kind::Trigger | Kind::Exit => Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5)),
+        Kind::Trigger | Kind::Exit | Kind::Pickup => Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5)),
     }
 }
 
@@ -445,7 +561,7 @@ pub fn create_command(
                 ],
             }
         }
-        Kind::Trigger | Kind::Exit => {
+        Kind::Trigger | Kind::Exit | Kind::Pickup => {
             let mut c = Map::new();
             c.insert(
                 "Transform",
@@ -471,6 +587,28 @@ mod tests {
         let mut w = World::new();
         register_world_types(&mut w);
         w
+    }
+
+    #[test]
+    fn every_pickup_preset_creates_a_valid_item() {
+        let mut w = world();
+        let mut h = History::new();
+        for (label, _, kind, respawn) in PICKUP_PRESETS {
+            let cmd = create_pickup_command(
+                label,
+                kind,
+                respawn,
+                Vec3::new(2.0, 0.0, -3.0),
+                &HashSet::new(),
+            );
+            h.execute(&mut w, &cmd).unwrap();
+            let e = lg_command::identity::find_by_name(&w, label)[0];
+            let p = w.get::<Pickup>(e).unwrap();
+            assert_eq!((p.kind, p.respawn_secs), (kind, respawn));
+            assert!((w.get::<Transform>(e).unwrap().translation.y - 0.5).abs() < 1e-6);
+        }
+        let items = lg_engine::PickupItems::from_world(&w, 64);
+        assert_eq!(items.len(), PICKUP_PRESETS.len());
     }
 
     #[test]

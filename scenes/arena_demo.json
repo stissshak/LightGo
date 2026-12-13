@@ -1447,6 +1447,208 @@
           }
         }
       }
+    },
+    {
+      "id": 36,
+      "name": "health_west",
+      "components": {
+        "Transform": {
+          "translation": {
+            "x": -9.0,
+            "y": 0.5,
+            "z": 0.0
+          },
+          "rotation": {
+            "x": 0,
+            "y": 0,
+            "z": 0,
+            "w": 1
+          },
+          "scale": {
+            "x": 1,
+            "y": 1,
+            "z": 1
+          }
+        },
+        "Pickup": {
+          "kind": {
+            "Health": {
+              "amount": 25,
+              "overheal": false
+            }
+          },
+          "respawn_secs": 20.0,
+          "radius": 0.6
+        }
+      }
+    },
+    {
+      "id": 37,
+      "name": "health_east",
+      "components": {
+        "Transform": {
+          "translation": {
+            "x": 8.0,
+            "y": 0.5,
+            "z": 10.0
+          },
+          "rotation": {
+            "x": 0,
+            "y": 0,
+            "z": 0,
+            "w": 1
+          },
+          "scale": {
+            "x": 1,
+            "y": 1,
+            "z": 1
+          }
+        },
+        "Pickup": {
+          "kind": {
+            "Health": {
+              "amount": 25,
+              "overheal": false
+            }
+          },
+          "respawn_secs": 20.0,
+          "radius": 0.6
+        }
+      }
+    },
+    {
+      "id": 38,
+      "name": "armor_north",
+      "components": {
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 0.5,
+            "z": -8.0
+          },
+          "rotation": {
+            "x": 0,
+            "y": 0,
+            "z": 0,
+            "w": 1
+          },
+          "scale": {
+            "x": 1,
+            "y": 1,
+            "z": 1
+          }
+        },
+        "Pickup": {
+          "kind": {
+            "Armor": {
+              "amount": 50
+            }
+          },
+          "respawn_secs": 25.0,
+          "radius": 0.6
+        }
+      }
+    },
+    {
+      "id": 39,
+      "name": "rocket_launcher",
+      "components": {
+        "Transform": {
+          "translation": {
+            "x": 4.0,
+            "y": 0.5,
+            "z": 15.0
+          },
+          "rotation": {
+            "x": 0,
+            "y": 0,
+            "z": 0,
+            "w": 1
+          },
+          "scale": {
+            "x": 1,
+            "y": 1,
+            "z": 1
+          }
+        },
+        "Pickup": {
+          "kind": {
+            "Weapon": {
+              "slot": 1
+            }
+          },
+          "respawn_secs": 15.0,
+          "radius": 0.6
+        }
+      }
+    },
+    {
+      "id": 40,
+      "name": "ammo_rifle",
+      "components": {
+        "Transform": {
+          "translation": {
+            "x": -15.0,
+            "y": 0.5,
+            "z": -15.0
+          },
+          "rotation": {
+            "x": 0,
+            "y": 0,
+            "z": 0,
+            "w": 1
+          },
+          "scale": {
+            "x": 1,
+            "y": 1,
+            "z": 1
+          }
+        },
+        "Pickup": {
+          "kind": {
+            "Ammo": {
+              "weapon": 0,
+              "amount": 60
+            }
+          },
+          "respawn_secs": 30.0,
+          "radius": 0.6
+        }
+      }
+    },
+    {
+      "id": 41,
+      "name": "ammo_rockets",
+      "components": {
+        "Transform": {
+          "translation": {
+            "x": 15.0,
+            "y": 0.5,
+            "z": 15.0
+          },
+          "rotation": {
+            "x": 0,
+            "y": 0,
+            "z": 0,
+            "w": 1
+          },
+          "scale": {
+            "x": 1,
+            "y": 1,
+            "z": 1
+          }
+        },
+        "Pickup": {
+          "kind": {
+            "Ammo": {
+              "weapon": 1,
+              "amount": 5
+            }
+          },
+          "respawn_secs": 30.0,
+          "radius": 0.6
+        }
+      }
     }
   ],
   "resources": {

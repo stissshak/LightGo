@@ -103,6 +103,12 @@ pub struct WeaponDef {
     /// Ticks between shots (6 ticks at 64 Hz = 10.7 shots/s).
     pub fire_interval_ticks: u8,
     pub magazine: u8,
+    /// Most rounds carried *outside* the magazine (reserve). Reloading moves rounds from
+    /// the reserve into the magazine; ammo pickups refill the reserve up to this cap.
+    pub max_reserve: u8,
+    /// Reserve rounds you get with the weapon: at spawn (if the loadout owns it) or when a
+    /// weapon pickup gives it to you.
+    pub spawn_reserve: u8,
     pub reload_ticks: u8,
     /// Ticks after switching to this weapon before it can fire ("draw time").
     pub switch_ticks: u8,
@@ -131,6 +137,8 @@ pub const WEAPONS: [WeaponDef; NUM_WEAPONS] = [
         headshot_multiplier: 3.0,
         fire_interval_ticks: 6,
         magazine: 30,
+        max_reserve: 180,
+        spawn_reserve: 90,
         reload_ticks: 141, // 2.2 s
         switch_ticks: 16,  // 0.25 s
         recoil: RecoilDef {
@@ -158,6 +166,8 @@ pub const WEAPONS: [WeaponDef; NUM_WEAPONS] = [
         headshot_multiplier: 1.0,
         fire_interval_ticks: 51, // 0.8 s
         magazine: 4,
+        max_reserve: 20,
+        spawn_reserve: 6,
         reload_ticks: 160, // 2.5 s
         switch_ticks: 24,
         recoil: RecoilDef {
@@ -171,14 +181,57 @@ pub const WEAPONS: [WeaponDef; NUM_WEAPONS] = [
     },
 ];
 
+/// Bit of weapon `slot` in [`WeaponState::owned`] / [`Loadout::owned`].
+#[must_use]
+pub const fn weapon_bit(slot: u8) -> u8 {
+    1 << slot
+}
+
+/// Every weapon bit set.
+pub const ALL_WEAPONS: u8 = (1 << NUM_WEAPONS) - 1;
+
+/// Which weapons a player (re)spawns with. A game rule like the movement config: the
+/// server and every client must use the *same* loadout, because the client predicts its
+/// weapon on the respawn tick from it (a mismatch costs one weapon correction per
+/// respawn, nothing worse).
+///
+/// The default owns only the rifle: the rocket launcher comes from a `Pickup`, so
+/// controlling the map's weapon spawn matters (Quake style).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Loadout {
+    /// Bit `i` set: weapon `i` is owned at spawn (full magazine + `spawn_reserve`).
+    pub owned: u8,
+}
+
+impl Default for Loadout {
+    fn default() -> Self {
+        Self {
+            owned: weapon_bit(RIFLE),
+        }
+    }
+}
+
+impl Loadout {
+    /// Everything owned at spawn (the pre-pickup behaviour; tests of the launcher use it).
+    #[must_use]
+    pub const fn all() -> Self {
+        Self { owned: ALL_WEAPONS }
+    }
+}
+
 /// The local, predicted part of a player's weapons. Everything is an integer (exact on
 /// every machine), and timers count down (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WeaponState {
     /// Selected weapon: index into [`WEAPONS`].
     pub slot: u8,
-    /// Rounds in each weapon's magazine (reserve ammo is unlimited).
+    /// Rounds in each weapon's magazine.
     pub ammo: [u8; NUM_WEAPONS],
+    /// Rounds carried outside the magazine, per weapon (<= `max_reserve`). Reloads take
+    /// from here; ammo pickups add here.
+    pub reserve: [u8; NUM_WEAPONS],
+    /// Bit `i` ([`weapon_bit`]): weapon `i` is owned (can be selected).
+    pub owned: u8,
     /// Ticks until the selected weapon may fire (after a shot or a switch).
     pub cooldown: u8,
     /// Ticks until the running reload finishes; 0 = not reloading.
@@ -196,16 +249,33 @@ impl Default for WeaponState {
 }
 
 impl WeaponState {
-    /// A freshly spawned player: rifle out, everything loaded, ready to fire.
+    /// A freshly spawned player with the default [`Loadout`] (rifle only).
     #[must_use]
     pub fn spawn() -> Self {
+        Self::spawn_with(&Loadout::default())
+    }
+
+    /// A freshly spawned player: owned weapons loaded with their spawn reserve, the
+    /// lowest owned slot out, ready to fire.
+    #[must_use]
+    pub fn spawn_with(loadout: &Loadout) -> Self {
+        let owned = loadout.owned & ALL_WEAPONS;
         let mut ammo = [0; NUM_WEAPONS];
-        for (a, def) in ammo.iter_mut().zip(WEAPONS.iter()) {
-            *a = def.magazine;
+        let mut reserve = [0; NUM_WEAPONS];
+        for (i, def) in WEAPONS.iter().enumerate() {
+            if owned & weapon_bit(i as u8) != 0 {
+                ammo[i] = def.magazine;
+                reserve[i] = def.spawn_reserve;
+            }
         }
+        let slot = (0..NUM_WEAPONS as u8)
+            .find(|&i| owned & weapon_bit(i) != 0)
+            .unwrap_or(RIFLE);
         Self {
-            slot: RIFLE,
+            slot,
             ammo,
+            reserve,
+            owned,
             cooldown: 0,
             reload_left: 0,
             spray: 0,
@@ -224,15 +294,61 @@ impl WeaponState {
         self.ammo[usize::from(self.slot).min(NUM_WEAPONS - 1)]
     }
 
+    /// Reserve rounds of the selected weapon.
+    #[must_use]
+    pub fn current_reserve(&self) -> u8 {
+        self.reserve[usize::from(self.slot).min(NUM_WEAPONS - 1)]
+    }
+
+    /// Is weapon `slot` owned?
+    #[must_use]
+    pub fn owns(&self, slot: u8) -> bool {
+        usize::from(slot) < NUM_WEAPONS && self.owned & weapon_bit(slot) != 0
+    }
+
     /// Is the state valid (from the network: never trust it blindly)?
     #[must_use]
     pub fn is_valid(&self) -> bool {
         usize::from(self.slot) < NUM_WEAPONS
-            && self
-                .ammo
+            && self.owned & !ALL_WEAPONS == 0
+            && WEAPONS
                 .iter()
-                .zip(WEAPONS.iter())
-                .all(|(&a, d)| a <= d.magazine)
+                .enumerate()
+                .all(|(i, d)| self.ammo[i] <= d.magazine && self.reserve[i] <= d.max_reserve)
+    }
+
+    /// Ammo pickup: add `amount` reserve rounds to `weapon` (owned or not: like Quake you
+    /// can carry rockets before finding the launcher), capped at `max_reserve`. Returns
+    /// `false` (pickup refused, the item stays) if the reserve was already full or the
+    /// weapon index is unknown. Integer math only: the client replays it exactly.
+    pub fn grant_ammo(&mut self, weapon: u8, amount: u8) -> bool {
+        let i = usize::from(weapon);
+        let Some(def) = WEAPONS.get(i) else {
+            return false;
+        };
+        if self.reserve[i] >= def.max_reserve || amount == 0 {
+            return false;
+        }
+        self.reserve[i] = self.reserve[i].saturating_add(amount).min(def.max_reserve);
+        true
+    }
+
+    /// Weapon pickup. Not owned yet: it becomes owned with a full magazine and at least
+    /// its `spawn_reserve`. Already owned: acts as an ammo pickup of `spawn_reserve`
+    /// rounds (refused when that reserve is full). Does *not* switch weapons: the player
+    /// decides (auto-switching in the middle of a fight is a classic annoyance).
+    pub fn grant_weapon(&mut self, slot: u8) -> bool {
+        let i = usize::from(slot);
+        let Some(def) = WEAPONS.get(i) else {
+            return false;
+        };
+        if self.owns(slot) {
+            return self.grant_ammo(slot, def.spawn_reserve);
+        }
+        self.owned |= weapon_bit(slot);
+        self.ammo[i] = def.magazine;
+        self.reserve[i] = self.reserve[i].max(def.spawn_reserve);
+        true
     }
 }
 
@@ -269,10 +385,11 @@ pub fn weapon_step(
 
     // Switch: `weapon_slot` n selects index n - 1 (0 = no request).
     // (Written without `if let ... &&` chains: those need Rust 1.88, our MSRV is 1.87.)
+    // Only owned weapons can be selected (a request for an unowned one is ignored).
     let want = input
         .weapon_slot
         .checked_sub(1)
-        .filter(|&w| usize::from(w) < NUM_WEAPONS && w != s.slot);
+        .filter(|&w| s.owns(w) && w != s.slot);
     if let Some(want) = want {
         s.slot = want;
         s.cooldown = s.def().switch_ticks;
@@ -286,9 +403,13 @@ pub fn weapon_step(
     if s.reload_left > 0 {
         s.reload_left -= 1;
         if s.reload_left == 0 {
-            s.ammo[slot] = def.magazine;
+            // Move what fits (and what we have) from the reserve into the magazine.
+            let take = (def.magazine - s.ammo[slot]).min(s.reserve[slot]);
+            s.ammo[slot] += take;
+            s.reserve[slot] -= take;
         }
     } else if s.ammo[slot] < def.magazine
+        && s.reserve[slot] > 0
         && (input.buttons.contains(Buttons::RELOAD) || (fire && s.ammo[slot] == 0))
     {
         // Manual reload, or pulling the trigger on an empty magazine.
@@ -409,7 +530,12 @@ mod tests {
 
     #[test]
     fn switching_has_a_draw_time_and_cancels_reload() {
-        let (s, _) = run(WeaponState::spawn(), &input(Buttons::FIRE, 0), 1);
+        // Own both weapons (the default loadout has only the rifle).
+        let (s, _) = run(
+            WeaponState::spawn_with(&Loadout::all()),
+            &input(Buttons::FIRE, 0),
+            1,
+        );
         let (s, _) = weapon_step(&s, &input(Buttons::RELOAD, 0), true);
         let (s, shot) = weapon_step(&s, &input(Buttons::FIRE, 2), true);
         assert_eq!((s.slot, s.reload_left, shot), (LAUNCHER, 0, None));
@@ -425,6 +551,53 @@ mod tests {
         // Out-of-range slot: ignored.
         let (t, _) = weapon_step(&s, &input(Buttons::NONE, 3), true);
         assert_eq!(t.slot, LAUNCHER);
+    }
+
+    #[test]
+    fn unowned_weapons_cant_be_selected_until_picked_up() {
+        let s = WeaponState::spawn();
+        assert_eq!(s.owned, weapon_bit(RIFLE));
+        assert_eq!(s.ammo[usize::from(LAUNCHER)], 0);
+        let (t, _) = weapon_step(&s, &input(Buttons::NONE, 2), true);
+        assert_eq!(t.slot, RIFLE, "launcher not owned");
+        let mut s = s;
+        assert!(s.grant_weapon(LAUNCHER));
+        let def = WEAPONS[usize::from(LAUNCHER)];
+        assert_eq!((s.ammo[1], s.reserve[1]), (def.magazine, def.spawn_reserve));
+        let (t, _) = weapon_step(&s, &input(Buttons::NONE, 2), true);
+        assert_eq!(t.slot, LAUNCHER);
+        // Owned already: a second weapon pickup is ammo, until the reserve is full.
+        assert!(s.grant_weapon(LAUNCHER));
+        assert_eq!(s.reserve[1], 2 * def.spawn_reserve);
+        while s.grant_weapon(LAUNCHER) {}
+        assert_eq!(s.reserve[1], def.max_reserve);
+        assert!(s.is_valid());
+    }
+
+    #[test]
+    fn reserve_is_finite_and_ammo_pickups_cap() {
+        let fire = input(Buttons::FIRE, 0);
+        let def = WEAPONS[usize::from(RIFLE)];
+        let total = u32::from(def.magazine) + u32::from(def.spawn_reserve);
+        // Hold fire long enough to empty everything (reloads included).
+        let (s, shots) = run(WeaponState::spawn(), &fire, 20_000);
+        assert_eq!(shots, total, "magazine + reserve, then nothing");
+        assert_eq!((s.ammo[0], s.reserve[0], s.reload_left), (0, 0, 0));
+        // Reload with an empty reserve does nothing.
+        let (t, _) = weapon_step(&s, &input(Buttons::RELOAD, 0), true);
+        assert_eq!(t.reload_left, 0);
+        // A partial reserve fills the magazine only partly.
+        let mut s = s;
+        assert!(s.grant_ammo(RIFLE, 10));
+        let (s, _) = run(s, &input(Buttons::RELOAD, 0), 1);
+        let (s, _) = run(s, &PlayerInput::default(), u32::from(def.reload_ticks));
+        assert_eq!((s.ammo[0], s.reserve[0]), (10, 0));
+        // Caps.
+        let mut s = s;
+        while s.grant_ammo(RIFLE, 50) {}
+        assert_eq!(s.reserve[0], def.max_reserve);
+        assert!(!s.grant_ammo(RIFLE, 1), "full: the item stays on the floor");
+        assert!(!s.grant_ammo(9, 1), "unknown weapon");
     }
 
     #[test]

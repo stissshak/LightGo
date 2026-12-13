@@ -352,6 +352,40 @@ the same scene file, so pad launches and teleports are predicted without correct
 change them in the scene file, not on one machine. In the editor: Create > Jump Pad /
 Teleporter / Trigger Volume.
 
+### 4.11 Item pickups (health, armor, ammo, weapons)
+
+An item spawner is an entity with a `Transform` and a `Pickup`. The item floats at the
+entity's position (put it **0.5 m above the floor**); a player whose box comes within
+`radius` m (default 0.6) of it takes it, and it comes back `respawn_secs` later. It needs
+no mesh: the game client draws every item itself (a small spinning, bobbing cube tinted
+by kind) and hides taken ones. `kind` is one of:
+
+| `kind` | effect |
+|---|---|
+| `{"Health": {"amount": 25, "overheal": false}}` | +amount health, capped at 100 |
+| `{"Health": {"amount": 100, "overheal": true}}` | "mega health": cap 200, excess decays 1/s |
+| `{"Armor": {"amount": 50}}` | +amount armor, cap 100; armor absorbs 2/3 of damage |
+| `{"Ammo": {"weapon": 0, "amount": 60}}` | reserve rounds: weapon 0 = rifle (max 180), 1 = rocket launcher (max 20) |
+| `{"Weapon": {"slot": 1}}` | the rocket launcher (players spawn with the rifle only); ammo if already owned |
+
+An item is not taken by a player it would not help (full health, full armor, full
+reserve). At most 64 pickups per level (extra ones are ignored).
+
+```json
+{"name": "batch", "arguments": {"commands": [
+  {"op": "spawn", "name": "health_west", "components": {"Transform": {"translation": [-9, 0.5, 0]}, "Pickup": {"kind": {"Health": {"amount": 25, "overheal": false}}, "respawn_secs": 20, "radius": 0.6}}},
+  {"op": "spawn", "name": "armor_mid", "components": {"Transform": {"translation": [0, 0.5, -8]}, "Pickup": {"kind": {"Armor": {"amount": 50}}, "respawn_secs": 25}}},
+  {"op": "spawn", "name": "rocket_launcher", "components": {"Transform": {"translation": [4, 0.5, 15]}, "Pickup": {"kind": {"Weapon": {"slot": 1}}, "respawn_secs": 15}}},
+  {"op": "spawn", "name": "rockets", "components": {"Transform": {"translation": [15, 0.5, 15]}, "Pickup": {"kind": {"Ammo": {"weapon": 1, "amount": 5}}, "respawn_secs": 30}}}
+]}}
+```
+
+Pickup rules run on the dedicated server only (online play); offline play and the
+editor's play mode show the items but do not run them. The server and every client
+number the items in entity order from the same scene file, so edit the scene file, not
+one machine. In the editor: Create > Pickup > (Health, Mega Health, Armor, Rocket
+Launcher, Rifle Ammo, Rockets).
+
 ## 5. Troubleshooting
 
 Tool failures come back as `error (<kind>): <message>`; the message says what would be

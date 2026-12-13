@@ -50,6 +50,7 @@ pub mod gameplay;
 pub mod hud;
 pub mod lagcomp;
 pub mod level;
+pub mod pickups;
 pub mod server;
 pub mod spawn;
 
@@ -60,7 +61,8 @@ pub use client_combat::{
 };
 pub use combat::{Combat, CombatStats, Fighter};
 pub use gameplay::{
-    find_named_transform, gameplay_volumes_system, level_simulation, volumes_from_world,
+    find_named_transform, gameplay_volumes_system, level_pickups, level_simulation,
+    volumes_from_world,
 };
 pub use hud::{CombatHud, DamageTaken, HitMarker, KillFeedEntry};
 pub use level::{
@@ -68,6 +70,7 @@ pub use level::{
     ensure_default_lighting, is_scene_path, level_path, load_level, load_level_with,
     load_mesh_libraries, project_root, spawn_gltf_nodes, spawn_level,
 };
+pub use pickups::{PickupTaken, ServerPickups};
 pub use server::{GameServer, PlayerReport};
 pub use spawn::{respawn_point, spawn_point};
 

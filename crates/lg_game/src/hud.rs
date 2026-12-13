@@ -55,6 +55,13 @@ pub struct CombatHud {
     /// Rounds in the magazine (predicted: drops the instant you fire) / magazine size.
     pub ammo: u8,
     pub magazine: u8,
+    /// Reserve rounds of the selected weapon (finite since pickups: refill from ammo
+    /// items).
+    pub reserve: u8,
+    /// Armor points (0..=100; absorbs 2/3 of damage).
+    pub armor: u8,
+    /// Bit `i`: weapon `i` owned (draw unowned slots greyed out).
+    pub owned_weapons: u8,
     pub reloading: bool,
     /// 0..1 while reloading.
     pub reload_progress: f32,

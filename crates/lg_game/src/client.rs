@@ -189,6 +189,33 @@ impl NetSession {
         self.replication.set_volumes(volumes);
     }
 
+    /// Use the level's pickup items ([`crate::level_pickups`], same file as the server),
+    /// so item indices in snapshots and events map to positions and kinds.
+    pub fn set_pickups(&mut self, items: lg_engine::PickupItems) {
+        self.combat.set_pickups(items);
+    }
+
+    /// The weapons we respawn with; must equal the server's (`GameServer::set_loadout`).
+    pub fn set_loadout(&mut self, loadout: lg_engine::combat::Loadout) {
+        self.combat.set_loadout(loadout);
+    }
+
+    /// The level's pickup items with their availability from the newest snapshot
+    /// (`true` = on the floor). Not predicted: an item disappears when the server says
+    /// someone took it (see `docs/learn/16`, "Pickups"). Before the first snapshot every
+    /// item shows as available.
+    #[must_use]
+    pub fn pickups(&self) -> Vec<(lg_engine::PickupItem, bool)> {
+        let states = self.replication.newest_snapshot().map(|s| s.items);
+        self.combat
+            .pickup_items()
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| (*it, states.is_none_or(|s| s.available(i))))
+            .collect()
+    }
+
     /// Run one rendered frame (see the module docs). `input(tick, ticks_left)` must return
     /// the input for `tick`; `ticks_left` counts the ticks this frame still predicts,
     /// including this one (what [`lg_engine::InputMapper::next_tick`] wants, to split mouse

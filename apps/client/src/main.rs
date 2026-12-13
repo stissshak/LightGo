@@ -406,6 +406,13 @@ impl App for Client {
             &mut self.level_instances,
             &mut self.warned_meshes,
         );
+        // Pickup items: cosmetic level instances on top (see `push_pickup_instances`).
+        push_pickup_instances(
+            &session.pickups(),
+            &self.library,
+            self.start.elapsed().as_secs_f32(),
+            &mut self.level_instances,
+        );
         renderer.set_level_instances(&self.level_instances)?;
         renderer.set_denoise_settings(&denoise_settings(session.world()));
         renderer.set_post_settings(&post_settings(session.world()));
@@ -793,6 +800,56 @@ fn gather_level_instances(
                 }
             }
         }
+    }
+}
+
+/// Mesh used for every pickup item: an existing level mesh, scaled down and tinted by
+/// kind (`PickupKind::color`). No new art needed; swap it for real models later.
+const PICKUP_MESH: &str = "crate_cube/0";
+/// Item size (m) and its cosmetic motion: a full turn every 3 s, bobbing 8 cm.
+const PICKUP_SIZE: f32 = 0.4;
+const PICKUP_TURN_SECS: f32 = 3.0;
+const PICKUP_BOB_M: f32 = 0.08;
+
+/// Add one instance per *available* pickup item to `out`: the item mesh slowly rotating
+/// and bobbing around the item's position.
+///
+/// Why is the animation here and not in the simulation? It is pure decoration: nobody's
+/// gameplay depends on the angle of a spinning health pack, so it uses the render clock
+/// (`time`, wall clock) and std trig freely, and is never sent over the network. Only
+/// *whether* an item is there is game state (the server's bitset).
+fn push_pickup_instances(
+    items: &[(lg_engine::PickupItem, bool)],
+    library: &MeshLibrary,
+    time: f32,
+    out: &mut Vec<LevelInstance>,
+) {
+    let Some(index) = library.index_of(PICKUP_MESH) else {
+        return;
+    };
+    for (i, (item, available)) in items.iter().enumerate() {
+        if !available {
+            continue;
+        }
+        // Each item starts at a different phase so a row of them doesn't move in lockstep.
+        let phase = i as f32 * 0.7;
+        let angle = (time / PICKUP_TURN_SECS + phase) * std::f32::consts::TAU;
+        let bob = PICKUP_BOB_M * (time * 2.0 + phase).sin();
+        let [r, g, b] = item.kind.color();
+        out.push(LevelInstance {
+            color_override: Some(lg_math::Vec4::new(r, g, b, 1.0)),
+            // Key: the spawner entity (+ 1, 0 = none) with a high bit so it never equals a
+            // level piece's key.
+            key: item.entity.to_bits().wrapping_add(1) | (1 << 63),
+            ..LevelInstance::new(
+                index,
+                Transform {
+                    translation: item.position + Vec3::Y * bob,
+                    rotation: lg_math::Quat::from_rotation_y(angle),
+                    scale: Vec3::splat(PICKUP_SIZE),
+                },
+            )
+        });
     }
 }
 

@@ -510,6 +510,15 @@ impl EditorUi {
                             ui.close();
                         }
                     }
+                    // Item pickups (health, armor, ammo, weapons).
+                    ui.menu_button("Pickup", |ui| {
+                        for (label, hover, kind, respawn) in volumes::PICKUP_PRESETS {
+                            if ui.button(label).on_hover_text(hover).clicked() {
+                                self.create_pickup(doc, label, kind, respawn);
+                                ui.close();
+                            }
+                        }
+                    });
                     ui.separator();
                     if ui
                         .button("Environment...")
@@ -789,6 +798,28 @@ impl EditorUi {
             kind,
             position,
             mesh.as_deref(),
+            &hierarchy::taken_names(doc.world()),
+        );
+        if let Some(id) = self.run(doc, &cmd) {
+            self.select(Some(id));
+        }
+    }
+
+    /// Create > Pickup > kind: an item spawner floating above the ground where the view
+    /// meets it, selected. One undo step.
+    fn create_pickup(
+        &mut self,
+        doc: &mut Doc,
+        label: &str,
+        kind: lg_engine::PickupKind,
+        respawn_secs: f32,
+    ) {
+        let ground = spawn_position(&self.camera, None);
+        let cmd = volumes::create_pickup_command(
+            label,
+            kind,
+            respawn_secs,
+            ground,
             &hierarchy::taken_names(doc.world()),
         );
         if let Some(id) = self.run(doc, &cmd) {

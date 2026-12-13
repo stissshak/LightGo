@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use lg_core::Tick;
-use lg_engine::combat::{LAUNCHER, NUM_WEAPONS, WeaponState};
+use lg_engine::combat::{LAUNCHER, Loadout, NUM_WEAPONS, WeaponState};
 use lg_engine::demo::box_room;
 use lg_engine::{MoveConfig, PlayerInput, sim_math};
 use lg_game::{AimBot, BotConfig, GameServer, MAX_PLAYERS, NetSession, NetStatus};
@@ -54,13 +54,18 @@ fn setup() -> (GameServer, Vec<NetSession>) {
         },
     );
     let world = box_room();
-    let server = GameServer::new(transport, world.clone());
+    let mut server = GameServer::new(transport, world.clone());
+    // These tests are about weapons, not pickups: everyone owns every weapon from the
+    // start (the pre-pickup rules). Server and clients must agree on the loadout.
+    server.set_loadout(Loadout::all());
 
     let sessions: Vec<NetSession> = (0..2)
         .map(|i| {
             let addr = SocketAddr::from(([10, 0, 0, 2 + i], 40_000));
             let socket: Box<dyn Socket> = Box::new(net.socket(addr));
-            NetSession::with_socket(socket, server_addr, world.clone())
+            let mut s = NetSession::with_socket(socket, server_addr, world.clone());
+            s.set_loadout(Loadout::all());
+            s
         })
         .collect();
     (server, sessions)
@@ -327,7 +332,8 @@ fn rockets_are_predicted_confirmed_and_explode() {
 }
 
 /// Worst case for the snapshot size: a full server (16 players), 20 rockets in flight,
-/// the maximum number of events, and no delta baseline (a full snapshot).
+/// the maximum number of events, 64 pickup items (the maximum, see `MAX_PICKUPS`), and
+/// no delta baseline (a full snapshot).
 #[test]
 fn snapshot_fits_with_16_players_and_20_projectiles() {
     let cfg = MoveConfig::default();
@@ -344,11 +350,14 @@ fn snapshot_fits_with_16_players_and_20_projectiles() {
         rep.connect(id, pos);
         let mut weapon = WeaponState::spawn();
         weapon.ammo = [17; NUM_WEAPONS];
+        weapon.reserve = [19; NUM_WEAPONS];
+        weapon.owned = 0b11;
         weapon.cooldown = 5;
         rep.set_combat(
             id,
             OwnCombat {
-                health: 63,
+                health: 163,
+                armor: 99,
                 respawn_tick: None,
                 weapon,
                 kills: 1234,
@@ -377,12 +386,24 @@ fn snapshot_fits_with_16_players_and_20_projectiles() {
             })
             .collect(),
     );
+    // 64 pickup items (the maximum), half of them taken: the bitset is sent in full
+    // (no baseline): 9 bytes.
+    let mut items = lg_net::replication::ItemStates::all(64);
+    for i in (0..64).step_by(2) {
+        items.set(i, false);
+    }
+    rep.set_items(items);
     for _ in 0..200 {
         rep.tick(&world);
     }
     let now = rep.current_tick();
     for i in 0..40u32 {
-        let kind = if i % 2 == 0 {
+        let kind = if i % 5 == 4 {
+            GameEventKind::Pickup {
+                item: 63,
+                player: 15,
+            }
+        } else if i % 2 == 0 {
             GameEventKind::Explosion {
                 pos: quant::quantize_pos(Vec3::new(-19.5, 3.9, 19.5)),
                 weapon: LAUNCHER,
@@ -414,6 +435,7 @@ fn snapshot_fits_with_16_players_and_20_projectiles() {
     );
     assert_eq!(snap.players.len(), 15);
     assert_eq!(snap.projectiles.len(), 20);
+    assert_eq!(snap.items.count, 64);
     assert!(full.len() <= MAX_MESSAGE_SIZE, "{} B", full.len());
 
     // A typical delta (everyone moved a little, no events) is far smaller.

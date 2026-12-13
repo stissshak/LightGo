@@ -32,6 +32,7 @@ use crate::interp::{Camera, PreviousTransform};
 use crate::level::{BoxCollider, MaterialOverride, StaticMesh};
 use crate::lights::{DirectionalLight, Environment, PointLight, SpotLight};
 use crate::movement::{MoveConfig, MoveState};
+use crate::pickup::Pickup;
 use crate::player::Player;
 use crate::render_settings::RenderSettings;
 
@@ -52,6 +53,7 @@ pub fn register_types(registry: &mut TypeRegistry) {
         .register::<TriggerVolume>()
         .register::<JumpPad>()
         .register::<Teleporter>()
+        .register::<Pickup>()
         .register_resource::<MoveConfig>()
         .register_resource::<RenderSettings>()
         .register_scene_resource::<Environment>();

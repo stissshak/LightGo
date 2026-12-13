@@ -55,6 +55,7 @@ pub mod interp;
 pub mod level;
 pub mod lights;
 pub mod movement;
+pub mod pickup;
 pub mod player;
 pub mod reflect;
 pub mod render_settings;
@@ -79,6 +80,7 @@ pub use lights::{
 pub use movement::{
     Aabb, AabbWorld, CollisionWorld, HalfSpace, MoveConfig, MoveState, SweepHit, step,
 };
+pub use pickup::{Pickup, PickupItem, PickupItems, PickupKind};
 pub use player::{
     CurrentInput, MovementPlugin, Player, SharedCollision, player_bundle, player_movement_system,
     spawn_player,
