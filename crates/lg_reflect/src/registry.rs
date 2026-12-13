@@ -190,6 +190,123 @@ impl ComponentRegistration {
     }
 }
 
+// ---- resources ---------------------------------------------------------------------------
+//
+// Resources are the World's singletons (`world.insert_resource(MoveConfig { .. })`): one
+// value per type, no entity. Tools want to tune them too ("raise gravity"), so they get
+// the same treatment as components: a vtable of monomorphized functions, by name.
+
+/// Everything the registry knows about one resource type.
+pub struct ResourceRegistration {
+    name: String,
+    type_id: TypeId,
+    rust_name: &'static str,
+    schema: Schema,
+    get: fn(&World) -> Option<Value>,
+    patch: fn(&mut World, &Value) -> Result<(), ReflectError>,
+    set_path: fn(&mut World, &str, Value) -> Result<Value, ReflectError>,
+}
+
+fn res_get_impl<T: Reflect + Component>(world: &World) -> Option<Value> {
+    world.resource::<T>().map(T::to_value)
+}
+
+fn res_patch_impl<T: Reflect + Component + Clone>(
+    world: &mut World,
+    v: &Value,
+) -> Result<(), ReflectError> {
+    let r = world
+        .resource_mut::<T>()
+        .ok_or_else(|| ReflectError::new("the resource is not present in this world"))?;
+    path::apply_checked(r, v)
+}
+
+fn res_set_path_impl<T: Reflect + Component + Clone>(
+    world: &mut World,
+    p: &str,
+    v: Value,
+) -> Result<Value, ReflectError> {
+    let r = world
+        .resource_mut::<T>()
+        .ok_or_else(|| ReflectError::new("the resource is not present in this world"))?;
+    path::set_path(r, p, v)
+}
+
+impl ResourceRegistration {
+    fn of<T: Reflect + Component + Clone>(name: String) -> Self {
+        Self {
+            name,
+            type_id: TypeId::of::<T>(),
+            rust_name: std::any::type_name::<T>(),
+            schema: T::schema(),
+            get: res_get_impl::<T>,
+            patch: res_patch_impl::<T>,
+            set_path: res_set_path_impl::<T>,
+        }
+    }
+
+    /// The stable name used in commands (e.g. `MoveConfig`).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn type_id(&self) -> TypeId {
+        self.type_id
+    }
+
+    /// Full Rust path, for debugging only.
+    #[must_use]
+    pub fn rust_name(&self) -> &'static str {
+        self.rust_name
+    }
+
+    #[must_use]
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    /// The resource as a value; `None` if the world does not have it.
+    #[must_use]
+    pub fn get(&self, world: &World) -> Option<Value> {
+        (self.get)(world)
+    }
+
+    /// Update from a partial value (all-or-nothing, read-only fields protected).
+    ///
+    /// # Errors
+    /// If the resource is absent or the patch does not fit.
+    pub fn patch(&self, world: &mut World, value: &Value) -> Result<(), ReflectError> {
+        (self.patch)(world, value)
+    }
+
+    /// Set one field by path; returns the old value there.
+    ///
+    /// # Errors
+    /// If the resource is absent, the path is wrong, or the value does not fit.
+    pub fn set_path(
+        &self,
+        world: &mut World,
+        path: &str,
+        value: Value,
+    ) -> Result<Value, ReflectError> {
+        (self.set_path)(world, path, value)
+    }
+
+    /// Read one field by path.
+    ///
+    /// # Errors
+    /// If the resource is absent or the path is wrong.
+    pub fn get_path(&self, world: &World, p: &str) -> Result<Value, ReflectError> {
+        let root = self
+            .get(world)
+            .ok_or_else(|| ReflectError::new("the resource is not present in this world"))?;
+        let segs = path::parse_path(p)?;
+        path::value_at(&root, &segs).cloned()
+    }
+}
+
 /// Name <-> type table of reflected components. Cheap to clone (entries are `Arc`s), which
 /// is how callers get it *out* of the World before mutating the World.
 #[derive(Clone, Default)]
@@ -198,6 +315,8 @@ pub struct TypeRegistry {
     // and diffs of the schema output).
     by_name: BTreeMap<String, Arc<ComponentRegistration>>,
     by_type: HashMap<TypeId, Arc<ComponentRegistration>>,
+    /// Reflected resources, by name (a separate namespace from components).
+    resources: BTreeMap<String, Arc<ResourceRegistration>>,
 }
 
 impl TypeRegistry {
@@ -285,6 +404,57 @@ impl TypeRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.by_name.is_empty()
+    }
+
+    /// Register resource type `R` under its schema name, so `get_resource` /
+    /// `set_resource` commands can read and tune it. Same rules as
+    /// [`TypeRegistry::register`]: re-registering the same type is a no-op.
+    ///
+    /// # Panics
+    /// If a *different* resource type is already registered under that name.
+    pub fn register_resource<R: Reflect + Component + Clone>(&mut self) -> &mut Self {
+        let name = R::schema().name;
+        if let Some(existing) = self.resources.get(&name) {
+            assert!(
+                existing.type_id == TypeId::of::<R>(),
+                "resource name `{name}` is already registered for {}; cannot register {}",
+                existing.rust_name,
+                std::any::type_name::<R>()
+            );
+            return self;
+        }
+        self.resources
+            .insert(name.clone(), Arc::new(ResourceRegistration::of::<R>(name)));
+        self
+    }
+
+    #[must_use]
+    pub fn resource(&self, name: &str) -> Option<&Arc<ResourceRegistration>> {
+        self.resources.get(name)
+    }
+
+    /// Like [`TypeRegistry::resource`], with a helpful error.
+    ///
+    /// # Errors
+    /// If `name` is not a registered resource.
+    pub fn resource_or_err(&self, name: &str) -> Result<&Arc<ResourceRegistration>, ReflectError> {
+        self.resources.get(name).ok_or_else(|| {
+            let names = self.resources.keys().map(String::as_str);
+            ReflectError::new(format!(
+                "unknown resource type `{name}`{}; registered resources: {}",
+                suggestion_suffix(name, names.clone()),
+                if self.resources.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    names.collect::<Vec<_>>().join(", ")
+                }
+            ))
+        })
+    }
+
+    /// All registered resources, alphabetical by name.
+    pub fn resources(&self) -> impl Iterator<Item = &Arc<ResourceRegistration>> {
+        self.resources.values()
     }
 
     /// The reflected components `e` has, as `(name, value)` in alphabetical order.
