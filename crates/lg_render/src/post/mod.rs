@@ -98,6 +98,41 @@ pub struct PostSettings {
     pub render_scale: f32,
     /// Contrast Adaptive Sharpening strength, 0..=1, after AA and upscaling. 0 = off.
     pub sharpen: f32,
+    /// How primary visibility is found (docs/learn/18). Lives here with the other
+    /// per-frame renderer knobs; it changes nothing after the composite.
+    pub primary: PrimaryVisibility,
+}
+
+/// How the renderer finds the surface each pixel sees (docs/learn/18-hybrid-rendering.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrimaryVisibility {
+    /// A primary ray per pixel (`rt_scene.comp`).
+    #[default]
+    RayTraced,
+    /// The hybrid renderer: a raster visibility pass (`raster_pass.rs`), then the same
+    /// shading with ray traced shadows (`hybrid_shade.comp`).
+    Raster,
+}
+
+impl PrimaryVisibility {
+    /// Short name (`rt`, `raster`; same as `lg_engine::PrimaryVisibility::name`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RayTraced => "rt",
+            Self::Raster => "raster",
+        }
+    }
+
+    /// Parse [`PrimaryVisibility::name`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "rt" => Some(Self::RayTraced),
+            "raster" => Some(Self::Raster),
+            _ => None,
+        }
+    }
 }
 
 impl Default for PostSettings {
@@ -106,6 +141,7 @@ impl Default for PostSettings {
             aa: AntiAliasing::Taa,
             render_scale: 1.0,
             sharpen: 0.0,
+            primary: PrimaryVisibility::RayTraced,
         }
     }
 }
@@ -205,6 +241,7 @@ mod tests {
             aa: AntiAliasing::Fxaa,
             render_scale: 0.1,
             sharpen: 7.0,
+            primary: PrimaryVisibility::Raster,
         }
         .sanitized();
         assert_eq!(
@@ -212,7 +249,8 @@ mod tests {
             PostSettings {
                 aa: AntiAliasing::Fxaa,
                 render_scale: 0.5,
-                sharpen: 1.0
+                sharpen: 1.0,
+                primary: PrimaryVisibility::Raster,
             }
         );
         let nan = PostSettings {

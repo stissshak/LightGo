@@ -267,6 +267,20 @@ impl Image {
         Self::new_2d_mipped(device, allocator, name, extent, format, 1, usage)
     }
 
+    /// Like [`Image::new_2d`], for a non-color image (`aspect`: e.g. DEPTH for a depth
+    /// buffer; the view must name the aspect it shows).
+    pub fn new_2d_aspect(
+        device: &Device,
+        allocator: &GpuAllocator,
+        name: &str,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<Self> {
+        Self::create(device, allocator, name, extent, format, 1, usage, aspect)
+    }
+
     /// Like [`Image::new_2d`] with `mip_levels` levels (a texture's mip chain: each level
     /// half the size of the previous one, down to 1 x 1). The view covers every level.
     pub fn new_2d_mipped(
@@ -277,6 +291,29 @@ impl Image {
         format: vk::Format,
         mip_levels: u32,
         usage: vk::ImageUsageFlags,
+    ) -> Result<Self> {
+        Self::create(
+            device,
+            allocator,
+            name,
+            extent,
+            format,
+            mip_levels,
+            usage,
+            vk::ImageAspectFlags::COLOR,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        device: &Device,
+        allocator: &GpuAllocator,
+        name: &str,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        mip_levels: u32,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
     ) -> Result<Self> {
         let d = &device.device;
         let info = vk::ImageCreateInfo::default()
@@ -319,7 +356,11 @@ impl Image {
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(format)
-            .subresource_range(color_subresource_range().level_count(mip_levels));
+            .subresource_range(
+                color_subresource_range()
+                    .aspect_mask(aspect)
+                    .level_count(mip_levels),
+            );
         // SAFETY: the image is bound to memory; the view is destroyed before it in `Drop`.
         this.view = unsafe { d.create_image_view(&view_info, None) }?;
         Ok(this)

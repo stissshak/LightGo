@@ -921,6 +921,10 @@ fn post_settings(world: &World) -> lg_render::PostSettings {
         aa: lg_render::AntiAliasing::from_name(s.aa.name()).unwrap_or_default(),
         render_scale: s.render_scale,
         sharpen: s.sharpen,
+        primary: match s.primary {
+            lg_engine::PrimaryVisibility::RayTraced => lg_render::PrimaryVisibility::RayTraced,
+            lg_engine::PrimaryVisibility::Raster => lg_render::PrimaryVisibility::Raster,
+        },
     }
 }
 

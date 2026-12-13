@@ -126,14 +126,15 @@ impl TextureArray {
                 .binding(0)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                // FRAGMENT too: the raster visibility pass alpha-tests MASK materials.
+                .stage_flags(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(1)
                 // SAMPLED_IMAGE = a texture without a sampler; the shader pairs it with
                 // the one sampler of binding 0.
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(capacity)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                .stage_flags(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT),
         ];
         // Per-binding flags (the extension struct must list one entry per binding).
         let flags = [

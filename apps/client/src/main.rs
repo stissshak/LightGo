@@ -39,7 +39,8 @@
 //! - Graphics options (`docs/learn/15-anti-aliasing-and-upscaling.md`), for this run only
 //!   (not saved): `LIGHTGO_QUALITY=competitive|balanced|performance` (a preset), then
 //!   `LIGHTGO_AA=off|fxaa|smaa|taa`, `LIGHTGO_RENDER_SCALE=0.67` (0.5..1),
-//!   `LIGHTGO_SHARPEN=0.5` (CAS, 0..1). The saved choice lives in `client_settings.json`
+//!   `LIGHTGO_SHARPEN=0.5` (CAS, 0..1), `LIGHTGO_PRIMARY=raster|rt` (primary visibility:
+//!   the hybrid raster path or a primary ray, docs/learn/18). The saved choice lives in `client_settings.json`
 //!   in the user config folder (`LIGHTGO_CLIENT_SETTINGS=file.json` moves it).
 //! - `LIGHTGO_WINDOW_SIZE=1920x1080` opens the window at that size (benchmarks).
 //! - `LIGHTGO_AUTO_STRAFE=1.5` (offline) holds strafe right/left, switching direction
@@ -585,6 +586,12 @@ fn init_render_settings(world: &mut World) -> settings::Graphics {
             ),
         }
     }
+    if let Some(name) = env("LIGHTGO_PRIMARY") {
+        match lg_engine::PrimaryVisibility::from_name(&name) {
+            Some(p) => settings.primary = p,
+            None => log::warn!("LIGHTGO_PRIMARY={name:?} unknown; one of: rt, raster"),
+        }
+    }
     if let Some(name) = env("LIGHTGO_AA") {
         match lg_engine::AntiAliasing::from_name(&name) {
             Some(aa) => settings.aa = aa,
@@ -667,6 +674,10 @@ fn post_settings(world: &World) -> lg_render::PostSettings {
         aa: lg_render::AntiAliasing::from_name(s.aa.name()).unwrap_or_default(),
         render_scale: s.render_scale,
         sharpen: s.sharpen,
+        primary: match s.primary {
+            lg_engine::PrimaryVisibility::RayTraced => lg_render::PrimaryVisibility::RayTraced,
+            lg_engine::PrimaryVisibility::Raster => lg_render::PrimaryVisibility::Raster,
+        },
     }
 }
 

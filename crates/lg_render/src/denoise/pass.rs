@@ -41,11 +41,17 @@ pub const MOTION_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 pub const ALBEDO_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// Lighting (HDR, linear) and filter images.
 pub const LIGHTING_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+/// Raster visibility buffer: instance id + 1, primitive id (docs/learn/18).
+pub const VISIBILITY_FORMAT: vk::Format = vk::Format::R32G32_UINT;
+/// Raster depth buffer. 32-bit float with reversed-Z: near = 1, far = 0, so the float's
+/// dense exponent range near 0 covers the *far* distances, where a standard depth buffer
+/// would run out of precision (docs/learn/18, "Reversed-Z").
+pub const RASTER_DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 /// Luminance moments: E[l²] needs range and precision (lights can be bright).
 pub const MOMENTS_FORMAT: vk::Format = vk::Format::R32G32_SFLOAT;
 
 /// (binding, descriptor count) of the set, see `gbuffer.glsl`.
-const BINDINGS: [(u32, u32); 11] = [
+const BINDINGS: [(u32, u32); 12] = [
     (0, 2),  // gb_depth_normal[2]
     (1, 2),  // gb_object[2]
     (2, 1),  // gb_motion
@@ -57,6 +63,7 @@ const BINDINGS: [(u32, u32); 11] = [
     (8, 4),  // filter_img[4]: diffuse history x2, ping, pong
     (9, 2),  // hist_specular[2]
     (10, 1), // final_output
+    (11, 1), // gb_visibility (raster primary path)
 ];
 
 /// `filter_img` indices of the two scratch images.
@@ -139,13 +146,19 @@ pub struct DenoiseImages {
     pub moments: [Image; 2],
     pub filter: [Image; 4],
     pub specular_history: [Image; 2],
+    /// Raster path: which triangle each pixel sees (binding 11; also a color attachment).
+    pub visibility: Image,
+    /// Raster path: the depth buffer of the visibility pass (not in the set; only the
+    /// rasterizer uses it).
+    pub raster_depth: Image,
 }
 
 impl DenoiseImages {
     /// Create them all, move them to GENERAL and clear them to zero (blocks briefly: call
     /// on resize, with the device idle).
     ///
-    /// Memory: 140 bytes per pixel (129 MB at 1280x720, 290 MB at 1920x1080).
+    /// Memory: 152 bytes per pixel (140 MB at 1280x720, 315 MB at 1920x1080), 12 of them
+    /// for the raster path (visibility + depth).
     pub fn new(device: &Device, allocator: &GpuAllocator, extent: vk::Extent2D) -> Result<Self> {
         // STORAGE: read/written by compute shaders. TRANSFER_DST: cleared once below.
         let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST;
@@ -173,6 +186,25 @@ impl DenoiseImages {
                 image("denoise pong", LIGHTING_FORMAT)?,
             ],
             specular_history: pair("denoise specular history", LIGHTING_FORMAT)?,
+            // COLOR_ATTACHMENT too: the raster pass draws into it (in the GENERAL layout,
+            // which attachments allow, so it never changes layout either).
+            visibility: Image::new_2d(
+                device,
+                allocator,
+                "raster visibility",
+                extent,
+                VISIBILITY_FORMAT,
+                usage | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            )?,
+            raster_depth: Image::new_2d_aspect(
+                device,
+                allocator,
+                "raster depth",
+                extent,
+                RASTER_DEPTH_FORMAT,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                vk::ImageAspectFlags::DEPTH,
+            )?,
         };
 
         let images: Vec<vk::Image> = this.all().iter().map(|i| i.image).collect();
@@ -245,6 +277,7 @@ impl DenoiseImages {
         v.extend(&self.moments);
         v.extend(&self.filter);
         v.extend(&self.specular_history);
+        v.push(&self.visibility);
         v
     }
 
@@ -262,6 +295,7 @@ impl DenoiseImages {
             7 => v(&self.moments),
             8 => v(&self.filter),
             9 => v(&self.specular_history),
+            11 => vec![self.visibility.view],
             _ => vec![output],
         }
     }
