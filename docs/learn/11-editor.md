@@ -223,7 +223,9 @@ While playing:
   Stop never tries to undo something that happened in the discarded world;
 - click the view to control the player (the mouse is captured; Esc releases it);
 - MCP `pause` / `step` / `play` control the simulation. `play` while editing enters play
-  mode.
+  mode, `stop` leaves it (the same code path as the Stop button; `status` reports
+  `is_playing`). `stop` is a `RemoteHost` hook with an "unsupported" default, so the game
+  client, which has no edit world to go back to, simply refuses it.
 
 ## 7. Files
 

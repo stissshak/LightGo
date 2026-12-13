@@ -235,6 +235,13 @@ fn play_pause_step_screenshot_and_logs() {
     };
     assert_eq!(e.kind, "not_paused");
 
+    // Stop: the demo has no play mode, so it pauses (the editor leaves play mode).
+    let r = c.call("stop", json!({}), T).unwrap();
+    assert_eq!(r["stopped"], true, "{r}");
+    let s = c.call("status", json!({}), T).unwrap();
+    assert_eq!(s["paused"], true, "{s}");
+    c.call("play", json!({}), T).unwrap();
+
     // Screenshot: answered a frame later, valid PNG.
     let shot = c.call("screenshot", json!({}), T).unwrap();
     assert_eq!(shot["mime"], "image/png");
@@ -607,4 +614,36 @@ fn pump_with_history_shares_one_undo_stack() {
     assert!(history.can_redo());
     // The events of remote commands reached the app: set y, undo y, undo x.
     assert_eq!(events.len(), 3, "{events:?}");
+}
+
+/// A host that does not implement `stop` answers `unsupported` (the trait default), and
+/// `stop` is a known method (no "unknown method" error).
+#[test]
+fn stop_is_unsupported_by_default() {
+    let mut config = RemoteConfig::new("no_hooks");
+    config.port = 0;
+    let mut endpoint = RemoteEndpoint::start(config).unwrap();
+    let mut world = World::new();
+    let mut s = TcpStream::connect(endpoint.local_addr()).unwrap();
+    s.write_all(b"{\"id\": 9, \"method\": \"stop\"}\n").unwrap();
+    // Wait until the reader thread has queued it, then pump once.
+    let mut handled = 0;
+    for _ in 0..200 {
+        handled = endpoint.pump(&mut world, &mut NoHooks);
+        if handled > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(handled, 1);
+    s.set_read_timeout(Some(T)).unwrap();
+    let mut line = String::new();
+    BufReader::new(&s).read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], 9);
+    assert_eq!(reply["error"]["kind"], "unsupported", "{reply}");
+    assert!(
+        reply["error"]["message"].as_str().unwrap().contains("stop"),
+        "{reply}"
+    );
 }

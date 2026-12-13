@@ -315,6 +315,9 @@ impl Editor {
             match req {
                 SimRequest::StartPlay if !playing => self.toggle_play(window),
                 SimRequest::StartPlay => {}
+                // Same as pressing Stop (also releases a captured mouse).
+                SimRequest::Stop if playing => self.toggle_play(window),
+                SimRequest::Stop => {}
                 SimRequest::Resume | SimRequest::Pause | SimRequest::Step(_) => {
                     if let Some(p) = self.doc.as_mut().and_then(Doc::play_mut) {
                         match req {
@@ -326,7 +329,7 @@ impl Editor {
                             SimRequest::Step(n) => {
                                 p.pending_steps = p.pending_steps.saturating_add(n)
                             }
-                            SimRequest::StartPlay => {}
+                            SimRequest::StartPlay | SimRequest::Stop => {}
                         }
                     }
                 }

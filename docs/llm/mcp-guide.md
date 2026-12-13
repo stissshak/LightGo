@@ -22,9 +22,15 @@ default value, plus the mesh names). Read this once before building or fixing a 
   `redo` re-applies. In a live app the history is shared with everyone editing that app.
 - **Two modes** (call `status` first; it tells you which):
   - **live**: connected to a running LightGo app (the game client started with `--remote`,
-    or the headless demo host). Edits appear in the game immediately; `screenshot`,
-    `get_logs`, `pause`, `play`, `step` work. In an **online** client (connected to a
-    server) the world is **read-only**: queries, screenshots, status and logs only.
+    the editor, or the headless demo host). Edits appear in the app immediately;
+    `screenshot`, `get_logs`, `pause`, `play`, `step` work. In an **online** client
+    (connected to a server) the world is **read-only**: queries, screenshots, status and
+    logs only.
+  - **the editor** (`cargo run -p editor`, live by default) has a play mode: `play` enters
+    it (the game runs in a *copy* of the scene), `pause` / `step` control it, and `stop`
+    leaves it, like the Stop button: the scene is back to how it was before `play` and
+    edits made while playing are gone. `status` says `"is_playing"`. A human edits the
+    same scene with the same undo history.
   - **offline**: no app; the tools edit an in-memory world that starts **empty** (not the
     test level). Build, then `save_scene` to a file. App tools answer `no_live_app`.
 - **Value shapes:** vectors are `[x, y, z]` (or `{"x":..,"y":..,"z":..}`), colors

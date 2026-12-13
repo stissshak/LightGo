@@ -23,6 +23,7 @@ pub enum Action {
     Play,
     Pause,
     Step,
+    Stop,
     ExecuteCommand,
 }
 
@@ -330,7 +331,10 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "play",
             title: "Play",
-            description: "Resume the live app's simulation.".into(),
+            description: "Resume the live app's simulation. In the editor this enters play \
+                          mode (the game runs in a copy of the scene) or resumes a paused \
+                          play session; stop leaves it."
+                .into(),
             input_schema: object(json!({}), &[]),
             read_only: false,
             action: Action::Play,
@@ -357,6 +361,20 @@ pub fn tools() -> Vec<Tool> {
             ),
             read_only: false,
             action: Action::Step,
+        },
+        Tool {
+            name: "stop",
+            title: "Stop play mode",
+            description: "Leave play mode in the live app, like the editor's Stop button: the \
+                          play copy is dropped and the scene is back to exactly how it was \
+                          before play (edits made while playing are discarded; the edit \
+                          undo history comes back). Calling it while already editing is \
+                          fine. Apps without a play mode answer unsupported (the game \
+                          client) or just pause (the headless demo host)."
+                .into(),
+            input_schema: object(json!({}), &[]),
+            read_only: false,
+            action: Action::Stop,
         },
         Tool {
             name: "execute_command",
