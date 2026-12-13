@@ -430,6 +430,28 @@ mod tests {
             r.set_path(&mut world, "primary", Value::from("PathTraced"))
                 .is_err()
         );
+        // Ray traced reflections (docs/learn/19): off by default, cutoff range enforced,
+        // and the Reflections debug view is reachable by name.
+        assert!(!RenderSettings::default().reflections);
+        assert_eq!(RenderSettings::default().reflection_cutoff, DEFAULT_REFLECTION_CUTOFF);
+        r.set_path(&mut world, "reflections", Value::Bool(true))
+            .unwrap();
+        r.set_path(&mut world, "reflection_cutoff", Value::Float(0.4))
+            .unwrap();
+        r.set_path(&mut world, "debug_view", Value::from("Reflections"))
+            .unwrap();
+        let s = *world.resource::<RenderSettings>().unwrap();
+        assert!(s.reflections && s.reflection_cutoff == 0.4);
+        assert_eq!(s.debug_view, DebugView::Reflections);
+        assert_eq!(DebugView::from_name("reflections"), Some(DebugView::Reflections));
+        assert!(
+            r.set_path(&mut world, "reflection_cutoff", Value::Float(1.5))
+                .is_err()
+        );
+        assert!(
+            r.set_path(&mut world, "reflection_cutoff", Value::Float(0.0))
+                .is_err()
+        );
         let built: RenderSettings = lg_reflect::from_json(r#"{"primary": "RayTraced"}"#).unwrap();
         assert_eq!(built.primary, PrimaryVisibility::RayTraced);
         // Partial JSON fills the rest from Default.

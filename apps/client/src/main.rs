@@ -34,7 +34,8 @@
 //! - `LIGHTGO_SCREENSHOT=out.png` saves one frame as a PNG about one second after start
 //!   (`LIGHTGO_SCREENSHOT_DELAY_SECS=3` waits longer, e.g. for the denoiser to converge).
 //! - `LIGHTGO_DEBUG_VIEW=motion` starts with a renderer debug view: `final`, `noisy`,
-//!   `lighting`, `motion`, `history`, `variance`, `normals`, `depth`, `gradient` (the
+//!   `lighting`, `motion`, `history`, `variance`, `normals`, `depth`, `gradient`,
+//!   `reflections` (the
 //!   `RenderSettings` resource; tools can change it live with `set_resource`).
 //!   `LIGHTGO_DENOISE=0` starts with the denoiser off, `LIGHTGO_TEMPORAL_GRADIENTS=0`
 //!   without A-SVGF's temporal gradients; `LIGHTGO_SHADOW_SAMPLES=1`
@@ -43,7 +44,8 @@
 //!   (not saved): `LIGHTGO_QUALITY=competitive|balanced|performance` (a preset), then
 //!   `LIGHTGO_AA=off|fxaa|smaa|taa`, `LIGHTGO_RENDER_SCALE=0.67` (0.5..1),
 //!   `LIGHTGO_SHARPEN=0.5` (CAS, 0..1), `LIGHTGO_PRIMARY=raster|rt` (primary visibility:
-//!   the hybrid raster path or a primary ray, docs/learn/18). The saved choice lives in `client_settings.json`
+//!   the hybrid raster path or a primary ray, docs/learn/18), `LIGHTGO_REFLECTIONS=on|off`
+//!   or a roughness cutoff like `0.4` (ray traced reflections, docs/learn/19). The saved choice lives in `client_settings.json`
 //!   in the user config folder (`LIGHTGO_CLIENT_SETTINGS=file.json` moves it).
 //! - `LIGHTGO_WINDOW_SIZE=1920x1080` opens the window at that size (benchmarks).
 //! - `LIGHTGO_AUTO_STRAFE=1.5` (offline) holds strafe right/left, switching direction
