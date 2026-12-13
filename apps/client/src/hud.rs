@@ -181,7 +181,13 @@ pub fn build_overlay(hud: &HudState, size: (u32, u32)) -> Overlay {
     }
     kill_feed(&mut o, ui, margin, &hud.kill_feed);
     if hud.show_status {
-        let line = format!("{:.0} FPS | {}", hud.fps, hud.net_status);
+        // 0 = not measured yet (the first second).
+        let fps = if hud.fps > 0.0 {
+            format!("{:.0}", hud.fps)
+        } else {
+            "--".to_owned()
+        };
+        let line = format!("{fps} FPS | {}", hud.net_status);
         let pos = o.anchored(Anchor::TopLeft, text_size(&line, ui), Vec2::splat(8.0 * px));
         panel(&mut o, pos, text_size(&line, ui), px);
         o.text_shadowed(pos, &line, ui, Color::rgb(0.85, 0.85, 0.85));
