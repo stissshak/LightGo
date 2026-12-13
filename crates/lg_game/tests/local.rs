@@ -70,7 +70,11 @@ fn offline_player_picks_up_health_after_damage() {
     assert!(hurt, "the local player joined");
     let health = host.server().combat().fighter(0).unwrap().health;
     assert_eq!(health, 65, "40 + 25 from the pack");
-    assert_eq!(own.hud().health, 65, "the HUD data shows the server's health");
+    assert_eq!(
+        own.hud().health,
+        65,
+        "the HUD data shows the server's health"
+    );
     assert!(seen_gone && seen_back, "the pack was taken and respawned");
 }
 

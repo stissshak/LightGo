@@ -278,8 +278,7 @@ impl App for Client {
         if !simple_offline {
             self.effect_meshes = Some(EffectMeshes::new(&mut renderer)?);
         }
-        if let (true, Some(count), Some(meshes)) = (simple_offline, bot_count, self.player_meshes)
-        {
+        if let (true, Some(count), Some(meshes)) = (simple_offline, bot_count, self.player_meshes) {
             // Render-only walkers: the simple simulation has no other players.
             self.bots = Some(Bots::new(meshes, count));
         }
