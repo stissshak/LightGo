@@ -37,36 +37,60 @@ Not pushed. Delete this file before merging.
   `target/screenshots/denoise/` (default_final/noisy, lights_raw_1spp, lights_denoised_1spp,
   lights_raw_4spp): denoised 1 spp looks clean.
 
+## Status (latest, commit after 8af9a3f)
+
+Gate: `cargo build` OK, `cargo test --workspace` all pass, `cargo clippy --all-targets
+-- -D warnings` clean, `cargo fmt --check` clean, `RUSTDOCFLAGS="-D warnings" cargo doc
+--no-deps --workspace` clean (all checked after the perf commit; the last two commits only
+touched docs/scenes/defaults/editor play.rs and were built + tested).
+Validation: client (lights_demo, auto strafe, resize) and editor (with and without
+`LIGHTGO_EDITOR_PLAY=1`, resize) are clean under both normal and
+`VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` (debug builds, 0 VUID/SYNC lines).
+
+À-trous optimization: DONE and committed (55de1ea). Changes: kernel 5x5 B3 -> 3x3
+`[1 2 1]/4`, default iterations 4 -> 5 (63 px footprint); depth slope computed once in
+the temporal pass and stored in `gb_motion.w` (variance + à-trous read it); variance
+3x3 blur only in iteration 0; reciprocals hoisted out of the tap loop; normal weight
+`^64` by squaring. CPU copies/tests in `denoise/math.rs` updated. Builds, tests pass.
+
+Perf (release, 1280x720, mailbox, RTX 4060 Laptop, averaged ~6 s, GPU ms):
+
+| scene | trace | temporal | variance | atrous | composite | total |
+|---|---|---|---|---|---|---|
+| default, raw | 0.64 | - | - | - | 0.06 | 0.69 |
+| default, denoised | 0.64 | 0.20 | 0.05 | 0.65 | 0.07 | 1.61 |
+| lights_demo 1 spp raw | 0.67 | - | - | - | 0.04 | 0.72 |
+| lights_demo 1 spp denoised | 0.94 | 0.34* | 0.04 | 0.62 | 0.07 | 2.01 |
+| lights_demo 2 spp denoised | 1.21 | 0.19 | 0.04 | 0.63 | 0.07 | 2.15 |
+| lights_demo 4 spp raw | 1.10 | - | - | - | 0.04 | 1.14 |
+| lights_demo 4 spp denoised | 1.45 | 0.19 | 0.04 | 0.63 | 0.07 | 2.39 |
+| pbr_demo raw | 0.61 | - | - | - | 0.05 | 0.66 |
+| pbr_demo denoised | 0.62 | 0.20 | 0.05 | 0.64 | 0.07 | 1.58 |
+
+Denoiser ≈ 0.9-1.0 ms (before the optimization: à-trous alone 1.3-1.5 ms). (*) the
+trace/temporal split at 1 spp is unreliable (timestamp boundary); trace+temporal sums:
+1.30 / 1.40 / 1.67 ms at 1 / 2 / 4 spp. Run-to-run noise ±0.2 ms on trace.
+`shadow_samples` default is now 2 (engine + lg_render + both demo scenes), committed.
+
+Screenshots (`target/screenshots/denoise/`, not in git): default_final/noisy,
+lights_raw_1spp, lights_denoised_1spp, lights_raw_4spp, lights_crop_raw1_denoised1_raw4
+(3 crops stacked, 2x: denoised 1 spp is cleaner than raw 4 spp, textures sharp),
+strafe_final/noisy/motion/history/variance (mid-strafe, lights_demo 1 spp; history view
+shows short history only at disocclusions; no visible smearing in the final view).
+pbr_demo needs `assets/external` (here: symlinks to the main repo's folders, git-ignored).
+
 ## Left (checklist)
 
-- [ ] Perf: à-trous was 1.3-1.5 ms at 720p (4 iterations); target whole denoiser <= 1.0 ms.
-      In progress (uncommitted if lost): hoisted reciprocals + `normal_weight_64` by squaring
-      in `denoise_atrous.comp` (removing normal pow/decode alone saved 0.3 ms). Next ideas:
-      precompute depth slope once (temporal pass -> `gb_motion.w`) instead of 4 loads per
-      pass; drop the 3x3 specular neighborhood in temporal if needed; pack guide data; as last
-      resort 3x3 kernel or default 3 iterations. Measure with `/tmp/lgperf/perf.sh` idea:
-      `LIGHTGO_PRESENT_MODE=mailbox timeout -s INT 5 ./target/release/client`, read the 2nd
-      `GPU ms` line (vsync lets clocks drop and inflates numbers).
-- [ ] If CPU math changes (depth exponent now `|dz| / (offset * max(phi*slope, 1e-6 z))`),
-      update `depth_exponent` in `denoise/math.rs` + `denoise_common.glsl` to match.
-- [ ] Update registered-resource lists in tests: `crates/lg_command/src/tests.rs` (~line
-      801, expects `["Environment", "MoveConfig"]`, now also `RenderSettings`), MCP tests /
-      catalog / `docs/llm/mcp-guide.md` if they list resources. Run full `cargo test`.
-- [ ] Gate: `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`,
-      `cargo fmt --check`, `cargo doc --no-deps --workspace` (check intra-doc links in new docs).
-- [ ] Validation: client + editor, normal and `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true`,
-      with resize and editor play/stop (`LIGHTGO_EDITOR_PLAY=1`, smoke test).
-- [ ] Screenshots: crops raw 1 / denoised 1 / raw 4 spp; mid-strafe (`LIGHTGO_AUTO_STRAFE=1.5
-      LIGHTGO_SCREENSHOT_DELAY_SECS=2.2`); debug views motion + history (also mid-strafe);
-      pbr_demo (needs `scripts/fetch_sample_assets.sh` or copy `assets/external` from main repo).
-- [ ] Perf table: default level, lights_demo 1 and 4 spp, pbr_demo; decide
-      `shadow_samples` default (engine `Environment` + `lg_render::DEFAULT_SHADOW_SAMPLES`;
-      tests assert 4 in `lights.rs` and maybe MCP/docs).
-- [ ] Docs: `docs/learn/14-denoising.md` (noise, demodulation, reprojection, validation,
-      disocclusion, variance, à-trous, edge-stopping, ghosting vs noise, why TAA later);
-      update AGENTS.md (`GpuInstanceData` 112 B, new env vars, shaders), README/llms.txt,
-      `docs/learn/05`/`12` notes, client/editor top-of-file env lists (client done).
-- [ ] Final commit (message ends with the Co-Authored-By line). Do not push.
+- [ ] `docs/learn/14-denoising.md` (not started; client main.rs and AGENTS.md already link
+      it): why RT is noisy, demodulating albedo, reprojection + motion vectors, history
+      validation (depth/normal/id), disocclusion, variance estimation, à-trous (3x3 choice +
+      numbers above), edge-stopping, ghosting vs noise, specular temporal-only rationale,
+      why TAA later, limitations. Use the table and screenshots above.
+- [ ] Optionally README / llms.txt mention of the denoiser and `LIGHTGO_DEBUG_VIEW`.
+- [ ] Re-run the full gate once more, delete this file, final commit (message ends with
+      `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`). Do not push.
+- [ ] Report to the lead: design, perf table, screenshots + honest ghosting assessment,
+      limitations, M7b recommendations.
 
 ## Gotchas
 
