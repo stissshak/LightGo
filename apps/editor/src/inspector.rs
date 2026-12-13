@@ -192,7 +192,8 @@ fn quat_of(value: &Value) -> Option<Quat> {
 pub fn display_ypr(cached: Option<([f32; 3], Quat)>, current: Quat) -> [f32; 3] {
     match cached {
         Some((ypr, q)) if q == current => ypr,
-        _ => rotation::quat_to_yaw_pitch_roll_deg(current),
+        // `+ 0.0` turns -0.0 into 0.0 (IEEE: -0 + +0 = +0), so the UI never shows "-0.0°".
+        _ => rotation::quat_to_yaw_pitch_roll_deg(current).map(|a| a + 0.0),
     }
 }
 
@@ -366,12 +367,15 @@ pub fn inspector_ui(
     actions
 }
 
-fn first_sentence(docs: &str) -> &str {
+/// The first sentence of a doc comment, without Markdown emphasis/code markers (egui
+/// labels show plain text).
+fn first_sentence(docs: &str) -> String {
     let line = docs.lines().next().unwrap_or("");
-    match line.find(". ") {
+    let sentence = match line.find(". ") {
         Some(i) => &line[..=i],
         None => line,
-    }
+    };
+    sentence.replace("**", "").replace('`', "")
 }
 
 /// A struct's fields, one row (or section) each. Returns the changed path, if any.

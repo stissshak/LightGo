@@ -119,7 +119,7 @@ impl FlyCamera {
     /// Move back from `target` so a thing of radius `radius` fills the view, keeping the
     /// viewing direction ("frame selected", the F key).
     pub fn focus(&mut self, target: Vec3, radius: f32) {
-        let distance = (radius.max(0.25) / (self.fov_y * 0.5).tan()) * 1.6;
+        let distance = (radius.max(0.25) / (self.fov_y * 0.5).tan()) * 2.6;
         self.position = target - self.forward() * distance;
     }
 

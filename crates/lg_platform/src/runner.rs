@@ -177,6 +177,10 @@ impl<A: App> ApplicationHandler for Runner<A> {
             WindowEvent::RedrawRequested => {
                 let result = app.frame(window, &self.input);
                 self.input.end_frame();
+                if let Some((width, height)) = window.take_pending_resize() {
+                    log::debug!("window resized to {width}x{height} (applied on request)");
+                    app.resized(width, height);
+                }
                 match result {
                     Ok(AppControl::Continue) => {}
                     Ok(AppControl::Exit) => event_loop.exit(),
