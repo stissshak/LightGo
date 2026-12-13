@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 use crate::endpoint::{RemoteEndpoint, RemoteHost, Responder};
 use crate::protocol::RemoteError;
 
-/// Marks the entity moved by [`orbit_system`].
+/// Marks the entity moved by `orbit_system` (the demo host's only system).
 #[derive(Debug, Clone, Copy)]
 pub struct Orbiter;
 

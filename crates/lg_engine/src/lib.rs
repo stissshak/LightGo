@@ -21,6 +21,25 @@
 //!
 //! This crate must never depend on `lg_render` or `lg_platform`: the dedicated server is
 //! headless and links it too. See `docs/learn/04-game-loop-and-movement.md`.
+//!
+//! A headless app with one player standing on a floor, run for one second of game time:
+//!
+//! ```
+//! use std::time::Duration;
+//! use lg_engine::{AabbWorld, App, MoveConfig, MovementPlugin, SharedCollision, spawn_player};
+//! use lg_math::Vec3;
+//!
+//! let mut app = App::new(64);
+//! app.add_plugin(MovementPlugin) // player movement in FixedUpdate, default MoveConfig
+//!     .insert_resource(SharedCollision::new(AabbWorld::with_ground(0.0)));
+//! let player = spawn_player(app.world_mut(), 1, Vec3::new(0.0, 2.0, 0.0), &MoveConfig::default());
+//! for _ in 0..64 {
+//!     app.update(Duration::from_secs(1) / 64); // one frame = one tick here
+//! }
+//! // It fell 2 m and now stands on the ground (feet hover 1 cm above it).
+//! let state = app.world().get::<lg_engine::MoveState>(player).unwrap();
+//! assert!(state.on_ground && (state.position.y - 0.01).abs() < 1e-4);
+//! ```
 
 pub mod app;
 pub mod combat;

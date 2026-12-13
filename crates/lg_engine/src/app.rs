@@ -9,7 +9,7 @@
 //!    copy `Transform -> PreviousTransform` so rendering can blend the last two ticks.
 //! 3. **alpha**: how far we are between the last tick and the next one (`0..1`).
 //! 4. **Update**: per-frame work that is *not* simulation (UI, debug, audio later).
-//! 5. **Extract**: build a plain-data [`RenderSnapshot`](crate::RenderSnapshot) by
+//! 5. **Extract**: build a plain-data [`RenderSnapshot`] by
 //!    interpolating with alpha. The renderer only ever sees that snapshot.
 //!
 //! Why split simulation from frames? The server and every client must compute *exactly the

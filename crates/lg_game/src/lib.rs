@@ -24,6 +24,23 @@
 //! Dependency rule: this crate never depends on `lg_render`/`lg_platform` (the server is
 //! headless). `lg_engine` can't host the level conversion either, because it must not
 //! depend on `lg_assets`; this crate sits above both.
+//!
+//! Spawn points, for example, are a shared rule: free spots on a ring around the origin,
+//! facing the center.
+//!
+//! ```
+//! use lg_engine::{Aabb, AabbWorld, MoveConfig};
+//! use lg_math::Vec3;
+//!
+//! // A 40 x 40 m floor whose top is at y = 0.
+//! let level = AabbWorld::from_aabbs([Aabb::new(
+//!     Vec3::new(-20.0, -0.5, -20.0),
+//!     Vec3::new(20.0, 0.0, 20.0),
+//! )]);
+//! let (feet, _yaw) = lg_game::spawn_point(0, &level, &MoveConfig::default());
+//! assert_eq!(feet.y, 0.0);
+//! assert!((feet.length() - 3.0).abs() < 1e-4, "3 m from the origin");
+//! ```
 
 pub mod bot;
 pub mod client;

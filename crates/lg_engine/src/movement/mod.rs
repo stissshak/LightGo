@@ -28,7 +28,7 @@
 //! axis-aligned box whose *bottom center* is [`MoveState::position`] (the feet).
 //!
 //! Determinism: this module only uses IEEE-754 `+ - * / sqrt` (correctly rounded, so
-//! bit-exact on every machine) and trig from [`sim_math`](crate::sim_math), which wraps the
+//! bit-exact on every machine) and trig from [`sim_math`], which wraps the
 //! pure-Rust `libm` crate instead of the platform's C math library. `std` trig, `powf`,
 //! `mul_add`, and glam helpers that call trig internally (`Quat::from_rotation_y`, ...) are
 //! forbidden here by `crates/lg_engine/clippy.toml`. See the "Determinism rules" section of

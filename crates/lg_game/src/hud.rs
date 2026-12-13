@@ -19,7 +19,7 @@ pub struct HitMarker {
     pub age_secs: f32,
 }
 
-/// One kill feed line: "killer [weapon] victim".
+/// One kill feed line: "killer \[weapon\] victim".
 #[derive(Debug, Clone, PartialEq)]
 pub struct KillFeedEntry {
     pub killer: u32,

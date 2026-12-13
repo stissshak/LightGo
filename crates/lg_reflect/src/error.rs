@@ -29,7 +29,7 @@ impl ReflectError {
         }
     }
 
-    /// "Expected X, found <what the value is>".
+    /// "Expected X, found `<what the value is>`".
     #[must_use]
     pub fn type_mismatch(expected: &str, found: &Value) -> Self {
         Self::new(format!("expected {expected}, found {}", found.describe()))
