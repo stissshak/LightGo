@@ -262,6 +262,10 @@ for _ in 0..client.advance(frame_dt):
 draw self at client.own_render_position(), others from client.remote_players()
 ```
 
+(The real client, `lg_game::NetSession`, lets the frame's time pass on the clock *before*
+applying that frame's snapshots, and asks "how many ticks now?" afterwards. Why that
+matters once frames are uneven is in `06c-playing-online.md`.)
+
 Server, each tick:
 
 ```text

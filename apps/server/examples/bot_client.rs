@@ -15,8 +15,8 @@
 //! 3 = too many prediction corrections (more than [`max_corrections`]).
 //!
 //! Options (env in parentheses): `--connect ADDR` (`LIGHTGO_CONNECT`, default
-//! 127.0.0.1:27015), `--secs N` play time (default 10), `--script demo|circle` (default
-//! demo), `--fps N` frames per second (default 120: deliberately not 64, like a real
+//! 127.0.0.1:27015), `--secs N` play time (default 10), `--script demo|circle|idle`
+//! (default demo), `--fps N` frames per second (default 120: deliberately not 64, like a real
 //! client), `LIGHTGO_NETSIM`, `LIGHTGO_LEVEL` (must match the server's).
 
 use std::net::SocketAddr;
@@ -43,6 +43,8 @@ enum Script {
     /// Walk forward while turning left: a ~1.5 m circle, hopping now and then. Stays near
     /// the spawn point, so it is in view of the other players (good for screenshots).
     Circle,
+    /// Stand still at the spawn point (a static target for checking how players look).
+    Idle,
 }
 
 struct Options {
@@ -212,6 +214,7 @@ fn bot_input(script: Script, rel: Tick, tick: Tick) -> PlayerInput {
             jump: rel.0 % 96 < 2,
             ..PlayerInput::default()
         },
+        Script::Idle => PlayerInput::default(),
     };
     // The script's own tick numbers are relative; the network needs the real tick.
     PlayerInput { tick, ..input }.quantized()
@@ -238,7 +241,8 @@ fn parse_args() -> Result<Options> {
                 opts.script = match value()?.as_str() {
                     "demo" => Script::Demo,
                     "circle" => Script::Circle,
-                    other => bail!("unknown script '{other}' (demo, circle)"),
+                    "idle" => Script::Idle,
+                    other => bail!("unknown script '{other}' (demo, circle, idle)"),
                 }
             }
             other => bail!("unknown argument '{other}'"),

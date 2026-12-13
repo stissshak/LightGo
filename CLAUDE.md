@@ -17,7 +17,10 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
 - `crates/lg_engine`: `App` + stages/plugins, input mapping, deterministic movement (libm
   only: see `clippy.toml` in that crate), player ECS glue. Never depends on render/platform.
 - `crates/lg_render`: Vulkan backend + render modes.
+- `crates/lg_game`: rules shared by client and server (level collision, spawns) + the
+  `GameServer` tick and `NetSession` client frame. Headless.
 - `apps/client`: game client binary (`game.rs` = local simulation, `main.rs` = window glue).
+- `apps/server`: headless dedicated server binary (+ `examples/bot_client.rs` test bot).
 - `apps/levelgen`: writes `assets/levels/test_level.glb` (box-only test level).
 - `shaders/`: GLSL, compiled to SPIR-V with `glslc` (from shaderc).
 
