@@ -35,6 +35,9 @@ pub struct InterpState {
     pub pitch: f32,
     pub crouched: bool,
     pub on_ground: bool,
+    /// Dead players are drawn lying down; not blended (the nearer sample wins).
+    pub alive: bool,
+    pub weapon: u8,
 }
 
 impl From<&RemotePlayer> for InterpState {
@@ -45,6 +48,8 @@ impl From<&RemotePlayer> for InterpState {
             pitch: p.pitch_rad(),
             crouched: p.crouched,
             on_ground: p.on_ground,
+            alive: p.alive,
+            weapon: p.weapon,
         }
     }
 }
@@ -175,6 +180,8 @@ impl InterpolationBuffer {
             pitch: a.pitch + (b.pitch - a.pitch) * alpha,
             crouched: near.crouched,
             on_ground: near.on_ground,
+            alive: near.alive,
+            weapon: near.weapon,
         }
     }
 }

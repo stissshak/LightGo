@@ -27,6 +27,15 @@
 //! delta against the newest acknowledged one. Only acked snapshots can be baselines: the
 //! client must already have the baseline to decode a delta, and a lost packet is exactly
 //! a snapshot it doesn't have.
+//!
+//! # Game state that isn't movement
+//!
+//! This layer moves players; the *game rules* (weapons, damage, deaths) live in `lg_game`,
+//! which hands the results in before snapshots are built: [`ServerReplication::set_combat`]
+//! (per player), [`ServerReplication::set_projectiles`] (world) and
+//! [`ServerReplication::push_event`] (per client). It also tells us when a player must not
+//! act ([`ServerReplication::set_frozen`]: dead) and reads which input was applied
+//! ([`ServerReplication::applied_input`]) to fire weapons.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -35,7 +44,10 @@ use lg_engine::{CollisionWorld, MoveConfig, MoveState, PlayerInput, step};
 use lg_math::Vec3;
 
 use super::DecodeError;
-use super::messages::{InputMessage, RemotePlayer, Snapshot};
+use super::messages::{
+    GameEvent, InputMessage, MAX_SNAPSHOT_EVENTS, OwnCombat, ProjectileState, PublicCombat,
+    RemotePlayer, Snapshot,
+};
 
 /// Identifies a connected client (and its player). Assigned by the transport/integration.
 pub type ClientId = u32;
@@ -84,6 +96,8 @@ pub struct ClientStats {
     /// Snapshots sent without a baseline (first ones, or after a long loss streak).
     pub full_snapshots_sent: u64,
     pub snapshot_bytes: u64,
+    /// Largest snapshot payload sent so far (bytes).
+    pub max_snapshot_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -104,6 +118,14 @@ struct ClientSlot {
     /// Newest snapshot tick the client says it has received (for lag compensation).
     view_tick: Option<Tick>,
     stats: ClientStats,
+    /// Dead (or otherwise not allowed to act): inputs lose everything but mouse look.
+    frozen: bool,
+    /// The input actually simulated on the last tick (after freezing).
+    applied: PlayerInput,
+    own_combat: Option<OwnCombat>,
+    public: PublicCombat,
+    /// Events not yet known to be received (see `GameEvent`), oldest first.
+    events: VecDeque<GameEvent>,
 }
 
 /// The server half of replication. Owns each player's authoritative [`MoveState`].
@@ -114,9 +136,13 @@ pub struct ServerReplication {
     tick: Tick,
     // BTreeMap, not HashMap: iteration order is by id, so snapshots are reproducible.
     clients: BTreeMap<ClientId, ClientSlot>,
+    projectiles: Vec<ProjectileState>,
 }
 
 const MISSED_LOG: usize = 64;
+/// Events older than this (ticks) are dropped even if never acked: 2 s. A client that
+/// hasn't acked anything for that long is about to time out anyway.
+const MAX_EVENT_AGE: u32 = 128;
 
 impl ServerReplication {
     #[must_use]
@@ -133,6 +159,7 @@ impl ServerReplication {
             move_cfg,
             tick: Tick(0),
             clients: BTreeMap::new(),
+            projectiles: Vec::new(),
         }
     }
 
@@ -165,8 +192,58 @@ impl ServerReplication {
                 acked: None,
                 view_tick: None,
                 stats: ClientStats::default(),
+                frozen: false,
+                applied: PlayerInput::default(),
+                own_combat: None,
+                public: PublicCombat::default(),
+                events: VecDeque::new(),
             },
         );
+    }
+
+    /// Freeze or unfreeze a player: a frozen player's inputs are reduced to mouse look
+    /// ([`PlayerInput::without_actions`]) before simulating (dead players can look around,
+    /// not move or shoot). The client applies the same rule while it knows it is dead, so
+    /// its prediction keeps matching.
+    pub fn set_frozen(&mut self, id: ClientId, frozen: bool) {
+        if let Some(c) = self.clients.get_mut(&id) {
+            c.frozen = frozen;
+        }
+    }
+
+    /// The input simulated for player `id` on the last tick (after freezing). Weapons fire
+    /// from this, so movement and shooting always use the very same input.
+    #[must_use]
+    pub fn applied_input(&self, id: ClientId) -> Option<&PlayerInput> {
+        self.clients.get(&id).map(|c| &c.applied)
+    }
+
+    /// Set the combat state sent in snapshots: `own` to the player itself, `public` to
+    /// everyone else.
+    pub fn set_combat(&mut self, id: ClientId, own: OwnCombat, public: PublicCombat) {
+        if let Some(c) = self.clients.get_mut(&id) {
+            c.own_combat = Some(own);
+            c.public = public;
+        }
+    }
+
+    /// The live projectiles, sent to everyone (sorted by id here).
+    pub fn set_projectiles(&mut self, mut projectiles: Vec<ProjectileState>) {
+        projectiles.sort_unstable_by_key(|p| p.id);
+        projectiles.dedup_by_key(|p| p.id);
+        self.projectiles = projectiles;
+    }
+
+    /// Queue an event for client `id`. It is repeated in every snapshot until the client
+    /// acks one that contained it (see `GameEvent`).
+    pub fn push_event(&mut self, id: ClientId, event: GameEvent) {
+        if let Some(c) = self.clients.get_mut(&id) {
+            c.events.push_back(event);
+            // Bounded: the snapshot carries at most MAX_SNAPSHOT_EVENTS anyway.
+            while c.events.len() > 2 * MAX_SNAPSHOT_EVENTS {
+                c.events.pop_front();
+            }
+        }
     }
 
     /// Remove a client; its player disappears from everyone's next snapshot.
@@ -279,9 +356,25 @@ impl ServerReplication {
                     ..c.last_input
                 }
             };
-            c.state = step(&c.state, &input, &self.move_cfg, world, self.dt);
+            // Repeat the *raw* input next time (a player who is unfrozen mid-hold keeps
+            // running), but simulate the filtered one.
             c.last_input = input;
+            let input = if c.frozen {
+                input.without_actions()
+            } else {
+                input
+            };
+            c.state = step(&c.state, &input, &self.move_cfg, world, self.dt);
+            c.applied = input;
             c.last_applied = t;
+            // Forget events that are too old to matter.
+            while c
+                .events
+                .front()
+                .is_some_and(|e| t.0.saturating_sub(e.tick.0) > MAX_EVENT_AGE)
+            {
+                c.events.pop_front();
+            }
         }
         t
     }
@@ -300,7 +393,15 @@ impl ServerReplication {
             .clients
             .iter()
             .filter(|(other, _)| **other != id)
-            .map(|(&other, oc)| RemotePlayer::from_state(other, &oc.state))
+            .map(|(&other, oc)| RemotePlayer::from_state(other, &oc.state).with_combat(oc.public))
+            .collect();
+        // Events the client may not have yet: everything newer than the snapshot it last
+        // acked (it has seen every event up to that one; see `GameEvent`).
+        let events = c
+            .events
+            .iter()
+            .filter(|e| c.acked.is_none_or(|a| e.tick > a))
+            .copied()
             .collect();
         Some(Snapshot {
             tick: self.tick,
@@ -311,6 +412,9 @@ impl ServerReplication {
                 .map(|n| (i64::from(n.0) - i64::from(self.tick.0)).clamp(-128, 127) as i8),
             own: Some(c.state),
             players,
+            own_combat: c.own_combat,
+            projectiles: self.projectiles.clone(),
+            events,
         })
     }
 
@@ -326,6 +430,7 @@ impl ServerReplication {
         let is_full = super::Snapshot::peek_header(&bytes).is_ok_and(|(_, b)| b.is_none());
         c.stats.snapshots_sent += 1;
         c.stats.snapshot_bytes += bytes.len() as u64;
+        c.stats.max_snapshot_bytes = c.stats.max_snapshot_bytes.max(bytes.len() as u64);
         if is_full {
             c.stats.full_snapshots_sent += 1;
         }
@@ -356,6 +461,10 @@ impl ServerReplication {
         }
         if c.sent.iter().any(|s| s.tick == tick) {
             c.acked = Some(tick);
+            // Every event up to that snapshot has arrived: stop repeating them.
+            while c.events.front().is_some_and(|e| e.tick <= tick) {
+                c.events.pop_front();
+            }
         }
     }
 }
@@ -437,5 +546,70 @@ mod tests {
         let (_, b3) = s.build_snapshot(1).unwrap();
         assert_eq!(Snapshot::peek_header(&b3).unwrap().1, Some(t1));
         assert!(b3.len() < b1.len());
+    }
+
+    #[test]
+    fn frozen_players_only_look() {
+        let world = AabbWorld::with_ground(0.0);
+        let mut s = ServerReplication::new(ServerConfig::default(), MoveConfig::default());
+        s.connect(1, Vec3::ZERO);
+        s.set_frozen(1, true);
+        let inputs: Vec<_> = (1..=10)
+            .map(|t| PlayerInput {
+                look_delta: Vec2::new(0.01, 0.0),
+                buttons: lg_engine::Buttons::FIRE,
+                ..fwd(t)
+            })
+            .collect();
+        s.receive_input(1, &InputMessage::new(&inputs, None).encode())
+            .unwrap();
+        for _ in 0..10 {
+            s.tick(&world);
+        }
+        let st = s.state(1).unwrap();
+        assert!(st.position.x.abs() < 1e-6 && st.position.z.abs() < 1e-6);
+        assert!(st.yaw > 0.09, "looking around still works");
+        assert_eq!(
+            s.applied_input(1).unwrap().buttons,
+            lg_engine::Buttons::NONE
+        );
+        s.set_frozen(1, false);
+        send(&mut s, 1, 11..=11);
+        s.tick(&world);
+        assert!(s.state(1).unwrap().velocity.length() > 0.0);
+    }
+
+    #[test]
+    fn events_repeat_until_acked() {
+        use crate::replication::{GameEvent, GameEventKind};
+        let world = AabbWorld::with_ground(0.0);
+        let mut s = ServerReplication::new(ServerConfig::default(), MoveConfig::default());
+        s.connect(1, Vec3::ZERO);
+        let ev = |t: u32| GameEvent {
+            tick: Tick(t),
+            kind: GameEventKind::Hurt {
+                attacker: 2,
+                damage: 10,
+            },
+        };
+        let t1 = s.tick(&world);
+        s.push_event(1, ev(t1.0));
+        let (a, _) = s.build_snapshot(1).unwrap();
+        let t2 = s.tick(&world);
+        s.push_event(1, ev(t2.0));
+        assert_eq!(
+            s.snapshot_for(1).unwrap().events.len(),
+            2,
+            "first one not acked yet"
+        );
+        let (_, _) = s.build_snapshot(1).unwrap();
+        s.on_snapshot_acked(1, a);
+        s.tick(&world);
+        let events = s.snapshot_for(1).unwrap().events;
+        assert_eq!(
+            events,
+            vec![ev(t2.0)],
+            "the acked snapshot carried the first"
+        );
     }
 }

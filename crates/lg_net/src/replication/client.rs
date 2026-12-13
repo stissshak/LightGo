@@ -157,6 +157,20 @@ impl ClientReplication {
         self.newest
     }
 
+    /// A decoded snapshot still in the history (the game layer reads the combat state,
+    /// projectiles and events from it after [`ClientReplication::receive_snapshot`]).
+    #[must_use]
+    pub fn snapshot(&self, tick: Tick) -> Option<&Snapshot> {
+        let i = self.history.partition_point(|s| s.tick < tick);
+        self.history.get(i).filter(|s| s.tick == tick)
+    }
+
+    /// The newest decoded snapshot.
+    #[must_use]
+    pub fn newest_snapshot(&self) -> Option<&Snapshot> {
+        self.snapshot(self.newest?)
+    }
+
     /// Round-trip time from the transport.
     pub fn set_rtt(&mut self, rtt_secs: f32) {
         self.clock.set_rtt(rtt_secs);
