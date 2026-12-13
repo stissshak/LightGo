@@ -146,12 +146,23 @@ Extra glTF files for a scene go in its `mesh_libraries` (names `<stem>/<mesh>/<p
 **Denoiser** (`docs/learn/14-denoising.md`, `crates/lg_render/src/denoise/`): `rt_scene.comp`
 writes a G-buffer + split lighting (`shaders/gbuffer.glsl`, one descriptor set); four
 compute passes (`denoise_*.comp`) filter it. The binding table in `denoise/pass.rs`, the
-push constants (`DenoisePush` 64 B, trace push 212 B) and the CPU math copies in
+push constants (`DenoisePush` 64 B, trace push 224 B) and the CPU math copies in
 `denoise/math.rs` have tests that tie them to the shaders: change both together. Moving
 things need a stable `key` (`LevelInstance`/`DynamicInstance`) for motion vectors; a
 teleport/cut of the camera sets `FrameParams::reset_history`. Debug with
 `LIGHTGO_DEBUG_VIEW=motion|history|variance|noisy|...`; per-pass GPU ms are in the
 client's once-a-second log line.
+
+**Anti-aliasing / upscaling** (`docs/learn/15-anti-aliasing-and-upscaling.md`,
+`crates/lg_render/src/post/`): after the composite (tonemapped image at render
+resolution = output x `render_scale`): FXAA, SMAA (3 passes) or TAA/TAAU, then a bicubic
+upscale (non-TAA modes below scale 1), then CAS; the final image is blitted from GENERAL.
+`PostPush` (44 B), the bindings in `post_common.glsl` and the TAA constants have tests in
+`post/pass.rs` / `post/math.rs`. TAA jitters the primary rays; motion vectors stay
+*unjittered* (do not change that without reading section 3 of the doc). SMAA's lookup
+textures are third-party data (`crates/lg_render/data/smaa/README.md`, MIT). Player
+options live in `RenderSettings` (`aa`, `render_scale`, `sharpen`, `QualityPreset`); the
+client saves them (`apps/client/src/settings.rs`).
 
 **Add a shader:** put `name.<stage>` (`.comp`, `.vert`, `.frag`, `.rgen`, ...) in
 `shaders/`; `crates/lg_render/build.rs` compiles every stage file with `glslc

@@ -24,7 +24,7 @@ use anyhow::{Context, Result};
 use ash::vk;
 use lg_math::Vec2;
 
-use super::math::{MAX_RENDER_SCALE, jitter_offset};
+use super::math::jitter_offset;
 use super::{AntiAliasing, PostSettings, UpscaleImage, UpscaleInputs, Upscaler};
 use crate::denoise::pass::record_compute_barrier;
 use crate::gpu_timer::GpuTimer;
@@ -812,15 +812,11 @@ impl Upscaler for TemporalAa<'_> {
     }
 }
 
-/// The render size for this frame: the output size scaled by `settings.render_scale`.
-#[must_use]
+/// The render size for this frame: the output size scaled by `settings.render_scale`
+/// (`math::render_extent`).
 pub fn render_size(output: vk::Extent2D, settings: &PostSettings) -> vk::Extent2D {
-    let scale = if settings.render_scale >= MAX_RENDER_SCALE {
-        1.0
-    } else {
-        settings.render_scale
-    };
-    let (width, height) = super::math::render_extent((output.width, output.height), scale);
+    let (width, height) =
+        super::math::render_extent((output.width, output.height), settings.render_scale);
     vk::Extent2D { width, height }
 }
 

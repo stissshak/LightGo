@@ -43,7 +43,9 @@ use lg_assets::{MeshAsset, SceneAsset};
 use lg_math::{Mat4, Transform, Vec2, Vec4};
 use raw_window_handle::HasDisplayHandle;
 
-use crate::denoise::history::{FrameState, History, KeySpace, MotionTracker, affine_rows};
+use crate::denoise::history::{
+    FrameState, History, KeySpace, MotionTracker, ResetReason, affine_rows,
+};
 use crate::denoise::pass::{
     DEPTH_NORMAL_FORMAT, DenoiseImages, DenoisePush, Denoiser, FLAG_RESET, MOTION_FORMAT, PING,
     PONG, Pass, record_compute_barrier,
@@ -933,8 +935,15 @@ impl Renderer {
         let (reset, prev_view_proj) =
             self.history
                 .begin(&frame_state, view_proj, params.reset_history);
-        if let Some(reason) = reset {
-            log::debug!("History reset: {reason:?}");
+        match reset {
+            // Rare and meaningful (play/stop, focus, teleport): visible in the normal log
+            // (and the remote `logs`), so tools can verify a cut really reset history.
+            Some(reason @ (ResetReason::Requested | ResetReason::CameraCut)) => {
+                log::info!("History reset: {reason:?}");
+            }
+            // Resizes happen every frame while an editor panel is dragged: debug only.
+            Some(reason) => log::debug!("History reset: {reason:?}"),
+            None => {}
         }
         let parity = self.history.parity();
         // Frame N+1's passes read what frame N's wrote (histories), and overwrite images

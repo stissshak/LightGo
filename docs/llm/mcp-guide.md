@@ -302,7 +302,12 @@ The `RenderSettings` resource is a viewer setting (not saved in scenes): `denois
 passes), `temporal_alpha` (0.02..1: weight of the newest frame) and `debug_view`
 (`Final`, `Noisy`, `Lighting`, `MotionVectors`, `HistoryLength`, `Variance`, `Normals`,
 `Depth`). Use it to check lighting for noise: `set_resource` `debug_view` to `"Noisy"`,
-take a `screenshot`, set it back to `"Final"`.
+take a `screenshot`, set it back to `"Final"`. It also holds the player's graphics
+options: `aa` (`Off`, `Fxaa`, `Smaa`, `Taa`; default `Taa`), `render_scale` (0.5..1:
+fraction of the view traced, upscaled by the TAA or a bicubic filter) and `sharpen`
+(0..1, CAS sharpening). Example: `set_resource` `RenderSettings` with
+`{"aa": "Smaa", "render_scale": 1.0, "sharpen": 0}` (the "Competitive" preset). The game
+client saves these three when they change (its `client_settings.json`).
 
 ## 5. Troubleshooting
 

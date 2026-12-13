@@ -30,7 +30,11 @@ figures (the color follows the player id).
 
 Controls: click the window to capture the mouse, mouse to look, WASD to move, Space to
 jump, Ctrl or C to crouch, left mouse to fire, R to reload, 1 / 2 for the rifle / rocket
-launcher (online), F3 to toggle the FPS / network line. Escape releases the mouse; Escape
+launcher (online), F3 to toggle the FPS / network line. Graphics: F4 cycles the quality
+presets (Competitive: SMAA native; Balanced: TAA native; Performance: TAA upscaling from
+67% + sharpening), F5 the anti-aliasing (Off / FXAA / SMAA / TAA), F6 the render scale;
+the choice is saved in `client_settings.json` in your config folder
+(`docs/learn/15-anti-aliasing-and-upscaling.md`). Escape releases the mouse; Escape
 again quits.
 
 Simulate a bad network on one machine (on the client, the server, or both):
@@ -84,6 +88,12 @@ emissive, alpha mask), GGX shading, ray cone texture LOD, bindless textures
 `assets/external/` (licenses: `assets/external/LICENSES.md`), then
 `LIGHTGO_LEVEL=scenes/pbr_demo.json cargo run --release -p client`. The editor's Assets tab
 can "Import glTF…" while running.
+
+Image quality: the ray traced lighting is denoised (SVGF, `docs/learn/14-denoising.md`),
+then anti-aliased (FXAA, SMAA 1x or TAA), optionally rendered at a lower resolution and
+upscaled (TAAU or bicubic) and sharpened (CAS); `docs/learn/15-anti-aliasing-and-upscaling.md`.
+Editor: View > Anti-aliasing. Client: `LIGHTGO_AA=smaa LIGHTGO_RENDER_SCALE=0.67` for one
+run.
 
 ## LLM interface (MCP)
 

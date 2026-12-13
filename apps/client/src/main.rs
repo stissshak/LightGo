@@ -307,7 +307,7 @@ impl App for Client {
             self.hud.toggle_status();
         }
         // Graphics hotkeys: change the RenderSettings resource (saved below).
-        let graphics_keys: [(KeyCode, fn(&mut RenderSettings)); 3] = [
+        let graphics_keys: [(KeyCode, GraphicsChange); 3] = [
             (KeyCode::F4, settings::cycle_preset),
             (KeyCode::F5, settings::cycle_aa),
             (KeyCode::F6, settings::cycle_scale),
@@ -491,6 +491,9 @@ impl App for Client {
         Ok(AppControl::Continue)
     }
 }
+
+/// A graphics hotkey's action on the `RenderSettings` resource (`settings::cycle_*`).
+type GraphicsChange = fn(&mut RenderSettings);
 
 /// Keyboard + mouse state of this frame as plain engine data.
 ///
