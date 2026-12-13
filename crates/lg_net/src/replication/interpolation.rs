@@ -38,6 +38,9 @@ pub struct InterpState {
     /// Dead players are drawn lying down; not blended (the nearer sample wins).
     pub alive: bool,
     pub weapon: u8,
+    /// The player's teleport counter (`MoveState::teleport_seq`). Two samples with
+    /// different counters are on either side of a teleport: never blended.
+    pub teleport_seq: u8,
 }
 
 impl From<&RemotePlayer> for InterpState {
@@ -50,6 +53,7 @@ impl From<&RemotePlayer> for InterpState {
             on_ground: p.on_ground,
             alive: p.alive,
             weapon: p.weapon,
+            teleport_seq: p.teleport_seq,
         }
     }
 }
@@ -168,8 +172,15 @@ impl InterpolationBuffer {
     }
 
     /// `alpha` in 0..1 blends a -> b; above 1 extrapolates along a -> b.
+    ///
+    /// Teleports snap: the server says so explicitly with `teleport_seq` (a teleporter
+    /// may move you only 3 m, which the distance test alone would happily glide across,
+    /// sliding the player through a wall). The distance test stays as a safety net for
+    /// jumps the counter doesn't cover.
     fn blend(&self, a: &InterpState, b: &InterpState, alpha: f32) -> InterpState {
-        if a.position.distance(b.position) > self.cfg.teleport_distance {
+        if a.teleport_seq != b.teleport_seq
+            || a.position.distance(b.position) > self.cfg.teleport_distance
+        {
             return if alpha < 1.0 { *a } else { *b };
         }
         let near = if alpha < 0.5 { a } else { b };
@@ -182,6 +193,7 @@ impl InterpolationBuffer {
             on_ground: near.on_ground,
             alive: near.alive,
             weapon: near.weapon,
+            teleport_seq: near.teleport_seq,
         }
     }
 }
@@ -243,5 +255,32 @@ mod tests {
         b.prune(3.0 + PRUNE_MARGIN_TICKS);
         assert_eq!(b.len(), 2);
         assert!((b.sample(3.0).unwrap().position.x - 50.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn teleport_counter_snaps_even_short_jumps() {
+        let mut b = InterpolationBuffer::new(InterpConfig::default());
+        b.push(Tick(0), at(0.0, 0.0));
+        // 2 m (well under `teleport_distance`), but the counter says "teleported".
+        b.push(
+            Tick(2),
+            InterpState {
+                teleport_seq: 1,
+                ..at(2.0, 1.0)
+            },
+        );
+        // Held at the old spot until the snapshot that shows the new one, then a clean cut
+        // (no frame ever shows the player halfway, inside whatever lies between).
+        assert_eq!(b.sample(1.0).unwrap().position.x, 0.0, "halfway: old spot");
+        assert_eq!(b.sample(1.99).unwrap().position.x, 0.0, "still old spot");
+        assert_eq!(b.sample(2.0).unwrap().position.x, 2.0, "new spot");
+        assert_eq!(b.sample(2.0).unwrap().yaw, 1.0, "facing snaps too");
+        // Extrapolating past a teleport must not continue the jump's "velocity".
+        assert_eq!(b.sample(4.0).unwrap().position.x, 2.0);
+        // Without the counter the same 2 m are glided over.
+        let mut c = InterpolationBuffer::new(InterpConfig::default());
+        c.push(Tick(0), at(0.0, 0.0));
+        c.push(Tick(2), at(2.0, 0.0));
+        assert!((c.sample(1.0).unwrap().position.x - 1.0).abs() < 1e-6);
     }
 }

@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use lg_core::Tick;
-use lg_engine::{CollisionWorld, MoveConfig, MoveState, PlayerInput};
+use lg_engine::{CollisionWorld, GameplayVolumes, MoveConfig, MoveState, PlayerInput};
 use lg_math::Vec3;
 
 use super::DecodeError;
@@ -111,6 +111,9 @@ pub struct ClientReplication {
     remotes: BTreeMap<u32, Remote>,
     clock: ClockSync,
     stats: ClientStats,
+    /// The level's jump pads / teleporters, handed to the prediction (see
+    /// [`ClientReplication::set_volumes`]).
+    volumes: GameplayVolumes,
 }
 
 /// At most this many ticks are simulated in one frame (except a start-up jump is spread
@@ -133,7 +136,17 @@ impl ClientReplication {
             remotes: BTreeMap::new(),
             clock,
             stats: ClientStats::default(),
+            volumes: GameplayVolumes::default(),
         }
+    }
+
+    /// Set the level's gameplay volumes. They must equal the server's (build both from the
+    /// same level file), or every pad use is a misprediction.
+    pub fn set_volumes(&mut self, volumes: GameplayVolumes) {
+        if let Some(p) = self.prediction.take() {
+            self.prediction = Some(p.with_volumes(volumes.clone()));
+        }
+        self.volumes = volumes;
     }
 
     #[must_use]
@@ -251,7 +264,8 @@ impl ClientReplication {
                         *own,
                         self.move_cfg,
                         self.cfg.tick_hz,
-                    );
+                    )
+                    .with_volumes(self.volumes.clone());
                     self.clock.sync_client_tick(snap.last_processed_input);
                     self.prediction = Some(p);
                     None

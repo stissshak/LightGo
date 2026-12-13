@@ -31,7 +31,7 @@
 use std::collections::VecDeque;
 
 use lg_core::Tick;
-use lg_engine::{CollisionWorld, MoveConfig, MoveState, PlayerInput, step};
+use lg_engine::{CollisionWorld, GameplayVolumes, MoveConfig, MoveState, PlayerInput, step_with_volumes};
 use lg_math::Vec3;
 
 use super::messages::move_state_bits_eq;
@@ -86,6 +86,9 @@ pub struct Prediction {
     /// Errors larger than this (m) snap instead of gliding (respawn, teleport).
     snap_distance: f32,
     corrections: u64,
+    /// The level's jump pads / teleporters: predicted exactly like the server applies
+    /// them (`step_with_volumes`), so using a pad causes no correction.
+    volumes: GameplayVolumes,
 }
 
 impl Prediction {
@@ -109,7 +112,15 @@ impl Prediction {
             smoothing_tau: 0.033,
             snap_distance: 2.0,
             corrections: 0,
+            volumes: GameplayVolumes::default(),
         }
+    }
+
+    /// Use the level's gameplay volumes (must be the server's: same level file).
+    #[must_use]
+    pub fn with_volumes(mut self, volumes: GameplayVolumes) -> Self {
+        self.volumes = volumes;
+        self
     }
 
     fn newest(&self) -> &Entry {
@@ -148,7 +159,14 @@ impl Prediction {
     pub fn predict(&mut self, input: PlayerInput, world: &dyn CollisionWorld) -> PlayerInput {
         let tick = self.current_tick().next();
         let input = PlayerInput { tick, ..input }.quantized();
-        let state = step(&self.newest().state, &input, &self.move_cfg, world, self.dt);
+        let state = step_with_volumes(
+            &self.newest().state,
+            &input,
+            &self.move_cfg,
+            world,
+            &self.volumes,
+            self.dt,
+        );
         self.ring.push_back(Entry {
             tick,
             input: Some(input),
@@ -235,7 +253,14 @@ impl Prediction {
             let e = &mut self.ring[j];
             // Every entry after the front was predicted by us, so it has an input.
             if let Some(input) = e.input {
-                e.state = step(&prev, &input, &self.move_cfg, world, self.dt);
+                e.state = step_with_volumes(
+                    &prev,
+                    &input,
+                    &self.move_cfg,
+                    world,
+                    &self.volumes,
+                    self.dt,
+                );
             }
         }
         self.corrections += 1;
@@ -334,7 +359,7 @@ mod tests {
         // The replay is exactly what a fresh simulation from the server state gives.
         let mut s = server;
         for _ in 13..=16 {
-            s = step(&s, &fwd().quantized(), &cfg, &world, 1.0 / 64.0);
+            s = lg_engine::step(&s, &fwd().quantized(), &cfg, &world, 1.0 / 64.0);
         }
         assert!(move_state_bits_eq(&s, &p.current_state()));
         // Visual offset glides back to zero in ~100 ms.
