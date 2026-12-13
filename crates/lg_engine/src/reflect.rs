@@ -6,6 +6,9 @@
 //! because only *registered* types can be looked up by name at runtime: the registry is
 //! filled by code that runs, and Rust has no "run this for every type with a derive".
 //!
+//! Level pieces (`StaticMesh`, `BoxCollider`, `MaterialOverride`, see `level`) are
+//! registered too: moving and recoloring the level is the main thing tools do.
+//!
 //! Resources: `MoveConfig` (movement tuning), so a tool can try "gravity 15" live with
 //! `set_resource` (and undo it).
 //!
@@ -17,6 +20,7 @@ use lg_math::Transform;
 use lg_reflect::{ReflectWorldExt, TypeRegistry};
 
 use crate::interp::{Camera, PreviousTransform};
+use crate::level::{BoxCollider, MaterialOverride, StaticMesh};
 use crate::movement::{MoveConfig, MoveState};
 use crate::player::Player;
 
@@ -28,6 +32,9 @@ pub fn register_types(registry: &mut TypeRegistry) {
         .register::<Camera>()
         .register::<Player>()
         .register::<MoveState>()
+        .register::<StaticMesh>()
+        .register::<BoxCollider>()
+        .register::<MaterialOverride>()
         .register_resource::<MoveConfig>();
 }
 
