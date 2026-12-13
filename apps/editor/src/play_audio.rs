@@ -1,5 +1,6 @@
-//! Sound in play mode: footsteps, jumps and landings of the player (the editor's play
-//! mode has no weapons, so that is all there is to hear).
+//! Sound in play mode: footsteps, jumps and landings of the player, plus the game's
+//! sounds (shots, hits, explosions, pickups) from the in-process server session
+//! (`play.rs`), mapped like the client's `audio.rs` does.
 //!
 //! The audio output is opened on the first Play, not at editor start: editing is silent,
 //! and an editor session that never plays never touches the sound device. Same glue as
@@ -53,6 +54,46 @@ impl PlayAudio {
             None => return,
         };
         self.bank.play_2d(&mut self.audio, sfx, volume);
+    }
+}
+
+impl PlayAudio {
+    /// Play the game's sound events (`PlaySession::drain_sounds`). The same mapping as
+    /// the game client's `audio.rs` (a small copy: the editor must not depend on the
+    /// client binary).
+    pub fn game_sounds(&mut self, sounds: Vec<lg_game::GameSound>) {
+        use lg_engine::combat::{FireMode, WEAPONS};
+        use lg_game::GameSound;
+        let shot = |weapon: u8| match WEAPONS.get(usize::from(weapon)).map(|w| w.fire) {
+            Some(FireMode::Projectile(_)) => Sfx::RocketLaunch,
+            _ => Sfx::RifleShot,
+        };
+        let (a, b) = (&mut self.audio, &self.bank);
+        for s in sounds {
+            match s {
+                GameSound::OwnShot { weapon } => b.play_2d(a, shot(weapon), 0.55),
+                GameSound::RemoteShot { weapon, position } => {
+                    b.play_3d(a, shot(weapon), position, 1.0);
+                }
+                GameSound::Explosion { position } => {
+                    b.play_3d(a, Sfx::Explosion, position, 1.0);
+                }
+                GameSound::HitConfirmed { headshot, killed } => {
+                    b.play_2d(
+                        a,
+                        Sfx::HitMarker,
+                        if killed || headshot { 1.0 } else { 0.7 },
+                    );
+                }
+                GameSound::Hurt { .. } => b.play_2d(a, Sfx::Hurt, 0.8),
+                GameSound::Respawned => b.play_2d(a, Sfx::Respawn, 0.5),
+                GameSound::Pickup { own: true, .. } => b.play_2d(a, Sfx::Pickup, 0.7),
+                GameSound::Pickup {
+                    position,
+                    own: false,
+                } => b.play_3d(a, Sfx::Pickup, position, 0.5),
+            }
+        }
     }
 }
 

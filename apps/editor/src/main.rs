@@ -280,9 +280,11 @@ impl Editor {
                 FrameInput::default()
             };
             let camera = play.frame(&frame_input, dt);
-            self.play_audio
-                .get_or_insert_with(play_audio::PlayAudio::new)
-                .frame(play.world(), &camera, dt);
+            let audio = self
+                .play_audio
+                .get_or_insert_with(play_audio::PlayAudio::new);
+            audio.frame(play.world(), &camera, dt);
+            audio.game_sounds(play.drain_sounds());
             self.play_camera = Some(camera);
             return;
         }
@@ -541,8 +543,27 @@ impl App for Editor {
         let raw = egui_input.take_input(window);
         let ui_state = &mut self.ui;
         let mut requests = ui::UiRequests::default();
+        // Play mode: the game's HUD data (health, ammo, death timer, kill feed) as text in
+        // the viewport's top-left corner, from the in-process server session.
+        let hud = doc.play().map(play::PlaySession::hud_lines);
         let output = self.egui_ctx.run_ui(raw, |ui| {
             requests = ui_state.show(ui, doc, &info);
+            if let Some(lines) = &hud {
+                let at = ui_state.viewport.rect.left_top() + egui::vec2(8.0, 8.0);
+                egui::Area::new(egui::Id::new("play_hud"))
+                    .fixed_pos(at)
+                    .interactable(false)
+                    .show(ui.ctx(), |ui| {
+                        for line in lines {
+                            ui.label(
+                                egui::RichText::new(line)
+                                    .monospace()
+                                    .color(egui::Color32::WHITE)
+                                    .background_color(egui::Color32::from_black_alpha(160)),
+                            );
+                        }
+                    });
+            }
         });
         egui_input.handle_output(window, output.platform_output);
         let primitives = self
