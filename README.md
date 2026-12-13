@@ -53,6 +53,33 @@ Server options: `--port N` or `LIGHTGO_PORT`, `LIGHTGO_LEVEL` (client and server
 the same level). Client: `LIGHTGO_CONNECT=host:port` instead of `--connect`, plus the
 debugging variables listed at the top of `apps/client/src/main.rs`.
 
+## LLM interface (MCP)
+
+`lightgo-mcp` is an [MCP](https://modelcontextprotocol.io) server: it lets an LLM client
+(Claude Code, Claude Desktop, ...) inspect and edit LightGo worlds with tools such as
+`list_entities`, `set_field`, `spawn`, `undo`, `set_resource`, `save_scene`, `screenshot`,
+`get_logs`, `pause` / `step`. It works in two modes:
+
+- **live**: connected to a running app that hosts the remote endpoint (TCP 127.0.0.1:27016);
+  edits show up in the game immediately and go into the app's undo history;
+- **offline**: an in-memory world for building scene files (`scenes/`, `assets/` only).
+
+Claude Code picks it up from `.mcp.json` in the repository root (it runs
+`cargo run -q --release -p mcp`). Build it once first so the first start is not a long
+compile: `cargo build --release -p mcp`. Other clients: run that command as a stdio server
+from the repository root.
+
+Try the live mode without a GPU:
+
+```sh
+cargo run -p lg_remote --example headless_host     # a 64 Hz headless app with a few entities
+```
+
+then ask the LLM for `status` (it connects automatically on start, or call `connect`).
+Settings: `LIGHTGO_REMOTE_PORT`, `LIGHTGO_REMOTE_TOKEN` (shared secret, both sides),
+`LIGHTGO_PROJECT_ROOT`, `LIGHTGO_MCP_ALLOW` (scene folders). How it works:
+`docs/learn/10-mcp-and-remote-control.md`.
+
 ## Requirements
 
 Requirements: Rust 1.87+, a Vulkan 1.3 GPU with ray tracing (RTX 20+, RX 6000+, Arc), the

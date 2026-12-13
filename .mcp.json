@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "lightgo": {
+      "command": "cargo",
+      "args": ["run", "-q", "--release", "-p", "mcp", "--"],
+      "env": {}
+    }
+  }
+}

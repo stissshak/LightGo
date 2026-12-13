@@ -22,12 +22,16 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
 - `crates/lg_reflect` (+ `lg_reflect_derive`): `#[derive(Reflect)]`, `Value` trees, schemas,
   field paths, `TypeRegistry` (component name -> vtable). Headless.
 - `crates/lg_command`: Command API shared by the editor and the LLM/MCP front-end: stable
-  `EntityId`/`Name`, JSON commands, undo/redo `History`, change events, JSON scene files.
+  `EntityId`/`Name`, JSON commands, undo/redo `History`, change events, JSON scene files,
+  resource commands, Command JSON Schema, `ScenePaths` file allowlist.
+- `crates/lg_remote`: loopback TCP control endpoint any app can host (`pump` once per frame;
+  `RemoteHost` hooks), blocking `RemoteClient`, `demo` headless reference host.
 - `crates/lg_game`: rules shared by client and server (level collision, spawns, server
   combat + lag compensation, client weapon prediction/effects/HUD data, aim bot) + the
   `GameServer` tick and `NetSession` client frame. Headless; same libm `clippy.toml` guard.
 - `apps/client`: game client binary (`game.rs` = local simulation, `main.rs` = window glue).
 - `apps/server`: headless dedicated server binary (+ `examples/bot_client.rs` test bot).
+- `apps/mcp`: `lightgo-mcp`, the MCP (LLM) server over stdio; live via `lg_remote` or offline.
 - `apps/levelgen`: writes `assets/levels/test_level.glb` (box-only test level).
 - `shaders/`: GLSL, compiled to SPIR-V with `glslc` (from shaderc).
 
