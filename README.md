@@ -97,6 +97,12 @@ upscaled (TAAU or bicubic) and sharpened (CAS); `docs/learn/15-anti-aliasing-and
 Editor: View > Anti-aliasing. Client: `LIGHTGO_AA=smaa LIGHTGO_RENDER_SCALE=0.67` for one
 run.
 
+Arena pieces: jump pads, teleporters and trigger volumes are components (editor Create
+menu, MCP, scene files) and work online without prediction corrections
+(`docs/learn/16-arena-gameplay-volumes.md`). Try
+`LIGHTGO_LEVEL=scenes/arena_demo.json cargo run --release -p client` (offline), or start the
+server with the same `LIGHTGO_LEVEL` and `--connect` to it.
+
 ## LLM interface (MCP)
 
 `lightgo-mcp` is an [MCP](https://modelcontextprotocol.io) server: it lets an LLM client

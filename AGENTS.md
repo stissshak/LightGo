@@ -183,6 +183,16 @@ textures are third-party data (`crates/lg_render/data/smaa/README.md`, MIT). Pla
 options live in `RenderSettings` (`aa`, `render_scale`, `sharpen`, `QualityPreset`); the
 client saves them (`apps/client/src/settings.rs`).
 
+**Arena volumes** (`docs/learn/16-arena-gameplay-volumes.md`, `crates/lg_engine/src/gameplay.rs`,
+`crates/lg_game/src/gameplay.rs`): `TriggerVolume` + `JumpPad` / `Teleporter` (destination
+by entity `Name`, exit faces its -Z). Applied right after `step` by `step_with_volumes` on
+the server *and* in client prediction (pads must never cause corrections); anything they
+change lives in `MoveState` (`trigger_cooldown`, `teleport_seq`) so replays rewind it. Server
+and online client build `(collision, volumes)` with `lg_game::level_simulation` from the same
+`LIGHTGO_LEVEL` (glTF or scene file). `teleport_seq` is replicated (protocol `0x4C470003`):
+remote interpolation snaps on change. Demo: `scenes/arena_demo.json`; online test
+`crates/lg_game/tests/arena.rs`.
+
 **Add a shader:** put `name.<stage>` (`.comp`, `.vert`, `.frag`, `.rgen`, ...) in
 `shaders/`; `crates/lg_render/build.rs` compiles every stage file with `glslc
 --target-env=vulkan1.3 -Werror` into `OUT_DIR`, and the renderer embeds it with
