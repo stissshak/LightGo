@@ -443,10 +443,11 @@ fn frame_input(input: &InputState) -> FrameInput {
 fn format_waits(waits: &WaitStats) -> String {
     let per_frame_ms = |d: Duration| d.as_secs_f64() * 1e3 / f64::from(waits.frames.max(1));
     format!(
-        "wait/frame: gpu {:.1} acquire {:.1} present {:.1} ms",
+        "wait/frame: gpu {:.1} acquire {:.1} present {:.1} ms | trace {:.2} ms GPU",
         per_frame_ms(waits.fence),
         per_frame_ms(waits.acquire),
-        per_frame_ms(waits.present)
+        per_frame_ms(waits.present),
+        waits.trace_gpu.as_secs_f64() * 1e3 / f64::from(waits.traced.max(1))
     )
 }
 

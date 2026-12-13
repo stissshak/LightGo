@@ -23,6 +23,7 @@ mod egui_pass;
 #[cfg(feature = "egui")]
 mod egui_textures;
 mod font;
+mod gpu_timer;
 mod lights;
 mod overlay;
 mod overlay_pass;

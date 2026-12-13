@@ -40,6 +40,7 @@ use crate::dynamic::{
     DynamicInstance, DynamicMeshes, FrameInstances, GpuInstanceData, MaterialDesc, MeshHandle,
     grown_capacity,
 };
+use crate::gpu_timer::GpuTimer;
 use crate::lights::{Environment, FrameLights, GpuLight, Light, LightingState};
 use crate::overlay::Overlay;
 use crate::overlay_pass::OverlayPass;
@@ -91,6 +92,12 @@ pub struct WaitStats {
     pub acquire: Duration,
     /// Inside `vkQueuePresentKHR`.
     pub present: Duration,
+    /// GPU time of the ray tracing dispatch (timestamp queries), summed over
+    /// `traced` frames. Unlike the waits, this is how long the GPU *worked*: the number
+    /// to compare when measuring shading cost (vsync or a compositor cannot hide it).
+    pub trace_gpu: Duration,
+    /// Frames whose `trace_gpu` was measured (0 if the GPU has no timestamps).
+    pub traced: u32,
 }
 
 /// What to draw this frame: where the camera is, how wide it sees, and where the moving
@@ -182,6 +189,8 @@ pub struct Renderer {
     // GPU memory -> allocator -> device -> surface -> instance. TLASes reference the
     // scene's BLASes by address, so they go first.
     trace_pass: TracePass,
+    /// Timestamp queries around the trace dispatch (`None`: not supported).
+    gpu_timer: Option<GpuTimer>,
     /// The 2D overlay's raster pipeline, font atlas and per-frame vertex buffers.
     overlay_pass: OverlayPass,
     /// The egui painter: textures, pipeline, per-frame geometry (feature `egui`).
@@ -270,6 +279,7 @@ impl Renderer {
             .map(|i| FrameLights::new(&device, &allocator, i))
             .collect::<Result<Vec<_>>>()?;
         let trace_pass = TracePass::new(&device, FRAMES_IN_FLIGHT)?;
+        let gpu_timer = GpuTimer::new(&device, &instance.instance, FRAMES_IN_FLIGHT)?;
         // Built for the usual swapchain format; `recreate_swapchain` rebuilds its pipeline
         // if the surface gives us another one.
         let overlay_pass = OverlayPass::new(
@@ -288,6 +298,7 @@ impl Renderer {
 
         let mut renderer = Self {
             trace_pass,
+            gpu_timer,
             overlay_pass,
             #[cfg(feature = "egui")]
             egui_pass,
@@ -558,6 +569,15 @@ impl Renderer {
         // they can hold. Only this slot: the other one may still be in flight, and grows
         // when its own turn comes. No GPU-wide stall needed.
         self.ensure_instance_capacity()?;
+        // ...and to read the GPU time this slot measured last time.
+        if let Some(t) = self
+            .gpu_timer
+            .as_mut()
+            .and_then(|t| t.take(self.frame_index))
+        {
+            self.wait_stats.trace_gpu += t;
+            self.wait_stats.traced += 1;
+        }
         // Same moment for the lights: this slot's lighting buffer is free to overwrite.
         let header = self
             .lighting
@@ -704,7 +724,13 @@ impl Renderer {
         };
         record_to_general(device, cmd, storage.image);
         let push = frame_push_constants(traced, params);
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.record_start(cmd, self.frame_index);
+        }
         self.trace_pass.record(cmd, self.frame_index, &push, traced);
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.record_end(cmd, self.frame_index);
+        }
 
         // 3c. Copy to the swapchain image (into the viewport rectangle).
         let mut swap_state = record_blit_to_swapchain(
