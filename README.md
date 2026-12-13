@@ -1,6 +1,6 @@
 # LightGo
 
-A 3D game engine for online shooters, written in Rust on Vulkan with hardware ray tracing.
+An engine with good network code and RT: a 3D engine for online shooters, written in Rust on Vulkan with hardware ray tracing.
 
 Status: early development (milestone 1).
 
