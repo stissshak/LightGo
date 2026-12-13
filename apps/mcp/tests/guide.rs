@@ -119,6 +119,14 @@ fn guide_recipes_build_a_level_the_client_can_play() {
 
     // Load the saved file exactly like `LIGHTGO_LEVEL=scenes/llm_test.json` does.
     let file = root.join("scenes/llm_test.json");
+    // The test works in a temp dir; `LIGHTGO_KEEP_SCENE=1` also copies the result into the
+    // repository's `scenes/` (git-ignored) so you can play the level the "LLM" built:
+    // `LIGHTGO_LEVEL=scenes/llm_test.json cargo run --release -p client`.
+    if std::env::var_os("LIGHTGO_KEEP_SCENE").is_some() {
+        let repo_scenes = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scenes");
+        std::fs::create_dir_all(&repo_scenes).unwrap();
+        std::fs::copy(&file, repo_scenes.join("llm_test.json")).unwrap();
+    }
     let level = lg_game::load_level(&file).expect("scene level loads");
     let mut world = World::new();
     register_world_types(&mut world);
