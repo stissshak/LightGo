@@ -55,6 +55,7 @@ pub mod interp;
 pub mod level;
 pub mod lights;
 pub mod movement;
+pub mod pickup;
 pub mod player;
 pub mod reflect;
 pub mod render_settings;
@@ -65,6 +66,7 @@ pub use gameplay::{
     GameplayVolumes, JumpPad, Teleporter, TriggerVolume, VolumeEffect, VolumeHit, apply_volumes,
     step_with_volumes,
 };
+pub use pickup::{Pickup, PickupItem, PickupItems, PickupKind};
 pub use input::{Buttons, InputDecodeError, PlayerInput};
 pub use input_mapping::{FrameInput, InputMapper};
 pub use interp::{Camera, CameraSnapshot, PreviousTransform, RenderObject, RenderSnapshot};
