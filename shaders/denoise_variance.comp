@@ -38,7 +38,7 @@ void main() {
     float variance;
     if (len < MIN_HISTORY_FOR_TEMPORAL_VARIANCE) {
         vec3 n = decode_normal(dn);
-        float slope = depth_slope(p, z);
+        float slope = imageLoad(gb_motion, p).w;  // from the temporal pass
         vec3 sum_color = vec3(0.0);
         vec2 sum_moments = vec2(0.0);
         float sum_w = 0.0;

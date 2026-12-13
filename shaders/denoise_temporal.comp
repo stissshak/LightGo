@@ -15,6 +15,7 @@
 // - filter_img[dst]: the accumulated demodulated diffuse (variance added by the next pass)
 // - hist_moments[cur]: running E[l] and E[l^2] of the diffuse luminance (for variance)
 // - hist_specular[cur]: accumulated specular (temporal only, see below) + history length
+// - gb_motion.w: the depth slope |dz/dx| + |dz/dy| (for the next passes)
 #version 460
 
 #define DENOISE_SET 0
@@ -166,5 +167,8 @@ void main() {
 
     imageStore(filter_img[pc.dst], p, vec4(out_diffuse, 0.0));
     imageStore(hist_moments[cur], p, vec4(out_moments, 0.0, 0.0));
+    // Keep the depth slope for the variance and a-trous passes (gb_motion.w is free):
+    // computing it costs 4 extra loads per pixel, once per frame instead of per pass.
+    imageStore(gb_motion, p, vec4(motion.xyz, slope));
     imageStore(hist_specular[cur], p, vec4(out_specular, len));
 }

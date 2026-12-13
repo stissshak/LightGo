@@ -23,7 +23,8 @@ layout(set = DENOISE_SET, binding = 0, rg32ui) uniform uimage2D gb_depth_normal[
 // Object id: mesh index + 1 (0 = sky). Two different objects never share history.
 layout(set = DENOISE_SET, binding = 1, r32ui) uniform uimage2D gb_object[2];
 // xy: motion vector in pixels (where this pixel's surface was last frame - here);
-// z: the linear depth that surface point had last frame; w: unused.
+// z: the linear depth that surface point had last frame; w: written by the denoiser's
+// temporal pass: the depth slope |dz/dx| + |dz/dy| (for its later passes).
 layout(set = DENOISE_SET, binding = 2, rgba16f) uniform image2D gb_motion;
 // rgb: diffuse albedo (base color * (1 - metallic)); a: perceptual roughness.
 layout(set = DENOISE_SET, binding = 3, rgba8) uniform image2D gb_albedo;

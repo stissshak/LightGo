@@ -286,19 +286,23 @@ pub const MIN_HISTORY_FOR_TEMPORAL_VARIANCE: f32 = 4.0;
 
 // ---- The à-trous wavelet filter ---------------------------------------------------------
 
-/// One dimension of the 5-tap B3-spline kernel `[1, 4, 6, 4, 1] / 16`, scaled so the
-/// center is 1 (`h[|offset|]`). The 2D weight of tap `(x, y)` is `h[|x|] * h[|y|]`.
-pub const ATROUS_KERNEL: [f32; 3] = [1.0, 2.0 / 3.0, 1.0 / 6.0];
+/// One dimension of the 3-tap B-spline kernel `[1, 2, 1] / 4`, scaled so the center is 1
+/// (`h[|offset|]`). The 2D weight of tap `(x, y)` is `h[|x|] * h[|y|]`.
+///
+/// SVGF uses the 5-tap B3 spline `[1, 4, 6, 4, 1] / 16`. We measured it at 1.4 ms for four
+/// iterations at 1280x720 on an RTX 4060 Laptop; the 3x3 kernel costs well under half
+/// (9 taps instead of 25) and one extra iteration gives back the reach.
+pub const ATROUS_KERNEL: [f32; 2] = [1.0, 0.5];
 
-/// Spatial (kernel) weight of tap `(dx, dy)`, `dx, dy` in `-2..=2`.
+/// Spatial (kernel) weight of tap `(dx, dy)`, `dx, dy` in `-1..=1`.
 #[must_use]
 pub fn atrous_kernel_weight(dx: i32, dy: i32) -> f32 {
     ATROUS_KERNEL[dx.unsigned_abs() as usize] * ATROUS_KERNEL[dy.unsigned_abs() as usize]
 }
 
 /// Distance in pixels between taps in iteration `i` (0-based): 1, 2, 4, 8, 16. "À trous"
-/// (French: "with holes"): the same 5x5 kernel spread wider each time, so five passes of
-/// 25 taps cover a 125-pixel-wide footprint (instead of one pass of 15625 taps).
+/// (French: "with holes"): the same 3x3 kernel spread wider each time, so five passes of
+/// 9 taps cover a 63-pixel-wide footprint (instead of one pass of 3969 taps).
 #[must_use]
 pub fn atrous_step(iteration: u32) -> u32 {
     1 << iteration.min(15)
@@ -307,7 +311,7 @@ pub fn atrous_step(iteration: u32) -> u32 {
 /// Width in pixels of the footprint `iterations` passes cover together.
 #[must_use]
 pub fn atrous_footprint(iterations: u32) -> u32 {
-    (0..iterations).map(|i| 4 * atrous_step(i)).sum::<u32>() + 1
+    (0..iterations).map(|i| 2 * atrous_step(i)).sum::<u32>() + 1
 }
 
 /// Exponent of the normal weight (`phiNormal` in SVGF): high = only nearly parallel
@@ -583,29 +587,26 @@ mod tests {
     }
 
     #[test]
-    fn atrous_kernel_is_the_b3_spline() {
-        // Normalized over the 5x5 footprint, the weights are [1 4 6 4 1]/16 squared.
-        let total: f32 = (-2..=2)
-            .flat_map(|y| (-2..=2).map(move |x| atrous_kernel_weight(x, y)))
+    fn atrous_kernel_is_the_b_spline() {
+        // Normalized over the 3x3 footprint, the weights are [1 2 1]/4 squared.
+        let total: f32 = (-1..=1)
+            .flat_map(|y| (-1..=1).map(move |x| atrous_kernel_weight(x, y)))
             .sum();
-        let one_d = [1.0, 4.0, 6.0, 4.0, 1.0].map(|v: f32| v / 16.0);
-        for y in -2..=2i32 {
-            for x in -2..=2i32 {
-                let expected = one_d[(x + 2) as usize] * one_d[(y + 2) as usize];
+        let one_d = [0.25, 0.5, 0.25];
+        for y in -1..=1i32 {
+            for x in -1..=1i32 {
+                let expected = one_d[(x + 1) as usize] * one_d[(y + 1) as usize];
                 let w = atrous_kernel_weight(x, y) / total;
                 assert!(close(w, expected, 1e-6), "({x},{y}): {w} vs {expected}");
             }
         }
         assert_eq!(atrous_kernel_weight(0, 0), 1.0);
-        assert_eq!(atrous_kernel_weight(-2, 1), atrous_kernel_weight(2, -1));
-        // Steps double; each pass reaches 2 * step on each side, so five passes cover
-        // 2 * 2 * (1 + 2 + 4 + 8 + 16) + 1 = 125 pixels across.
-        assert_eq!(
-            (0..5).map(atrous_step).collect::<Vec<_>>(),
-            [1, 2, 4, 8, 16]
-        );
-        assert_eq!(atrous_footprint(5), 125);
-        assert_eq!(atrous_footprint(1), 5);
+        assert_eq!(atrous_kernel_weight(-1, 1), atrous_kernel_weight(1, -1));
+        // Steps double; each pass reaches one step on each side, so five passes cover
+        // 2 * (1 + 2 + 4 + 8 + 16) + 1 = 63 pixels across.
+        assert_eq!((0..5).map(atrous_step).collect::<Vec<_>>(), [1, 2, 4, 8, 16]);
+        assert_eq!(atrous_footprint(5), 63);
+        assert_eq!(atrous_footprint(1), 3);
     }
 
     #[test]
@@ -622,6 +623,9 @@ mod tests {
         // most); across an object edge it is far larger (weight ~0).
         let slope = 0.05;
         let along = depth_exponent(10.0, 10.0 + 2.0 * slope, slope, 2.0, PHI_DEPTH);
+        // The shader's hoisted form (reciprocals outside the tap loop) agrees.
+        let hoisted = (2.0 * slope) / (2.0 * (PHI_DEPTH * slope).max(1e-6 * 10.0));
+        assert!(close(along, hoisted, 1e-4));
         assert!(along <= 1.0 + 1e-4, "{along}");
         let edge = depth_exponent(10.0, 12.0, slope, 2.0, PHI_DEPTH);
         assert!(edge > 15.0, "{edge}");

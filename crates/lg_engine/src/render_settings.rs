@@ -29,7 +29,7 @@ impl Default for RenderSettings {
     fn default() -> Self {
         Self {
             denoiser: true,
-            atrous_iterations: 4,
+            atrous_iterations: 5,
             temporal_alpha: 0.1,
             debug_view: DebugView::Final,
         }

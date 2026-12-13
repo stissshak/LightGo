@@ -40,7 +40,7 @@ pub struct DenoiseSettings {
 }
 
 /// Default [`DenoiseSettings::atrous_iterations`].
-pub const DEFAULT_ATROUS_ITERATIONS: u32 = 4;
+pub const DEFAULT_ATROUS_ITERATIONS: u32 = 5;
 /// Largest [`DenoiseSettings::atrous_iterations`].
 pub const MAX_ATROUS_ITERATIONS: u32 = 5;
 /// Default [`DenoiseSettings::temporal_alpha`] (SVGF uses 0.2; 0.1 is smoother for the

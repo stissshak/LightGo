@@ -1,17 +1,21 @@
 // Denoiser pass 3: one iteration of the edge-avoiding a-trous wavelet filter (Dammertz et
 // al. 2010, as used by SVGF section 4.3). Run 4-5 times with step 1, 2, 4, 8, 16.
 //
-// A 5x5 blur whose taps are `step_size` pixels apart ("a trous" = "with holes"): five
-// iterations cover a 125-pixel-wide area for 5 x 25 taps. Each tap's weight is the B3
-// spline kernel times three *edge-stopping* functions, so the blur stays on one surface
-// and does not wash out real lighting detail:
-// - normal: pow(max(0, n_p . n_q), phi_normal): creases and other objects' faces stop it;
+// A 3x3 blur whose taps are `step_size` pixels apart ("a trous" = "with holes"): five
+// iterations cover a 63-pixel-wide area for 5 x 9 taps. (SVGF uses a 5x5 B3 spline; on
+// our GPU budget the 3x3 [1 2 1]/4 kernel with one more iteration gives a similar result
+// at less than half the cost: measured 1.4 ms vs 0.6 ms for four iterations at 720p, see
+// docs/learn/14.) Each tap's weight is the kernel times three *edge-stopping* functions,
+// so the blur stays on one surface and does not wash out real lighting detail:
+// - normal: max(0, n_p . n_q)^64: creases and other objects' faces stop it;
 // - depth: exp(-|z_p - z_q| / (phi_depth * slope * distance)): steps in depth stop it,
 //   smooth slopes do not;
 // - luminance: exp(-|l_p - l_q| / (phi_luminance * sigma_p)): differences larger than the
 //   remaining noise (sigma = sqrt(variance), blurred 3x3) are real edges.
 // The variance is filtered along (with squared weights), so each wider iteration sees a
-// smaller sigma and becomes more careful.
+// smaller sigma and becomes more careful. The first iteration blurs the variance 3x3
+// before using it (one pixel's estimate is itself noisy); later ones read the already
+// filtered variance directly.
 #version 460
 
 #define DENOISE_SET 0
@@ -20,8 +24,22 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-// B3 spline [1 4 6 4 1] / 16, scaled so the center is 1 (CPU copy: `ATROUS_KERNEL`).
-const float KERNEL[3] = float[3](1.0, 2.0 / 3.0, 1.0 / 6.0);
+// B-spline [1 2 1] / 4, scaled so the center is 1 (CPU copy: `ATROUS_KERNEL`).
+const float KERNEL[2] = float[2](1.0, 0.5);
+// 1 / length(x, y) for tap offsets 0..1 (the expected depth change grows with distance).
+const float INV_OFFSET[2][2] = float[2][2](float[2](0.0, 1.0), float[2](1.0, 0.70710678));
+
+// The normal weight max(0, n_p . n_q)^64 by six squarings: much cheaper than pow()
+// (log2 + exp2 on the special-function units). PHI_NORMAL = 64 in denoise/math.rs.
+float normal_weight_64(vec3 n_p, vec3 n_q) {
+    float d = max(dot(n_p, n_q), 0.0);
+    d *= d;  // ^2
+    d *= d;  // ^4
+    d *= d;  // ^8
+    d *= d;  // ^16
+    d *= d;  // ^32
+    return d * d;  // ^64
+}
 
 // The center's variance blurred with a 3x3 Gaussian: one pixel's variance estimate is
 // itself noisy, and a noisy sigma would make the luminance weight flicker.
@@ -55,16 +73,23 @@ void main() {
         return;
     }
     vec3 n = decode_normal(dn);
-    float slope = 0.01 * z;
-    float variance = center.a;
+    // Depth change per pixel, computed once per frame by the temporal pass.
+    float slope = imageLoad(gb_motion, p).w;
+    float variance = pc.step_size == 1u ? blurred_variance(p) : center.a;
     float l = luminance(center.rgb);
     int step_size = int(pc.step_size);
+    // Everything that does not depend on the tap, hoisted out of the 24-tap loop as
+    // reciprocals: the loop is ALU-bound as much as memory-bound (a division or a pow per
+    // tap costs about as much as a fetch). Same values as `depth_exponent` and
+    // `luminance_exponent` (denoise_common.glsl, denoise/math.rs).
+    float inv_depth = 1.0 / (float(step_size) * max(pc.phi_depth * slope, 1e-6 * max(z, 1e-3)));
+    float inv_luminance = 1.0 / (pc.phi_luminance * sqrt(max(variance, 0.0)) + 1e-6);
 
     vec3 sum_color = center.rgb;
     float sum_variance = center.a;
     float sum_w = 1.0;
-    for (int y = -2; y <= 2; ++y) {
-        for (int x = -2; x <= 2; ++x) {
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
             if (x == 0 && y == 0) {
                 continue;
             }
@@ -78,11 +103,10 @@ void main() {
                 continue;
             }
             vec4 c = imageLoad(filter_img[pc.src], q);
-            float offset = length(vec2(x, y)) * float(step_size);
-            float w_normal = 1.0;
-            float e = depth_exponent(z, zq, slope, offset, pc.phi_depth)
-                    + luminance_exponent(l, luminance(c.rgb), variance, pc.phi_luminance);
-            float w = KERNEL[abs(x)] * KERNEL[abs(y)] * w_normal * exp(-e);
+            float e = abs(z - zq) * inv_depth * INV_OFFSET[abs(y)][abs(x)]
+                    + abs(l - luminance(c.rgb)) * inv_luminance;
+            float w = KERNEL[abs(x)] * KERNEL[abs(y)]
+                    * normal_weight_64(n, decode_normal(qdn)) * exp(-e);
             sum_color += w * c.rgb;
             sum_variance += w * w * c.a;
             sum_w += w;
