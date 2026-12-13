@@ -863,6 +863,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lg_net"
+version = "0.1.0"
+dependencies = [
+ "lg_core",
+ "lg_ecs",
+ "lg_engine",
+ "lg_math",
+ "log",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lg_platform"
 version = "0.1.0"
 dependencies = [

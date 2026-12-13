@@ -1,0 +1,18 @@
+[package]
+name = "lg_net"
+description = "LightGo networking: UDP transport, snapshots, prediction, interpolation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+lg_core.workspace = true
+lg_math.workspace = true
+lg_ecs.workspace = true
+lg_engine.workspace = true
+log.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
