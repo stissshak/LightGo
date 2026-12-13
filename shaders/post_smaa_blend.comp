@@ -1,0 +1,52 @@
+// SMAA 1x pass 3/3: neighborhood blending. Compute port of `SMAANeighborhoodBlendingPS`
+// from the MIT-licensed reference SMAA.hlsl (Jimenez et al. 2012;
+// crates/lg_render/data/smaa/README.md).
+//
+// Each pixel gathers the four weights that concern it (its own bottom/left ones and its
+// right and top neighbors' ones, which pass 2 stored per edge), keeps the stronger of
+// the horizontal and the vertical pair, and blends with the neighbor(s) on that side
+// using bilinear fetches placed at the right fraction of a texel.
+#version 460
+
+#include "post_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#define WEIGHTS sampler2D(smaa_weights_tex, s_linear)
+#define COLOR sampler2D(post_tex[pc.src], s_linear)
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.render_size.x) || p.y >= int(pc.render_size.y)) {
+        return;
+    }
+    vec4 rt;
+    rt.xy = post_texel_size();
+    rt.zw = 1.0 / rt.xy;
+    vec2 texcoord = (vec2(p) + 0.5) * rt.xy;
+    vec4 offset = rt.xyxy * vec4(1.0, 0.0, 0.0, 1.0) + texcoord.xyxy;
+
+    vec4 a;
+    a.x = textureLod(WEIGHTS, offset.xy, 0.0).a;  // right
+    a.y = textureLod(WEIGHTS, offset.zw, 0.0).g;  // bottom
+    a.wz = textureLod(WEIGHTS, texcoord, 0.0).xz; // top / left
+
+    vec4 color;
+    if (dot(a, vec4(1.0)) < 1e-5) {
+        color = texelFetch(COLOR, p, 0);
+    } else {
+        bool h = max(a.x, a.z) > max(a.y, a.w);  // max(horizontal) > max(vertical)
+        vec4 blending_offset = h ? vec4(a.x, 0.0, a.z, 0.0) : vec4(0.0, a.y, 0.0, a.w);
+        vec2 blending_weight = h ? a.xz : a.yw;
+        blending_weight /= dot(blending_weight, vec2(1.0));
+        vec4 blending_coord = blending_offset * vec4(rt.xy, -rt.xy) + texcoord.xyxy;
+        // Never filter across the render rectangle's far edges (stale texels there).
+        vec2 hi = (vec2(pc.render_size) - 0.5) * rt.xy;
+        blending_coord.xy = min(blending_coord.xy, hi);
+        blending_coord.zw = min(blending_coord.zw, hi);
+        // Bilinear filtering mixes this pixel with the chosen neighbor.
+        color = blending_weight.x * textureLod(COLOR, blending_coord.xy, 0.0);
+        color += blending_weight.y * textureLod(COLOR, blending_coord.zw, 0.0);
+    }
+    imageStore(post_img[pc.dst], p, vec4(color.rgb, 1.0));
+}

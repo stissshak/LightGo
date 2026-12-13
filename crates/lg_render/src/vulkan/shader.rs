@@ -22,6 +22,19 @@ pub const DENOISE_ATROUS_COMP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/denoise_atrous.comp.spv"));
 pub const DENOISE_COMPOSITE_COMP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/denoise_composite.comp.spv"));
+/// SPIR-V of the anti-aliasing / upscaling / sharpening passes (`shaders/post_*.comp`,
+/// see `post/pass.rs`).
+pub const POST_TAA_COMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/post_taa.comp.spv"));
+pub const POST_FXAA_COMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/post_fxaa.comp.spv"));
+pub const POST_SMAA_EDGES_COMP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/post_smaa_edges.comp.spv"));
+pub const POST_SMAA_WEIGHTS_COMP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/post_smaa_weights.comp.spv"));
+pub const POST_SMAA_BLEND_COMP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/post_smaa_blend.comp.spv"));
+pub const POST_UPSCALE_COMP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/post_upscale.comp.spv"));
+pub const POST_CAS_COMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/post_cas.comp.spv"));
 /// SPIR-V of `shaders/overlay.vert` (2D overlay, vertex stage).
 pub const OVERLAY_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay.vert.spv"));
 /// SPIR-V of `shaders/overlay.frag` (2D overlay, fragment stage).
@@ -58,6 +71,13 @@ mod tests {
             DENOISE_VARIANCE_COMP,
             DENOISE_ATROUS_COMP,
             DENOISE_COMPOSITE_COMP,
+            POST_TAA_COMP,
+            POST_FXAA_COMP,
+            POST_SMAA_EDGES_COMP,
+            POST_SMAA_WEIGHTS_COMP,
+            POST_SMAA_BLEND_COMP,
+            POST_UPSCALE_COMP,
+            POST_CAS_COMP,
         ] {
             let words = ash::util::read_spv(&mut std::io::Cursor::new(spirv)).unwrap();
             assert_eq!(words[0], 0x0723_0203, "SPIR-V magic number");

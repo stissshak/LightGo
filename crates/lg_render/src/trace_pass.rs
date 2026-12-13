@@ -49,6 +49,8 @@ const GROUP_SIZE: u32 = 8;
 /// | 200    | time      |
 /// | 204    | pixel_spread (radians one pixel spans: the ray cone spread, see `pbr.rs`) |
 /// | 208    | parity (which copy of the double-buffered G-buffer images to write) |
+/// | 212    | lod_bias (added to every texture LOD; negative with TAA) |
+/// | 216    | jitter (vec2: TAA sub-pixel offset of the primary rays, render pixels) |
 ///
 /// Lighting (sun, lights, sky, exposure) used to live here too; it moved into the
 /// lighting buffer (binding 5, see `lights.rs`), which has room for hundreds of lights.
@@ -67,11 +69,18 @@ pub struct TracePushConstants {
     pub pixel_spread: f32,
     /// Index (0/1) of this frame's G-buffer copies (`denoise::history::History`).
     pub parity: u32,
+    /// Added to every texture level of detail (mip level). Negative = sharper textures;
+    /// the TAA uses it (see `docs/learn/15`, "Texture LOD bias").
+    pub lod_bias: f32,
+    /// The sub-pixel offset `inv_proj` applies to the rays (zero without TAA). The shader
+    /// subtracts it from the motion vectors, so they hold the scene's motion only.
+    pub jitter: [f32; 2],
 }
 
 impl TracePushConstants {
-    /// Size in bytes: three 4x4 float matrices, a uvec2, two floats and a uint.
-    const SIZE: u32 = 3 * 64 + 2 * 4 + 2 * 4 + 4;
+    /// Size in bytes: three 4x4 float matrices, a uvec2, two floats, a uint, a float and
+    /// a vec2 (8-byte aligned: it lands at 216 right after `lod_bias`).
+    const SIZE: u32 = 3 * 64 + 2 * 4 + 2 * 4 + 4 + 4 + 2 * 4;
 
     /// Serialize in the shader's layout. Built field by field rather than by casting the
     /// struct to bytes, so no `unsafe` (and no padding surprises) are involved.
@@ -86,6 +95,8 @@ impl TracePushConstants {
             .chain(self.time.to_ne_bytes())
             .chain(self.pixel_spread.to_ne_bytes())
             .chain(self.parity.to_ne_bytes())
+            .chain(self.lod_bias.to_ne_bytes())
+            .chain(self.jitter.iter().flat_map(|f| f.to_ne_bytes()))
             .collect()
     }
 }
@@ -129,7 +140,7 @@ impl TracePass {
         texture_layout: vk::DescriptorSetLayout,
         gbuffer_layout: vk::DescriptorSetLayout,
     ) -> Result<Self> {
-        // Vulkan only guarantees 128 bytes of push constants; our block is 212. Every GPU
+        // Vulkan only guarantees 128 bytes of push constants; our block is 224. Every GPU
         // with hardware ray tracing offers at least 256, but check instead of assuming.
         anyhow::ensure!(
             device.limits.max_push_constants_size >= TracePushConstants::SIZE,
@@ -366,6 +377,8 @@ mod tests {
             time: 1.5,
             pixel_spread: 0.25,
             parity: 1,
+            lod_bias: -0.5,
+            jitter: [0.125, -0.375],
         };
         let bytes = push.to_bytes();
         assert_eq!(bytes.len(), TracePushConstants::SIZE as usize);
@@ -380,5 +393,7 @@ mod tests {
         assert_eq!(float_at(200), 1.5); // time
         assert_eq!(float_at(204), 0.25); // pixel_spread
         assert_eq!(u32_at(208), 1); // parity
+        assert_eq!(float_at(212), -0.5); // lod_bias
+        assert_eq!((float_at(216), float_at(220)), (0.125, -0.375)); // jitter
     }
 }

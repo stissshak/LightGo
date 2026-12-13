@@ -460,7 +460,8 @@ impl Drop for Denoiser {
 
 /// "Everything compute shaders wrote so far is finished and visible to the compute
 /// shaders that follow": the barrier between two passes (read-after-write: the next pass
-/// reads what this one wrote; write-after-read: it may overwrite what this one read).
+/// reads what this one wrote, as a storage image or through a sampler; write-after-read:
+/// it may overwrite what this one read).
 ///
 /// A *global* memory barrier (no image named): it covers every image at once, which is
 /// what we want between whole passes, and costs the same as per-image barriers.
@@ -470,7 +471,9 @@ pub fn record_compute_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
         .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
         .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
         .dst_access_mask(
-            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            vk::AccessFlags2::SHADER_SAMPLED_READ
+                | vk::AccessFlags2::SHADER_STORAGE_READ
+                | vk::AccessFlags2::SHADER_STORAGE_WRITE,
         )];
     // SAFETY: `cmd` is recording.
     unsafe {

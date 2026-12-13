@@ -11,9 +11,7 @@
 //!
 //! `LIGHTGO_EDITOR_SETTINGS=/some/file.json` overrides the location (tests, automation).
 //!
-//! Why environment variables and not a crate like `dirs`: those three rules are all it
-//! would do for us, and every dependency is code to audit and compile. Reading is
-//! forgiving: a missing file, bad JSON or a missing field just means "default" (a settings
+//! (`lg_core::config` finds the folder.) Reading is forgiving: a missing file, bad JSON or a missing field just means "default" (a settings
 //! file must never stop the editor from starting).
 
 use std::path::{Path, PathBuf};
@@ -136,24 +134,7 @@ impl EditorSettings {
 /// found (no `HOME`/`APPDATA`).
 #[must_use]
 pub fn settings_path() -> Option<PathBuf> {
-    let var = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    if let Some(p) = var(PATH_ENV) {
-        return Some(p);
-    }
-    let dir = if cfg!(windows) {
-        var("APPDATA").map(|d| d.join("LightGo"))
-    } else if cfg!(target_os = "macos") {
-        var("HOME").map(|h| h.join("Library/Application Support/LightGo"))
-    } else {
-        var("XDG_CONFIG_HOME")
-            .or_else(|| var("HOME").map(|h| h.join(".config")))
-            .map(|d| d.join("lightgo"))
-    };
-    dir.map(|d| d.join(FILE_NAME))
+    lg_core::config::user_config_file(FILE_NAME, PATH_ENV)
 }
 
 /// View > Snapping: one row per step. Returns `true` when a value was committed (the

@@ -16,13 +16,16 @@
 //!    a. write this frame's TLAS instance list (the scene's instances, then the dynamic
 //!    ones) and per-instance data, rebuild the TLAS, then barrier: AS build writes ->
 //!    compute shader AS reads;
-//!    b. dispatch the ray query compute shader: it writes the G-buffer and the lighting
-//!    split in three (`denoise/`); then the denoiser passes (temporal, variance, à-trous
-//!    x N, each after a compute -> compute barrier) and the composite pass, which
-//!    tonemaps into the storage image (moved to GENERAL first); see
-//!    `docs/learn/14-denoising.md`;
-//!    c. storage image -> TRANSFER_SRC, swapchain image -> TRANSFER_DST, blit (converts
-//!    RGBA16F linear to the swapchain's sRGB format);
+//!    b. dispatch the ray query compute shader at the *render* resolution (the output
+//!    rectangle times the render scale; primary rays jittered by a sub-pixel offset when
+//!    TAA is on): it writes the G-buffer and the lighting split in three (`denoise/`);
+//!    then the denoiser passes (temporal, variance, à-trous x N, each after a compute ->
+//!    compute barrier) and the composite pass, which tonemaps into the post chain's
+//!    scene image; see `docs/learn/14-denoising.md`;
+//!    b'. anti-aliasing (FXAA, SMAA or TAA), upscaling to the output resolution and
+//!    sharpening (`post/`, `docs/learn/15-anti-aliasing-and-upscaling.md`);
+//!    c. swapchain image -> TRANSFER_DST, blit the final post image (converts RGBA16F
+//!    linear to the swapchain's sRGB format);
 //!    d. if there is an overlay (HUD): swapchain image -> COLOR_ATTACHMENT, draw the
 //!    overlay's triangles on top with the raster pipeline (`overlay_pass.rs`);
 //!    e. optionally copy the swapchain image (or, if the surface does not allow reading
@@ -37,12 +40,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use ash::vk;
 use lg_assets::{MeshAsset, SceneAsset};
-use lg_math::{Mat4, Transform, Vec4};
+use lg_math::{Mat4, Transform, Vec2, Vec4};
 use raw_window_handle::HasDisplayHandle;
 
-use crate::denoise::history::{FrameState, History, KeySpace, MotionTracker, affine_rows};
+use crate::denoise::history::{
+    FrameState, History, KeySpace, MotionTracker, ResetReason, affine_rows,
+};
 use crate::denoise::pass::{
-    DenoiseImages, DenoisePush, Denoiser, FLAG_RESET, PING, PONG, Pass, record_compute_barrier,
+    DEPTH_NORMAL_FORMAT, DenoiseImages, DenoisePush, Denoiser, FLAG_RESET, MOTION_FORMAT, PING,
+    PONG, Pass, record_compute_barrier,
 };
 use crate::denoise::{DenoiseSettings, MAX_HISTORY, MOMENTS_ALPHA, math as dmath};
 use crate::dynamic::{
@@ -53,6 +59,8 @@ use crate::gpu_timer::{GpuPassTime, GpuTimer, PassAccumulator};
 use crate::lights::{Environment, FrameLights, GpuLight, Light, LightingState};
 use crate::overlay::Overlay;
 use crate::overlay_pass::OverlayPass;
+use crate::post::pass::{Jitter, PostFrame, PostImages, PostProcessor, record_post};
+use crate::post::{PostSettings, UpscaleImage, math as pmath};
 use crate::scene::{GpuMesh, GpuScene, ShadingTables};
 use crate::screenshot;
 use crate::textures::{FIRST_FREE_SLOT, TextureArray};
@@ -106,10 +114,11 @@ pub struct WaitStats {
     /// `traced` frames. Unlike the waits, this is how long the GPU *worked*: the number
     /// to compare when measuring shading cost (vsync or a compositor cannot hide it).
     pub trace_gpu: Duration,
-    /// GPU time of everything after the trace up to the image ready for the blit
-    /// (denoiser passes + composite), summed over `traced` frames.
+    /// GPU time of the denoiser passes and the composite, summed over `traced` frames.
     /// [`Renderer::take_gpu_pass_times`] has the per-pass breakdown.
     pub denoise_gpu: Duration,
+    /// GPU time of anti-aliasing, upscaling and sharpening, summed over `traced` frames.
+    pub post_gpu: Duration,
     /// Frames whose `trace_gpu` was measured (0 if the GPU has no timestamps).
     pub traced: u32,
 }
@@ -204,6 +213,9 @@ pub struct Renderer {
     // GPU memory -> allocator -> device -> surface -> instance. TLASes reference the
     // scene's BLASes by address, so they go first.
     trace_pass: TracePass,
+    /// Anti-aliasing / upscaling / sharpening pipelines, set and lookup textures (before
+    /// `denoiser`: its pipeline layout uses the denoiser's set layout too).
+    post: PostProcessor,
     /// The denoiser's pipelines and descriptor set (after `trace_pass`, whose pipeline
     /// layout uses its set layout).
     denoiser: Denoiser,
@@ -216,12 +228,19 @@ pub struct Renderer {
     /// The egui painter: textures, pipeline, per-frame geometry (feature `egui`).
     #[cfg(feature = "egui")]
     egui_pass: crate::egui_pass::EguiPass,
-    /// Ray traced output, same size as the swapchain. `None` until the first swapchain.
+    /// The composite's output and the post-processing images (AA, upscaling, sharpening,
+    /// TAA history), same size as the swapchain. `None` until the first swapchain.
     ///
-    /// One image (not one per frame in flight) is enough: all GPU work runs in order on one
+    /// One set (not one per frame in flight) is enough: all GPU work runs in order on one
     /// queue and the barriers in `render_frame` order "blit of frame N" before "compute of
-    /// frame N+1", so the frames never touch it at the same time.
-    storage_image: Option<Image>,
+    /// frame N+1", so the frames never touch them at the same time.
+    post_images: Option<PostImages>,
+    /// Anti-aliasing, render scale, sharpening ([`Renderer::set_post_settings`]).
+    post_settings: PostSettings,
+    /// Sub-pixel camera jitter of the TAA (Halton sequence position, last frame's offset).
+    jitter: Jitter,
+    /// Render and output size of the last rendered frame.
+    resolution: Option<((u32, u32), (u32, u32))>,
     /// The G-buffer and the denoiser's history images, same size as the swapchain (only
     /// the viewport's top-left part is used). `None` until the first swapchain.
     denoise_images: Option<DenoiseImages>,
@@ -314,6 +333,7 @@ impl Renderer {
             .collect::<Result<Vec<_>>>()?;
         let textures = TextureArray::new(&instance, &device, &allocator)?;
         let denoiser = Denoiser::new(&device)?;
+        let post = PostProcessor::new(&device, &allocator, denoiser.set_layout)?;
         let trace_pass = TracePass::new(
             &device,
             FRAMES_IN_FLIGHT,
@@ -339,13 +359,17 @@ impl Renderer {
 
         let mut renderer = Self {
             trace_pass,
+            post,
             denoiser,
             gpu_timer,
             pass_times: PassAccumulator::default(),
             overlay_pass,
             #[cfg(feature = "egui")]
             egui_pass,
-            storage_image: None,
+            post_images: None,
+            post_settings: PostSettings::default(),
+            jitter: Jitter::default(),
+            resolution: None,
             denoise_images: None,
             denoise_settings: DenoiseSettings::default(),
             history: History::default(),
@@ -547,6 +571,26 @@ impl Renderer {
         self.denoise_settings
     }
 
+    /// Set anti-aliasing, render scale and sharpening from the next frame on (cheap: call
+    /// it every frame). Out-of-range numbers are clamped ([`PostSettings::sanitized`]).
+    /// Changing the render scale or switching TAA on restarts the temporal histories.
+    pub fn set_post_settings(&mut self, settings: &PostSettings) {
+        self.post_settings = settings.sanitized();
+    }
+
+    /// The anti-aliasing / upscaling settings in use.
+    #[must_use]
+    pub fn post_settings(&self) -> PostSettings {
+        self.post_settings
+    }
+
+    /// Render resolution (traced and denoised) and output resolution (shown) of the last
+    /// rendered frame, `None` before the first one.
+    #[must_use]
+    pub fn resolution(&self) -> Option<((u32, u32), (u32, u32))> {
+        self.resolution
+    }
+
     /// Upload `scene` to the GPU (one BLAS per mesh, material and mesh-info tables, one
     /// TLAS instance per node), replacing the previous scene. Blocks until done: call it
     /// at load time, not every frame.
@@ -662,7 +706,7 @@ impl Renderer {
         if self.needs_recreate || self.swapchain.is_none() {
             self.recreate_swapchain()?;
         }
-        if self.swapchain.is_none() || self.storage_image.is_none() {
+        if self.swapchain.is_none() || self.post_images.is_none() {
             return Ok(()); // the surface has zero area right now
         }
         // CPU-only work first, so a bad handle is reported before any GPU state changes.
@@ -696,10 +740,12 @@ impl Renderer {
             self.wait_stats.traced += 1;
             for (label, t) in times {
                 self.pass_times.add(label, t);
-                if label == "trace" {
-                    self.wait_stats.trace_gpu += t;
-                } else {
-                    self.wait_stats.denoise_gpu += t;
+                match label {
+                    "trace" => self.wait_stats.trace_gpu += t,
+                    "temporal" | "variance" | "atrous" | "composite" => {
+                        self.wait_stats.denoise_gpu += t;
+                    }
+                    _ => self.wait_stats.post_gpu += t,
                 }
             }
         }
@@ -727,7 +773,9 @@ impl Renderer {
             )?;
         }
 
-        let (Some(swapchain), Some(storage)) = (&self.swapchain, &self.storage_image) else {
+        let (Some(swapchain), Some(post_images), Some(gbuffer)) =
+            (&self.swapchain, &self.post_images, &self.denoise_images)
+        else {
             self.motion.abandon();
             return Ok(()); // checked above
         };
@@ -837,8 +885,8 @@ impl Renderer {
             &self.instance_data,
         )?;
 
-        // 3b. Trace (only the viewport's pixels, into the images' top-left corner), then
-        // denoise and composite into the storage image.
+        // 3b. Trace (the viewport's pixels times the render scale, into the images'
+        // top-left corner), denoise and composite into the post chain's scene image.
         let full = Viewport {
             x: 0,
             y: 0,
@@ -849,32 +897,63 @@ impl Renderer {
             .viewport
             .unwrap_or(full)
             .clamped(extent.width, extent.height);
-        let traced = vk::Extent2D {
+        // Output resolution: the rectangle shown. Render resolution: what is traced.
+        let output = vk::Extent2D {
             width: view_rect.width,
             height: view_rect.height,
         };
-        let aspect = traced.width as f32 / traced.height.max(1) as f32;
-        let view_proj = dmath::view_projection(&params.camera_transform, params.fov_y, aspect);
+        let post_settings = self.post_settings;
+        let traced = crate::post::pass::render_size(output, &post_settings);
+        // The camera's aspect ratio is the *shown* rectangle's: rounding the render size
+        // may change its ratio by a hair, which must not stretch the picture (see
+        // `post::math::render_extent`).
+        let aspect = output.width as f32 / output.height.max(1) as f32;
         let settings = self.denoise_settings;
+        let temporal = post_settings.aa.is_temporal();
+        // TAA: shift the primary rays by a sub-pixel offset, a different one every frame
+        // (Halton 2,3), by shifting the projection the rays are built from. Everything
+        // else (motion vectors, the history's "last frame's camera") stays *unjittered*:
+        // the trace shader subtracts the jitter from the motion vectors, so a still
+        // camera has zero motion and the denoiser and TAA reproject at exact texel
+        // centers, never resampling (blurring) their histories by the jitter
+        // (docs/learn/15, "Jitter and the denoiser").
+        let jitter = self.jitter.current(
+            temporal,
+            pmath::jitter_phase_count(traced.height, output.height),
+        );
+        let traced_size = Vec2::new(traced.width as f32, traced.height as f32);
+        let unjittered = dmath::projection(params.fov_y, aspect);
+        let proj = pmath::jittered_projection(unjittered, jitter, traced_size);
+        let view_proj = unjittered * dmath::view_matrix(&params.camera_transform);
         let frame_state = FrameState {
             size: (traced.width, traced.height),
+            output_size: (output.width, output.height),
             camera_position: params.camera_transform.translation,
             denoise_enabled: settings.enabled,
+            temporal_aa: temporal,
         };
         let (reset, prev_view_proj) =
             self.history
                 .begin(&frame_state, view_proj, params.reset_history);
-        if let Some(reason) = reset {
-            log::debug!("Denoiser history reset: {reason:?}");
+        match reset {
+            // Rare and meaningful (play/stop, focus, teleport): visible in the normal log
+            // (and the remote `logs`), so tools can verify a cut really reset history.
+            Some(reason @ (ResetReason::Requested | ResetReason::CameraCut)) => {
+                log::info!("History reset: {reason:?}");
+            }
+            // Resizes happen every frame while an editor panel is dragged: debug only.
+            Some(reason) => log::debug!("History reset: {reason:?}"),
+            None => {}
         }
         let parity = self.history.parity();
         // Frame N+1's passes read what frame N's wrote (histories), and overwrite images
-        // frame N read: wait for all of the previous frame's compute work first. Barriers
-        // order everything earlier *in submission order* on this queue, so this covers
-        // the previous command buffer too.
-        record_compute_barrier(device, cmd);
-        record_to_general(device, cmd, storage.image);
-        let push = frame_push_constants(traced, params, prev_view_proj, parity);
+        // frame N read (with compute shaders, or with the blit/screenshot copy): wait for
+        // all of that first. Barriers order everything earlier *in submission order* on
+        // this queue, so this covers the previous command buffer too.
+        record_frame_start_barrier(device, cmd);
+        let mut push = frame_push_constants(traced, params, proj, prev_view_proj, parity);
+        push.jitter = jitter.to_array();
+        push.lod_bias = pmath::texture_lod_bias(temporal, traced.height, output.height);
         if let Some(timer) = &mut self.gpu_timer {
             timer.record_start(cmd, self.frame_index);
         }
@@ -914,12 +993,42 @@ impl Renderer {
             },
             traced,
         );
+        // The composite wrote the scene image; the post passes sample it.
+        record_compute_barrier(device, cmd);
+
+        // 3b'. Anti-aliasing, upscaling to the output size, sharpening.
+        let gbuffer_image = |image: &Image, format| UpscaleImage {
+            image: image.image,
+            view: image.view,
+            format,
+            size: traced,
+        };
+        let final_index = record_post(
+            &self.post,
+            cmd,
+            self.gpu_timer.as_mut().map(|t| (t, self.frame_index)),
+            &PostFrame {
+                settings: post_settings,
+                render_size: traced,
+                output_size: output,
+                jitter,
+                exposure,
+                reset: reset.is_some(),
+                gbuffer_parity: parity,
+                history_parity: parity,
+                gbuffer_set: self.denoiser.set,
+                depth: gbuffer_image(&gbuffer.depth_normal[parity as usize], DEPTH_NORMAL_FORMAT),
+                motion: gbuffer_image(&gbuffer.motion, MOTION_FORMAT),
+                images: post_images,
+            },
+        );
+        let final_image = post_images.image(final_index);
 
         // 3c. Copy to the swapchain image (into the viewport rectangle).
         let mut swap_state = record_blit_to_swapchain(
             device,
             cmd,
-            storage,
+            final_image,
             swap_image,
             view_rect,
             view_rect != full,
@@ -964,7 +1073,7 @@ impl Renderer {
                 cmd,
                 shot_source,
                 (swap_image, swap_state),
-                storage,
+                final_image,
                 buffer,
             );
         }
@@ -994,6 +1103,8 @@ impl Renderer {
         // Submitted: this frame is now "the previous frame" of the next one.
         self.history.commit(frame_state, view_proj);
         self.motion.commit();
+        self.jitter.commit();
+        self.resolution = Some(((traced.width, traced.height), (output.width, output.height)));
 
         // 5. Present: the presentation engine waits for `render_finished`, then shows it.
         let wait_semaphores = [render_finished];
@@ -1066,23 +1177,18 @@ impl Renderer {
         if let Some(swapchain) = &new {
             // Free the old images first (the device is idle): peak memory stays at one set.
             self.denoise_images = None;
-            self.storage_image = None;
-            // The ray traced image always matches the swapchain size, so the blit is 1:1.
-            let image = Image::new_2d(
-                &self.device,
-                &self.allocator,
-                "ray traced output",
-                swapchain.extent,
-                STORAGE_FORMAT,
-                // STORAGE: written by the compute shader. TRANSFER_SRC: blitted/copied out.
-                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
-            )?;
+            self.post_images = None;
+            // The post-processing images (the composite's output among them) match the
+            // swapchain size, so a full-scale frame fills them and the final blit is 1:1.
+            // At a render scale below 1 only their top-left part is traced.
+            let post = PostImages::new(&self.device, &self.allocator, swapchain.extent)?;
             // The G-buffer and denoiser images, same size; the denoiser's set points at
-            // them and at the output image (safe to rewrite: the device is idle).
+            // them and at the composite's output (safe to rewrite: the device is idle).
             let denoise = DenoiseImages::new(&self.device, &self.allocator, swapchain.extent)?;
-            self.denoiser.write_set(&denoise, image.view);
+            self.denoiser.write_set(&denoise, post.scene().view);
+            self.post.write_set(&post);
             self.denoise_images = Some(denoise);
-            self.storage_image = Some(image);
+            self.post_images = Some(post);
             // New, cleared images: no history.
             self.history.invalidate();
             // The overlay pipeline is built for one attachment format (normally unchanged).
@@ -1220,24 +1326,24 @@ fn create_frame_instances(
         .with_context(|| format!("failed to create the TLAS of frame slot {slot}"))
 }
 
-/// The camera matrices for one frame.
+/// The camera matrices for one frame, traced at `extent` (the render resolution).
 ///
 /// The shader turns pixels into rays, so it needs the *inverse* matrices: the inverse
 /// view matrix is simply the camera's own transform (camera space -> world space).
-/// `prev_view_proj` (last frame's camera, for motion vectors) and `parity` come from the
-/// denoiser's history.
+/// `proj` is the (possibly jittered) projection; `prev_view_proj` (last frame's camera,
+/// for motion vectors) and `parity` come from the history.
 fn frame_push_constants(
     extent: vk::Extent2D,
     params: &FrameParams,
+    proj: Mat4,
     prev_view_proj: Mat4,
     parity: u32,
 ) -> TracePushConstants {
     // Rotation + translation only: a scaled camera would distort the rays.
     let inv_view = dmath::camera_to_world(&params.camera_transform);
-    let aspect = extent.width as f32 / extent.height.max(1) as f32;
-    // Projection conventions differ per API. Vulkan's NDC has depth 0..1 and +y pointing
-    // *down*; using an OpenGL-style matrix (y up) would render the image upside down.
-    let proj = dmath::projection(params.fov_y, aspect);
+    // (Projection conventions differ per API. Vulkan's NDC has depth 0..1 and +y pointing
+    // *down*; an OpenGL-style matrix (y up) would render the image upside down. See
+    // `denoise::math::projection`.)
     TracePushConstants {
         inv_view,
         inv_proj: proj.inverse(),
@@ -1246,6 +1352,8 @@ fn frame_push_constants(
         time: params.time,
         pixel_spread: crate::pbr::pixel_spread_angle(params.fov_y, extent.height),
         parity,
+        lod_bias: 0.0,
+        jitter: [0.0; 2],
     }
 }
 
@@ -1322,27 +1430,28 @@ fn record_denoise(
     mark("composite");
 }
 
-/// Transition the storage image to GENERAL (the layout storage images need) before the
-/// composite pass writes it.
-fn record_to_general(device: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image) {
-    // Old layout UNDEFINED: we overwrite every pixel, so last frame's contents may be
-    // discarded. The previous frame's blit/copy *read* this image, and we are about to
-    // *write* it (write-after-read): an execution dependency on those transfer stages is
-    // enough, no memory access needs to be made visible (src access NONE).
-    let barrier = [vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-        .src_access_mask(vk::AccessFlags2::NONE)
+/// The first barrier of a frame. The previous frame's compute passes wrote images this
+/// frame reads (histories) or overwrites, and its blit / screenshot copy *read* the final
+/// post image, which this frame's passes may overwrite (write-after-read: an execution
+/// dependency on those transfer stages is enough, nothing needs to be made visible from
+/// a read). A global memory barrier covers every image at once.
+fn record_frame_start_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
+    let barrier = [vk::MemoryBarrier2::default()
+        .src_stage_mask(
+            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_TRANSFER,
+        )
+        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
         .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-        .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-        .old_layout(vk::ImageLayout::UNDEFINED)
-        .new_layout(vk::ImageLayout::GENERAL)
-        .image(image)
-        .subresource_range(color_subresource_range())];
-    // SAFETY: `cmd` is recording; the image is alive for the whole submission.
+        .dst_access_mask(
+            vk::AccessFlags2::SHADER_SAMPLED_READ
+                | vk::AccessFlags2::SHADER_STORAGE_READ
+                | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        )];
+    // SAFETY: `cmd` is recording.
     unsafe {
         device.cmd_pipeline_barrier2(
             cmd,
-            &vk::DependencyInfo::default().image_memory_barriers(&barrier),
+            &vk::DependencyInfo::default().memory_barriers(&barrier),
         );
     }
 }
@@ -1519,11 +1628,10 @@ fn record_transition(
     to
 }
 
-/// Blit the traced region of the storage image (`rect`'s size, at its top-left) into
-/// `rect` of the swapchain image. With `clear_first`, the whole swapchain image is cleared
-/// to dark grey before (the viewport does not cover it; GUI panels go on top). Leaves the
-/// storage image in TRANSFER_SRC and returns the swapchain image's state
-/// ([`ImageState::BLITTED`]).
+/// Blit the top-left `rect`-sized part of the final post image (in GENERAL, which
+/// allows transfers too) into `rect` of the swapchain image. With `clear_first`, the
+/// whole swapchain image is cleared to dark grey before (the viewport does not cover it;
+/// GUI panels go on top). Returns the swapchain image's state ([`ImageState::BLITTED`]).
 fn record_blit_to_swapchain(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
@@ -1540,16 +1648,17 @@ fn record_blit_to_swapchain(
         vk::PipelineStageFlags2::BLIT
     };
     let to_transfer = [
-        // Storage image: compute shader writes must be finished and visible to the
+        // Final image: compute shader writes must be finished and visible to the
         // transfer reads (read-after-write). ALL_TRANSFER covers both the blit and a
-        // possible screenshot copy.
+        // possible screenshot copy. It stays in GENERAL (no layout change), where the
+        // post passes keep it.
         vk::ImageMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
             .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
             .old_layout(vk::ImageLayout::GENERAL)
-            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .new_layout(vk::ImageLayout::GENERAL)
             .image(storage.image)
             .subresource_range(color_subresource_range()),
         // Swapchain image: UNDEFINED (we overwrite it all) -> TRANSFER_DST. The src stage
@@ -1629,7 +1738,7 @@ fn record_blit_to_swapchain(
         device.cmd_blit_image(
             cmd,
             storage.image,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::ImageLayout::GENERAL,
             swap_image,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             &blit,
@@ -1641,8 +1750,9 @@ fn record_blit_to_swapchain(
 
 /// Copy the screenshot's pixels into `buffer` and make them visible to the CPU once the
 /// frame's fence signals. From the swapchain image (`swap`: image + its current state,
-/// moved to TRANSFER_SRC first) or from the storage image (already TRANSFER_SRC, see
-/// [`record_blit_to_swapchain`]). Returns the swapchain image's new state.
+/// moved to TRANSFER_SRC first) or from the final post image (`storage`, GENERAL, made
+/// visible to transfers by [`record_blit_to_swapchain`]). Returns the swapchain image's
+/// new state.
 fn record_screenshot_copy(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
@@ -1652,13 +1762,13 @@ fn record_screenshot_copy(
     buffer: &Buffer,
 ) -> ImageState {
     let (swap_image, mut swap_state) = swap;
-    let src_image = match source {
+    let (src_image, src_layout) = match source {
         ShotSource::Swapchain(_) => {
             swap_state =
                 record_transition(device, cmd, swap_image, swap_state, ImageState::COPY_SOURCE);
-            swap_image
+            (swap_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
         }
-        ShotSource::Storage => storage.image,
+        ShotSource::Storage => (storage.image, vk::ImageLayout::GENERAL),
     };
     let extent = storage.extent; // same size as the swapchain image
     // Raw copy of the pixels, rows tightly packed (row length 0 = width).
@@ -1681,17 +1791,11 @@ fn record_screenshot_copy(
         .buffer(buffer.buffer)
         .offset(0)
         .size(vk::WHOLE_SIZE)];
-    // SAFETY: `cmd` is recording; the source image is in TRANSFER_SRC_OPTIMAL (barrier
-    // above, or the blit's); image and buffer outlive the submission (the renderer waits
+    // SAFETY: `cmd` is recording; the source image is in `src_layout` (barrier above, or
+    // GENERAL where the post passes keep it); image and buffer outlive the submission (the renderer waits
     // for the fence before dropping the buffer); the buffer holds width x height pixels.
     unsafe {
-        device.cmd_copy_image_to_buffer(
-            cmd,
-            src_image,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            buffer.buffer,
-            &region,
-        );
+        device.cmd_copy_image_to_buffer(cmd, src_image, src_layout, buffer.buffer, &region);
         device.cmd_pipeline_barrier2(
             cmd,
             &vk::DependencyInfo::default().buffer_memory_barriers(&to_host),

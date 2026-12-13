@@ -76,4 +76,4 @@ pub use player::{
     CurrentInput, MovementPlugin, Player, SharedCollision, player_bundle, player_movement_system,
     spawn_player,
 };
-pub use render_settings::{DebugView, RenderSettings};
+pub use render_settings::{AntiAliasing, DebugView, QualityPreset, RenderSettings};

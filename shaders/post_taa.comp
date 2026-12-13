@@ -1,0 +1,126 @@
+// Temporal anti-aliasing and upscaling (TAA / TAAU), one invocation per *output* pixel.
+//
+// The camera is jittered by a different sub-pixel offset every frame (Halton 2,3; the
+// primary ray of render pixel q goes through q + 0.5 + jitter), so over a few frames each
+// output pixel is covered by samples at many positions inside it: averaged, that is a
+// supersampled (antialiased) pixel, for the price of one ray per render pixel per frame.
+// The average is kept as a *history* image at output resolution:
+//
+//   history = mix(reprojected old history (clipped), this frame's samples, alpha)
+//
+// 1. Current frame: gather the 3x3 render pixels around the output pixel's center and
+//    weigh each by how close its jittered sample landed (distance in output pixels). At
+//    render scale < 1 this is the TAAU reconstruction: samples are scattered at render
+//    density, the weights put each where it really was. Three weightings of the same
+//    samples:
+//    - `color`: a *narrow* Gaussian, so the history accumulates (almost) point samples
+//      taken inside the output pixel. Over many frames those average to the pixel's true
+//      coverage: supersampling. A wide kernel here would blur every frame's contribution
+//      by its neighbors and the history would converge to a blurred image (our first
+//      version did that: brick textures went soft).
+//    - `confidence` = the best wide-kernel weight (Gaussian fit of a Blackman-Harris
+//      window, as in Unreal Engine 4) = how well this frame covered the output pixel. It
+//      scales the blend weight: output pixels a sample hit dead center this frame learn
+//      from it, the others mostly keep their history.
+//    - `fresh`: a wide kernel in *render* pixels, a smooth spatial upscale for pixels
+//      without history (disocclusions, camera cuts), which have nothing else.
+// 2. Reprojection: the motion vector of the *closest* surface in the 3x3 (so silhouettes
+//    move with the foreground object). The G-buffer's motion is unjittered (the trace
+//    subtracts the jitter, see docs/learn/15), so a still camera reads the history at
+//    exact pixel centers. Catmull-Rom history fetch.
+// 3. Rejection: the history must look like *something* in this frame's neighborhood. A
+//    box in YCoCg, mean +- gamma*sigma (variance clipping, Salvi 2016), intersected with
+//    the min/max box; history outside is pulled to the box along the line to its center.
+//    This is what stops ghosting (trails of things that moved away) without motion
+//    vectors having to be perfect.
+// 4. Blend weight: more current frame when moving fast (less resampling blur), times the
+//    confidence. Fresh pixels (reset, off-screen history, behind the camera) take the
+//    current reconstruction alone.
+//
+// CPU copies of the math with tests: post/math.rs. Inputs/outputs: post_common.glsl.
+#version 460
+
+#define DENOISE_SET 1
+#include "gbuffer.glsl"
+#include "post_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (c.x >= int(pc.output_size.x) || c.y >= int(pc.output_size.y)) {
+        return;
+    }
+    vec2 out_size = vec2(pc.output_size);
+    // Render pixels per output pixel (1 at native, 0.5 at half resolution).
+    vec2 to_render = vec2(pc.render_size) / out_size;
+    // This output pixel's center in (unjittered) render pixel coordinates.
+    vec2 center = (vec2(c) + 0.5) * to_render;
+    // The render pixel whose sample (q + 0.5 + jitter) lies nearest to it.
+    ivec2 q0 = ivec2(floor(center - pc.jitter));
+    ivec2 last = ivec2(pc.render_size) - 1;
+
+    vec3 color_sum = vec3(0.0);
+    float color_weight = 0.0;
+    vec3 fresh_sum = vec3(0.0);
+    float fresh_weight = 0.0;
+    float confidence = 0.0;
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    vec3 lo = vec3(1e9);
+    vec3 hi = vec3(-1e9);
+    float nearest_z = 1e30;
+    ivec2 nearest_q = clamp(q0, ivec2(0), last);
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 q = clamp(q0 + ivec2(x, y), ivec2(0), last);
+            vec3 color = texelFetch(sampler2D(post_tex[POST_SCENE], s_linear), q, 0).rgb;
+            // Where this sample really was, relative to the output pixel center, in
+            // render pixels and in output pixels.
+            vec2 d_render = vec2(q) + 0.5 + pc.jitter - center;
+            vec2 d = d_render / to_render;
+            float d2 = dot(d, d);
+            float w = exp(-TAA_COLOR_SHARPNESS * d2);
+            color_sum += color * w;
+            color_weight += w;
+            float wf = exp(-TAA_FILTER_SHARPNESS * dot(d_render, d_render));
+            fresh_sum += color * wf;
+            fresh_weight += wf;
+            confidence = max(confidence, exp(-TAA_FILTER_SHARPNESS * d2));
+            vec3 ycocg = rgb_to_ycocg(color);
+            m1 += ycocg;
+            m2 += ycocg * ycocg;
+            lo = min(lo, ycocg);
+            hi = max(hi, ycocg);
+            // Front-most surface (sky = 0 = infinitely far) for the motion vector.
+            float z = decode_depth(imageLoad(gb_depth_normal[pc.gbuffer_parity], q).xy);
+            if (z > 0.0 && z < nearest_z) {
+                nearest_z = z;
+                nearest_q = q;
+            }
+        }
+    }
+    vec3 current = color_sum / max(color_weight, 1e-20);
+    vec3 fresh = fresh_sum / max(fresh_weight, 1e-6);
+
+    // The scene's motion (unjittered), in output pixels. 1e4 marks "was behind last
+    // frame's camera".
+    vec2 motion = imageLoad(gb_motion, nearest_q).xy;
+    vec2 motion_out = motion / to_render;
+    vec2 prev = vec2(c) + 0.5 + motion_out;
+    bool valid = (pc.flags & POST_FLAG_RESET) == 0u && abs(motion.x) < 1e3
+                 && all(greaterThanEqual(prev, vec2(0.0))) && all(lessThan(prev, out_size));
+
+    vec3 result = fresh;
+    if (valid) {
+        vec3 history = max(sample_catmull_rom(pc.src, prev, pc.output_size), vec3(0.0));
+        vec3 mean = m1 / 9.0;
+        vec3 sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3(0.0)));
+        vec3 box_lo = max(mean - TAA_CLIP_GAMMA * sigma, lo);
+        vec3 box_hi = min(mean + TAA_CLIP_GAMMA * sigma, hi);
+        history = ycocg_to_rgb(clip_to_box(rgb_to_ycocg(history), box_lo, box_hi));
+        float alpha = taa_alpha(length(motion_out), confidence);
+        result = mix(history, current, alpha);
+    }
+    imageStore(post_img[pc.dst], c, vec4(max(result, vec3(0.0)), 1.0));
+}

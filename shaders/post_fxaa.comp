@@ -1,0 +1,201 @@
+// FXAA 3.11, "quality" variant, preset 29 (Timothy Lottes, NVIDIA, 2011), ported to a
+// compute shader from the published algorithm. One invocation per render pixel.
+//
+// FXAA looks at a single frame and finds *edges* by luma contrast:
+// 1. Local contrast: if the 4 direct neighbors and the pixel span less than a threshold
+//    (relative to the brightest, with an absolute floor for dark areas), it is not an
+//    edge: copy the pixel and stop. Most pixels exit here.
+// 2. Edge direction: horizontal or vertical, from second differences over the 3x3.
+//    Which side (up/down or left/right) the edge is on: the steeper gradient.
+// 3. Edge length: walk along the edge in both directions (bigger steps the further it
+//    goes, the preset's step table) until the luma along the edge's middle line changes
+//    by more than a quarter of the gradient: the two ends of the edge.
+// 4. Where along the edge this pixel is decides how far to shift the final sample
+//    toward the other side of the edge (0 at the ends of a staircase step, 0.5 in its
+//    middle): that turns a staircase into a ramp. A separate "sub-pixel" term blurs
+//    single-pixel features (a bright isolated pixel) by a fraction of the 3x3 average.
+// 5. One bilinear fetch at the shifted position: the hardware does the blend.
+//
+// Luma is the square root of the linear luminance (post_common.glsl: FXAA's thresholds
+// expect gamma-encoded values). Reads are clamped to the render rectangle.
+#version 460
+
+#include "post_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Sub-pixel aliasing removal: 0 off .. 1 soft; 0.75 is FXAA's default.
+const float SUBPIX = 0.75;
+// Minimum local contrast (relative to the brightest neighbor) that counts as an edge;
+// 0.166 is FXAA's default ("quality").
+const float EDGE_THRESHOLD = 0.166;
+// Darks below this absolute contrast are left alone (noise in shadows); 0.0833 = default.
+const float EDGE_THRESHOLD_MIN = 0.0833;
+// Preset 29: 12 search steps, step size in pixels.
+const int STEPS = 12;
+const float STEP_SIZE[STEPS] =
+    float[](1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
+
+vec2 texel;  // 1 / image size
+
+vec3 color_at(vec2 uv) {
+    // Clamp to the render rectangle (texel centers), never past it.
+    vec2 lo = 0.5 * texel;
+    vec2 hi = (vec2(pc.render_size) - 0.5) * texel;
+    return textureLod(sampler2D(post_tex[pc.src], s_linear), clamp(uv, lo, hi), 0.0).rgb;
+}
+
+float luma_at(vec2 uv) {
+    return perceptual_luma(color_at(uv));
+}
+
+float luma_off(vec2 uv, float x, float y) {
+    return luma_at(uv + vec2(x, y) * texel);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.render_size.x) || p.y >= int(pc.render_size.y)) {
+        return;
+    }
+    texel = post_texel_size();
+    vec2 pos_m = (vec2(p) + 0.5) * texel;
+    vec3 rgb_m = color_at(pos_m);
+    float luma_m = perceptual_luma(rgb_m);
+    float luma_s = luma_off(pos_m, 0.0, 1.0);
+    float luma_e = luma_off(pos_m, 1.0, 0.0);
+    float luma_n = luma_off(pos_m, 0.0, -1.0);
+    float luma_w = luma_off(pos_m, -1.0, 0.0);
+
+    // 1. Local contrast test.
+    float max_sm = max(luma_s, luma_m);
+    float min_sm = min(luma_s, luma_m);
+    float max_esm = max(luma_e, max_sm);
+    float min_esm = min(luma_e, min_sm);
+    float max_wn = max(luma_n, luma_w);
+    float min_wn = min(luma_n, luma_w);
+    float range_max = max(max_wn, max_esm);
+    float range_min = min(min_wn, min_esm);
+    float range = range_max - range_min;
+    if (range < max(EDGE_THRESHOLD_MIN, range_max * EDGE_THRESHOLD)) {
+        imageStore(post_img[pc.dst], p, vec4(rgb_m, 1.0));
+        return;
+    }
+
+    // 2. Direction of the edge from the full 3x3.
+    float luma_nw = luma_off(pos_m, -1.0, -1.0);
+    float luma_se = luma_off(pos_m, 1.0, 1.0);
+    float luma_ne = luma_off(pos_m, 1.0, -1.0);
+    float luma_sw = luma_off(pos_m, -1.0, 1.0);
+    float luma_ns = luma_n + luma_s;
+    float luma_we = luma_w + luma_e;
+    float subpix_rcp_range = 1.0 / range;
+    float subpix_nswe = luma_ns + luma_we;
+    float edge_horz1 = -2.0 * luma_m + luma_ns;
+    float edge_vert1 = -2.0 * luma_m + luma_we;
+    float luma_nese = luma_ne + luma_se;
+    float luma_nwne = luma_nw + luma_ne;
+    float edge_horz2 = -2.0 * luma_e + luma_nese;
+    float edge_vert2 = -2.0 * luma_n + luma_nwne;
+    float luma_nwsw = luma_nw + luma_sw;
+    float luma_swse = luma_sw + luma_se;
+    float edge_horz4 = abs(edge_horz1) * 2.0 + abs(edge_horz2);
+    float edge_vert4 = abs(edge_vert1) * 2.0 + abs(edge_vert2);
+    float edge_horz3 = -2.0 * luma_w + luma_nwsw;
+    float edge_vert3 = -2.0 * luma_s + luma_swse;
+    float edge_horz = abs(edge_horz3) + edge_horz4;
+    float edge_vert = abs(edge_vert3) + edge_vert4;
+    float subpix_nwswnese = luma_nwsw + luma_nese;
+    float length_sign = texel.x;
+    bool horz_span = edge_horz >= edge_vert;
+    float subpix_a = subpix_nswe * 2.0 + subpix_nwswnese;
+    if (!horz_span) {
+        luma_n = luma_w;
+        luma_s = luma_e;
+    } else {
+        length_sign = texel.y;
+    }
+    float subpix_b = subpix_a * (1.0 / 12.0) - luma_m;
+    float gradient_n = luma_n - luma_m;
+    float gradient_s = luma_s - luma_m;
+    float luma_nn = luma_n + luma_m;
+    float luma_ss = luma_s + luma_m;
+    bool pair_n = abs(gradient_n) >= abs(gradient_s);
+    float gradient = max(abs(gradient_n), abs(gradient_s));
+    if (pair_n) {
+        length_sign = -length_sign;
+    }
+    float subpix_c = clamp(abs(subpix_b) * subpix_rcp_range, 0.0, 1.0);
+
+    // 3. Walk along the edge (on the line between this pixel and its neighbor across
+    //    the edge) in both directions.
+    vec2 pos_b = pos_m;
+    vec2 off_np = horz_span ? vec2(texel.x, 0.0) : vec2(0.0, texel.y);
+    if (!horz_span) {
+        pos_b.x += length_sign * 0.5;
+    } else {
+        pos_b.y += length_sign * 0.5;
+    }
+    vec2 pos_n = pos_b - off_np * STEP_SIZE[0];
+    vec2 pos_p = pos_b + off_np * STEP_SIZE[0];
+    float subpix_d = -2.0 * subpix_c + 3.0;
+    float luma_end_n = luma_at(pos_n);
+    float subpix_e = subpix_c * subpix_c;
+    float luma_end_p = luma_at(pos_p);
+    if (!pair_n) {
+        luma_nn = luma_ss;
+    }
+    float gradient_scaled = gradient * (1.0 / 4.0);
+    float luma_mm = luma_m - luma_nn * 0.5;
+    float subpix_f = subpix_d * subpix_e;
+    bool luma_m_lt_zero = luma_mm < 0.0;
+    luma_end_n -= luma_nn * 0.5;
+    luma_end_p -= luma_nn * 0.5;
+    bool done_n = abs(luma_end_n) >= gradient_scaled;
+    bool done_p = abs(luma_end_p) >= gradient_scaled;
+    if (!done_n) {
+        pos_n -= off_np * STEP_SIZE[1];
+    }
+    if (!done_p) {
+        pos_p += off_np * STEP_SIZE[1];
+    }
+    for (int i = 2; i < STEPS && (!done_n || !done_p); ++i) {
+        if (!done_n) {
+            luma_end_n = luma_at(pos_n) - luma_nn * 0.5;
+        }
+        if (!done_p) {
+            luma_end_p = luma_at(pos_p) - luma_nn * 0.5;
+        }
+        done_n = abs(luma_end_n) >= gradient_scaled;
+        done_p = abs(luma_end_p) >= gradient_scaled;
+        if (!done_n) {
+            pos_n -= off_np * STEP_SIZE[i];
+        }
+        if (!done_p) {
+            pos_p += off_np * STEP_SIZE[i];
+        }
+    }
+
+    // 4. Where along the edge are we? Shift the sample across the edge accordingly.
+    float dst_n = horz_span ? pos_m.x - pos_n.x : pos_m.y - pos_n.y;
+    float dst_p = horz_span ? pos_p.x - pos_m.x : pos_p.y - pos_m.y;
+    bool good_span_n = (luma_end_n < 0.0) != luma_m_lt_zero;
+    float span_length = dst_p + dst_n;
+    bool good_span_p = (luma_end_p < 0.0) != luma_m_lt_zero;
+    float span_length_rcp = 1.0 / span_length;
+    bool direction_n = dst_n < dst_p;
+    float dst = min(dst_n, dst_p);
+    bool good_span = direction_n ? good_span_n : good_span_p;
+    float subpix_g = subpix_f * subpix_f;
+    float pixel_offset = dst * (-span_length_rcp) + 0.5;
+    float subpix_h = subpix_g * SUBPIX;
+    float pixel_offset_good = good_span ? pixel_offset : 0.0;
+    float pixel_offset_subpix = max(pixel_offset_good, subpix_h);
+    if (!horz_span) {
+        pos_m.x += pixel_offset_subpix * length_sign;
+    } else {
+        pos_m.y += pixel_offset_subpix * length_sign;
+    }
+    // 5. The blend is one bilinear fetch.
+    imageStore(post_img[pc.dst], p, vec4(color_at(pos_m), 1.0));
+}

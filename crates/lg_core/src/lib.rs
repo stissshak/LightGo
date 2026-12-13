@@ -4,6 +4,7 @@
 //!
 //! - [`FixedClock`] / [`Tick`]: the fixed-timestep clock. Gameplay counts ticks and uses
 //!   [`FixedClock::dt`], never wall-clock time, so every machine simulates the same steps.
+//! - [`config`]: where per-user settings files live.
 //! - [`log_init`]: `env_logger` setup (`RUST_LOG`); [`log_capture`]: the in-memory ring of
 //!   recent log lines that remote tools read.
 //!
@@ -22,6 +23,7 @@
 //! assert!((clock.dt() - 1.0 / 64.0).abs() < 1e-9);
 //! ```
 
+pub mod config;
 pub mod log_capture;
 pub mod log_init;
 pub mod time;

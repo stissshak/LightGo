@@ -125,11 +125,14 @@ impl Device {
         let mut ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
         let mut rt_pipeline =
             vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true);
-        // Vulkan 1.0 features: index an *array* of storage images with a value that is the
-        // same for the whole dispatch (the denoiser picks "this frame's" or "last frame's"
-        // copy of an image with a push constant, see `denoise/pass.rs`).
-        let core =
-            vk::PhysicalDeviceFeatures::default().shader_storage_image_array_dynamic_indexing(true);
+        // Vulkan 1.0 features: index an *array* of storage images (and of sampled images)
+        // with a value that is the same for the whole dispatch (the denoiser picks "this
+        // frame's" or "last frame's" copy of an image with a push constant, see
+        // `denoise/pass.rs`; the post passes pick their source and destination images
+        // that way, see `post/pass.rs`).
+        let core = vk::PhysicalDeviceFeatures::default()
+            .shader_storage_image_array_dynamic_indexing(true)
+            .shader_sampled_image_array_dynamic_indexing(true);
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(core)
             .push_next(&mut v12)
@@ -305,6 +308,10 @@ fn evaluate(
         (
             core.shader_storage_image_array_dynamic_indexing,
             "shaderStorageImageArrayDynamicIndexing",
+        ),
+        (
+            core.shader_sampled_image_array_dynamic_indexing,
+            "shaderSampledImageArrayDynamicIndexing",
         ),
         (v13.dynamic_rendering, "dynamicRendering"),
         (v13.synchronization2, "synchronization2"),
