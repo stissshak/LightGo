@@ -62,7 +62,7 @@ fn scripted_input(tick: Tick) -> lg_engine::PlayerInput {
             input.move_axis = Vec2::new(1.0, 0.0);
             input.look_delta = Vec2::new(-0.03, 0.0); // + yaw = turn left, so - = right
             // Pressing on every other tick = a fresh press within 1 tick of landing.
-            input.jump = t % 2 == 0;
+            input.jump = t.is_multiple_of(2);
         }
         _ => input.move_axis = Vec2::new(1.0, 1.0),
     }
@@ -82,7 +82,7 @@ struct EveryTick;
 
 fn report_system(world: &mut World) {
     let tick = world.resource::<CurrentTick>().unwrap().0;
-    if tick.0 % 32 == 0 || tick.0 == 1 || world.resource::<EveryTick>().is_some() {
+    if tick.0.is_multiple_of(32) || tick.0 == 1 || world.resource::<EveryTick>().is_some() {
         for (player, s) in world.query_ref::<(&Player, &MoveState)>() {
             println!(
                 "tick {:>3} ({:4.2} s) player {}: pos ({:>6.2}, {:>5.2}, {:>6.2})  speed {:>5.2} m/s  {}{}",

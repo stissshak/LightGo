@@ -3,6 +3,7 @@ name = "lg_math"
 description = "LightGo math: glam re-export plus engine types."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
