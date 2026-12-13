@@ -345,9 +345,8 @@ fn arena_demo_scene_round_trips_and_its_pad_reaches_the_platform() {
 
     // Pickups: 2 health, 1 armor, 1 rocket launcher, 2 ammo; same after the round trip.
     let items = lg_game::level_pickups(&level).unwrap();
-    let count = |f: fn(&lg_engine::PickupKind) -> bool| {
-        items.items.iter().filter(|i| f(&i.kind)).count()
-    };
+    let count =
+        |f: fn(&lg_engine::PickupKind) -> bool| items.items.iter().filter(|i| f(&i.kind)).count();
     use lg_engine::PickupKind as K;
     assert_eq!(count(|k| matches!(k, K::Health { .. })), 2);
     assert_eq!(count(|k| matches!(k, K::Armor { .. })), 1);
@@ -355,8 +354,16 @@ fn arena_demo_scene_round_trips_and_its_pad_reaches_the_platform() {
     assert_eq!(count(|k| matches!(k, K::Ammo { .. })), 2);
     let items2 = lg_engine::PickupItems::from_world(&world2, lg_game::TICK_RATE_HZ);
     assert_eq!(
-        items2.items.iter().map(|i| (i.position, i.kind)).collect::<Vec<_>>(),
-        items.items.iter().map(|i| (i.position, i.kind)).collect::<Vec<_>>()
+        items2
+            .items
+            .iter()
+            .map(|i| (i.position, i.kind))
+            .collect::<Vec<_>>(),
+        items
+            .items
+            .iter()
+            .map(|i| (i.position, i.kind))
+            .collect::<Vec<_>>()
     );
 
     // Stand on the platform pad (8.75, -4) and do nothing: launched onto the platform,

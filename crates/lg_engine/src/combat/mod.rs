@@ -31,8 +31,8 @@ pub use projectile::{Impact, ImpactKind, Projectile, splash_factor, step_project
 pub use ray::{ray_aabb, raycast_world};
 pub use weapon::{
     ALL_WEAPONS, FireMode, HitscanDef, LAUNCHER, Loadout, NUM_WEAPONS, ProjectileDef, RIFLE,
-    RecoilDef, Shot, WEAPONS, WeaponDef, WeaponState, shot_direction, view_direction,
-    weapon_bit, weapon_step,
+    RecoilDef, Shot, WEAPONS, WeaponDef, WeaponState, shot_direction, view_direction, weapon_bit,
+    weapon_step,
 };
 
 /// Health of a freshly spawned player, and the cap of normal health pickups.

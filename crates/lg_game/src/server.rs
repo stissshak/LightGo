@@ -17,10 +17,9 @@
 //! 5. `replication.tick()`: every player moves by exactly one input.
 //! 6. Combat, after movement: weapons fire with the input just simulated, lag-compensated
 //!    hitscan, rockets, damage, deaths, knockback. Kill feed / spawns go out on the
-//!    reliable channel; hit markers and explosions ride in the snapshots.
-//! 6b. Pickups ([`crate::pickups`]): alive players touching available items take them
-//!    (lowest id wins a tie); the availability bitset and pickup events ride in the
-//!    snapshots.
+//!    reliable channel; hit markers and explosions ride in the snapshots. Then pickups
+//!    ([`crate::pickups`]): alive players touching available items take them (lowest
+//!    id wins a tie); the availability bitset and pickup events ride in the snapshots.
 //! 7. One snapshot per client (it differs per client: own state + delta baseline).
 //! 8. `transport.flush(now)`: put everything queued this tick on the wire *now*, not a
 //!    tick later.

@@ -215,9 +215,7 @@ impl Loadout {
     /// Everything owned at spawn (the pre-pickup behaviour; tests of the launcher use it).
     #[must_use]
     pub const fn all() -> Self {
-        Self {
-            owned: ALL_WEAPONS,
-        }
+        Self { owned: ALL_WEAPONS }
     }
 }
 
@@ -565,10 +563,7 @@ mod tests {
         let mut s = s;
         assert!(s.grant_weapon(LAUNCHER));
         let def = WEAPONS[usize::from(LAUNCHER)];
-        assert_eq!(
-            (s.ammo[1], s.reserve[1]),
-            (def.magazine, def.spawn_reserve)
-        );
+        assert_eq!((s.ammo[1], s.reserve[1]), (def.magazine, def.spawn_reserve));
         let (t, _) = weapon_step(&s, &input(Buttons::NONE, 2), true);
         assert_eq!(t.slot, LAUNCHER);
         // Owned already: a second weapon pickup is ammo, until the reserve is full.

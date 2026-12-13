@@ -30,7 +30,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use lg_core::Tick;
 use lg_engine::combat::{
     FireMode, Hitboxes, ImpactKind, Loadout, MAX_HEALTH, Projectile, RESPAWN_TICKS, WEAPONS,
-    WeaponState, absorb_damage, hitboxes, raycast_world, shot_direction, splash_factor, step_projectile, weapon_step,
+    WeaponState, absorb_damage, hitboxes, raycast_world, shot_direction, splash_factor,
+    step_projectile, weapon_step,
 };
 use lg_engine::{AabbWorld, MoveConfig, MoveState};
 use lg_math::Vec3;

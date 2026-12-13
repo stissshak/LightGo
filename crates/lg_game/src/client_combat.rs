@@ -286,7 +286,9 @@ impl ClientCombat {
     ) -> (WeaponState, Option<Shot>) {
         match self.own.and_then(|o| o.respawn_tick) {
             Some(r) if tick < r => (*prev, None),
-            Some(r) if tick == r => weapon_step(&WeaponState::spawn_with(&self.loadout), input, true),
+            Some(r) if tick == r => {
+                weapon_step(&WeaponState::spawn_with(&self.loadout), input, true)
+            }
             _ => weapon_step(prev, input, true),
         }
     }

@@ -47,9 +47,8 @@ use lg_math::Vec3;
 
 use super::DecodeError;
 use super::messages::{
-    ItemStates,
-    GameEvent, InputMessage, MAX_SNAPSHOT_EVENTS, OwnCombat, ProjectileState, PublicCombat,
-    RemotePlayer, Snapshot,
+    GameEvent, InputMessage, ItemStates, MAX_SNAPSHOT_EVENTS, OwnCombat, ProjectileState,
+    PublicCombat, RemotePlayer, Snapshot,
 };
 
 /// Identifies a connected client (and its player). Assigned by the transport/integration.

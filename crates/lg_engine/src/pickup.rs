@@ -279,7 +279,10 @@ mod tests {
         assert_eq!(v.health, 200);
         assert!(!apply_pickup(&mega, &mut v));
         let mut v = vitals(150);
-        assert!(!apply_pickup(&small, &mut v), "overhealed: small health useless");
+        assert!(
+            !apply_pickup(&small, &mut v),
+            "overhealed: small health useless"
+        );
     }
 
     #[test]

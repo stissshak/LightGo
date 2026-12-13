@@ -193,7 +193,10 @@ mod tests {
         assert!(!rep.items().available(0), "published for snapshots");
         // Still standing on it: nothing until tick 110, then taken again on that tick.
         for tick in 11..110 {
-            assert!(p.tick(Tick(tick), &me, &cfg, &mut combat, &mut rep).is_empty());
+            assert!(
+                p.tick(Tick(tick), &me, &cfg, &mut combat, &mut rep)
+                    .is_empty()
+            );
             assert!(!p.states().available(0));
         }
         let t = p.tick(Tick(110), &me, &cfg, &mut combat, &mut rep);
@@ -202,8 +205,14 @@ mod tests {
         // Full health: the next respawn stays on the floor.
         let away = [(1, Vec3::new(10.0, 0.0, 0.0), false)];
         let _ = p.tick(Tick(209), &away, &cfg, &mut combat, &mut rep);
-        assert!(p.tick(Tick(210), &me, &cfg, &mut combat, &mut rep).is_empty());
-        assert!(p.states().available(0), "useless to a full-health player: stays");
+        assert!(
+            p.tick(Tick(210), &me, &cfg, &mut combat, &mut rep)
+                .is_empty()
+        );
+        assert!(
+            p.states().available(0),
+            "useless to a full-health player: stays"
+        );
     }
 
     #[test]
@@ -231,10 +240,10 @@ mod tests {
         // Every client is told.
         for id in [3, 5] {
             let ev = rep.snapshot_for(id).unwrap().events;
-            assert!(ev.iter().any(|e| matches!(
-                e.kind,
-                GameEventKind::Pickup { item: 0, player: 5 }
-            )));
+            assert!(
+                ev.iter()
+                    .any(|e| matches!(e.kind, GameEventKind::Pickup { item: 0, player: 5 }))
+            );
         }
     }
 
@@ -247,7 +256,10 @@ mod tests {
         combat.fighter_mut(1).unwrap().respawn_tick = Some(Tick(500));
         let cfg = MoveConfig::default();
         let players = [(1, Vec3::ZERO, false), (2, Vec3::new(3.0, 0.0, 0.0), false)];
-        assert!(p.tick(Tick(1), &players, &cfg, &mut combat, &mut rep).is_empty());
+        assert!(
+            p.tick(Tick(1), &players, &cfg, &mut combat, &mut rep)
+                .is_empty()
+        );
         let players = [(1, Vec3::ZERO, false), (2, Vec3::new(0.3, 0.0, 0.0), false)];
         let t = p.tick(Tick(2), &players, &cfg, &mut combat, &mut rep);
         assert_eq!(t[0].player, 2);
@@ -259,7 +271,13 @@ mod tests {
         let (mut p, mut combat, mut rep) =
             setup(vec![item(0.0, PickupKind::Armor { amount: 50 }, 100)], &[1]);
         let cfg = MoveConfig::default();
-        let _ = p.tick(Tick(1), &[(1, Vec3::ZERO, false)], &cfg, &mut combat, &mut rep);
+        let _ = p.tick(
+            Tick(1),
+            &[(1, Vec3::ZERO, false)],
+            &cfg,
+            &mut combat,
+            &mut rep,
+        );
         assert_eq!(combat.fighter(1).unwrap().armor, 50);
         assert_eq!(rep.snapshot_for(1).unwrap().own_combat.unwrap().armor, 50);
     }

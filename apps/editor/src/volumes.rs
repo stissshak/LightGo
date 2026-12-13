@@ -471,9 +471,7 @@ const EXIT_OFFSET: Vec3 = Vec3::new(6.0, 0.0, 0.0);
 pub fn local_bounds(kind: Kind) -> Aabb {
     match kind {
         Kind::JumpPad | Kind::Teleporter => Aabb::new(PAD_SCALE * -0.5, PAD_SCALE * 0.5),
-        Kind::Trigger | Kind::Exit | Kind::Pickup => {
-            Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5))
-        }
+        Kind::Trigger | Kind::Exit | Kind::Pickup => Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5)),
     }
 }
 

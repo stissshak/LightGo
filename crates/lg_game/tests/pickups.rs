@@ -24,7 +24,7 @@ use lg_ecs::World;
 use lg_engine::combat::LAUNCHER;
 use lg_engine::demo::box_room;
 use lg_engine::{Pickup, PickupItems, PickupKind, PlayerInput};
-use lg_game::{GameSound, GameServer, MAX_PLAYERS, NetSession, NetStatus, TICK_RATE_HZ};
+use lg_game::{GameServer, GameSound, MAX_PLAYERS, NetSession, NetStatus, TICK_RATE_HZ};
 use lg_math::{Transform, Vec2, Vec3};
 use lg_net::transport::{
     LinkConditions, MemoryNetwork, Server, ServerConfig, SimConfig, SimulatedSocket, Socket,
@@ -262,7 +262,10 @@ fn health_pack_is_taken_and_respawns_for_everyone_without_corrections() {
     );
     assert_eq!(st.corrections - moves_settled, 0);
     assert_eq!(ws.weapon_corrections - weapons_settled, 0);
-    assert!(a.session.combat().weapon().owns(LAUNCHER), "client owns it too");
+    assert!(
+        a.session.combat().weapon().owns(LAUNCHER),
+        "client owns it too"
+    );
     let hud = a.session.hud();
     assert_eq!(hud.health, 65);
 }
