@@ -59,6 +59,7 @@ void main() {
     // The render pixel whose sample (q + 0.5 + jitter) lies nearest to it.
     ivec2 q0 = ivec2(floor(center - pc.jitter));
     ivec2 last = ivec2(pc.render_size) - 1;
+    float color_k = taa_color_sharpness(to_render.y);
 
     vec3 color_sum = vec3(0.0);
     float color_weight = 0.0;
@@ -80,7 +81,7 @@ void main() {
             vec2 d_render = vec2(q) + 0.5 + pc.jitter - center;
             vec2 d = d_render / to_render;
             float d2 = dot(d, d);
-            float w = exp(-TAA_COLOR_SHARPNESS * d2);
+            float w = exp(-color_k * d2);
             color_sum += color * w;
             color_weight += w;
             float wf = exp(-TAA_FILTER_SHARPNESS * dot(d_render, d_render));

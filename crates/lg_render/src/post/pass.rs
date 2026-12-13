@@ -623,6 +623,8 @@ fn upload_lookup_texture(
 pub struct Jitter {
     /// Frames rendered so far.
     frame: u32,
+    /// The offset the last traced frame used (A-SVGF re-traces last frame's samples).
+    last: Vec2,
 }
 
 impl Jitter {
@@ -634,6 +636,11 @@ impl Jitter {
         } else {
             Vec2::ZERO
         }
+    }
+
+    /// The jitter of the previous traced frame, then remember `used` as this frame's.
+    pub fn swap_last(&mut self, used: Vec2) -> Vec2 {
+        std::mem::replace(&mut self.last, used)
     }
 
     /// The frame was submitted: next time, the next offset.

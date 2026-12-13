@@ -25,6 +25,7 @@ const uint VIEW_HISTORY = 4u;
 const uint VIEW_VARIANCE = 5u;
 const uint VIEW_NORMALS = 6u;
 const uint VIEW_DEPTH = 7u;
+const uint VIEW_GRADIENT = 8u;
 
 // Narkowicz's fit of the ACES filmic curve (see docs/learn/12): [0, inf) -> [0, 1).
 vec3 tonemap_aces(vec3 x) {
@@ -96,6 +97,15 @@ void main() {
         // Near = white, 10 m = mid grey, far = black.
         color = z > 0.0 ? display(vec3(10.0 / (10.0 + z))) : vec3(0.0);
         break;
+    case VIEW_GRADIENT: {
+        // A-SVGF temporal gradient λ (written by the temporal pass): black = lighting
+        // unchanged (history kept), red -> yellow = changed (history cut). Grey = sky
+        // or the gradients are off.
+        float l = imageLoad(lit_base, p).r;
+        color = z > 0.0 && denoised ? display(vec3(min(2.0 * l, 1.0), max(2.0 * l - 1.0, 0.0), 0.0))
+                                    : display(vec3(0.15));
+        break;
+    }
     default:  // VIEW_FINAL
         color = tonemap_aces((diffuse * albedo.rgb + specular + base) * pc.exposure);
         break;

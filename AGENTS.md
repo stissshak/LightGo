@@ -164,12 +164,14 @@ Extra glTF files for a scene go in its `mesh_libraries` (names `<stem>/<mesh>/<p
 
 **Denoiser** (`docs/learn/14-denoising.md`, `crates/lg_render/src/denoise/`): `rt_scene.comp`
 writes a G-buffer + split lighting (`shaders/gbuffer.glsl`, one descriptor set); four
-compute passes (`denoise_*.comp`) filter it. The binding table in `denoise/pass.rs`, the
-push constants (`DenoisePush` 64 B, trace push 224 B) and the CPU math copies in
+compute passes (`denoise_*.comp`) filter it, plus A-SVGF temporal gradients (the trace's
+`gradient_mode` dispatch before the trace + `denoise_gradient.comp`; docs/learn/14 9b).
+The binding table in `denoise/pass.rs`, the
+push constants (`DenoisePush` 64 B, trace push 236 B) and the CPU math copies in
 `denoise/math.rs` have tests that tie them to the shaders: change both together. Moving
 things need a stable `key` (`LevelInstance`/`DynamicInstance`) for motion vectors; a
 teleport/cut of the camera sets `FrameParams::reset_history`. Debug with
-`LIGHTGO_DEBUG_VIEW=motion|history|variance|noisy|...`; per-pass GPU ms are in the
+`LIGHTGO_DEBUG_VIEW=motion|history|variance|noisy|gradient|...`; per-pass GPU ms are in the
 client's once-a-second log line.
 
 **Anti-aliasing / upscaling** (`docs/learn/15-anti-aliasing-and-upscaling.md`,

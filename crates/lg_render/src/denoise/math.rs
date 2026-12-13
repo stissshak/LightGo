@@ -372,6 +372,89 @@ pub fn luminance(c: Vec3) -> f32 {
     c.dot(Vec3::new(0.2126, 0.7152, 0.0722))
 }
 
+// ---- A-SVGF temporal gradients (docs/learn/14, "Temporal gradients") -------------------
+
+/// Side of a gradient *stratum* in pixels: the image is cut into 3x3 tiles and one pixel
+/// per tile is re-shaded each frame (1/9 of the lighting cost of the trace).
+pub const GRADIENT_STRATUM: u32 = 3;
+
+/// Gradient image size (strata per row / column) for a `size`-pixel frame: partial tiles
+/// at the right and bottom edges count (their chosen pixel may fall outside: skipped).
+#[must_use]
+pub fn gradient_extent(size: (u32, u32)) -> (u32, u32) {
+    (
+        size.0.div_ceil(GRADIENT_STRATUM),
+        size.1.div_ceil(GRADIENT_STRATUM),
+    )
+}
+
+/// A small integer hash (Wellons' "lowbias32"): turns a stratum's coordinates into a
+/// per-stratum phase so neighboring strata do not pick the same pixel in the same frame
+/// (a regular pattern would show as a grid in the reconstructed gradient).
+#[must_use]
+pub fn hash_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
+}
+
+/// Which pixel of stratum `stratum` is re-shaded in frame `frame` (CPU copy of
+/// `gradient_pixel` in rt_scene.comp). Rotating: (per-stratum phase + frame) mod 9, so
+/// every pixel of a tile gets its turn within 9 frames (the gradient sees all of it) and
+/// the pixel differs from last frame's.
+#[must_use]
+pub fn gradient_pixel(stratum: (u32, u32), frame: u32) -> (u32, u32) {
+    let phase = hash_u32(stratum.0 ^ stratum.1.wrapping_mul(0x9e37_79b9));
+    let k = phase.wrapping_add(frame) % (GRADIENT_STRATUM * GRADIENT_STRATUM);
+    (
+        stratum.0 * GRADIENT_STRATUM + k % GRADIENT_STRATUM,
+        stratum.1 * GRADIENT_STRATUM + k / GRADIENT_STRATUM,
+    )
+}
+
+/// Smallest luminance the normalization divides by: below it (black, unlit) a tiny
+/// absolute change would read as a huge relative one.
+pub const GRADIENT_MIN_LUMINANCE: f32 = 1e-3;
+
+/// The normalized temporal gradient λ in `[0, 1]` (Schied et al. 2018, eq. 5): how much
+/// the lighting changed, relative to its size. `delta` = |new - old| luminance of the
+/// same sample (same random numbers, same surface point) shaded this frame and last
+/// frame, `max` = max(new, old); both *filtered* over neighboring strata first (sums of
+/// deltas over sums of maxima, which is more robust than averaging ratios). 0 = the
+/// lighting is the same (keep the history), 1 = it changed completely (drop it).
+#[must_use]
+pub fn gradient_lambda(delta: f32, max: f32) -> f32 {
+    if max.is_nan() || delta.is_nan() {
+        return 0.0;
+    }
+    (delta.abs() / max.max(GRADIENT_MIN_LUMINANCE)).clamp(0.0, 1.0)
+}
+
+/// How a gradient λ changes the temporal blend (CPU copy of the temporal shader): the
+/// new frame's weight moves from `alpha` toward 1 (`(1 - λ) α + λ`), and the history
+/// length shrinks by (1 - λ) (at least 1), so the pixel's history also *stays* young
+/// for a while and the spatial filter and `1 / len` alpha keep it responsive.
+#[must_use]
+pub fn gradient_temporal(alpha: f32, history_len: f32, lambda: f32) -> (f32, f32) {
+    let l = lambda.clamp(0.0, 1.0);
+    let a = alpha + (1.0 - alpha) * l;
+    (a, (history_len * (1.0 - l)).max(1.0))
+}
+
+/// The 3-tap B-spline-ish kernel [1/4, 1/2, 1/4] of the gradient à-trous passes, as 2D
+/// weights for tap offsets -1..=1 (product of the 1D weights).
+#[must_use]
+pub fn gradient_kernel(dx: i32, dy: i32) -> f32 {
+    let w = |d: i32| if d == 0 { 0.5 } else { 0.25 };
+    w(dx) * w(dy)
+}
+
+/// Gradient à-trous iterations (steps 1, 2, 4 strata = up to ±7 strata = ±21 pixels).
+pub const GRADIENT_ATROUS_ITERATIONS: u32 = 3;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +736,70 @@ mod tests {
         // One sample: unchanged.
         assert!(close(filtered_variance(&[0.7], &[2.0]), 2.0, 1e-6));
         assert!(close(luminance(Vec3::ONE), 1.0, 1e-6));
+    }
+
+    #[test]
+    fn gradient_strata_cover_the_image_and_rotate() {
+        assert_eq!(gradient_extent((1920, 1080)), (640, 360));
+        assert_eq!(gradient_extent((10, 4)), (4, 2));
+        // Each stratum visits all 9 of its pixels in 9 consecutive frames, inside the tile.
+        for stratum in [(0, 0), (5, 7), (639, 359)] {
+            let mut seen = std::collections::HashSet::new();
+            for frame in 100..109 {
+                let (x, y) = gradient_pixel(stratum, frame);
+                assert!(x / 3 == stratum.0 && y / 3 == stratum.1);
+                seen.insert((x, y));
+                // Never the same pixel two frames in a row.
+                assert_ne!(gradient_pixel(stratum, frame + 1), (x, y));
+            }
+            assert_eq!(seen.len(), 9);
+        }
+        // Neighbors do not all pick the same offset in one frame.
+        let offsets: std::collections::HashSet<_> = (0..16)
+            .map(|i| {
+                let (x, y) = gradient_pixel((i, 3), 42);
+                (x % 3, y % 3)
+            })
+            .collect();
+        assert!(offsets.len() >= 5, "{offsets:?}");
+        // Must match the shader's copy of the hash.
+        let glsl = include_str!("../../../../shaders/rt_scene.comp");
+        assert!(glsl.contains("0x7feb352du") && glsl.contains("0x846ca68bu"));
+    }
+
+    #[test]
+    fn gradient_normalization() {
+        assert_eq!(gradient_lambda(0.0, 1.0), 0.0);
+        assert_eq!(gradient_lambda(1.0, 1.0), 1.0); // lit -> black: changed completely
+        assert!((gradient_lambda(0.25, 1.0) - 0.25).abs() < 1e-6);
+        // Scale invariant: the same relative change in a dim and a bright area.
+        assert!((gradient_lambda(0.02, 0.1) - gradient_lambda(2.0, 10.0)).abs() < 1e-6);
+        // Black stays calm (no division by ~0), garbage is ignored.
+        assert!(gradient_lambda(1e-5, 0.0) < 0.02);
+        assert_eq!(gradient_lambda(f32::NAN, 1.0), 0.0);
+        assert_eq!(gradient_lambda(-0.5, 1.0), 0.5);
+        assert_eq!(gradient_lambda(3.0, 1.0), 1.0);
+    }
+
+    #[test]
+    fn gradient_cuts_the_history() {
+        // No change: the blend is untouched.
+        assert_eq!(gradient_temporal(0.1, 32.0, 0.0), (0.1, 32.0));
+        // Full change: only the new frame, history restarts.
+        assert_eq!(gradient_temporal(0.1, 32.0, 1.0), (1.0, 1.0));
+        let (a, len) = gradient_temporal(0.1, 32.0, 0.5);
+        assert!((a - 0.55).abs() < 1e-6 && (len - 16.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gradient_kernel_is_normalized() {
+        let mut sum = 0.0;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                sum += gradient_kernel(dx, dy);
+            }
+        }
+        assert!((sum - 1.0).abs() < 1e-6);
+        assert_eq!(gradient_kernel(0, 0), 0.25);
     }
 }

@@ -47,8 +47,8 @@ use crate::denoise::history::{
     FrameState, History, KeySpace, MotionTracker, ResetReason, affine_rows,
 };
 use crate::denoise::pass::{
-    DEPTH_NORMAL_FORMAT, DenoiseImages, DenoisePush, Denoiser, FLAG_RESET, MOTION_FORMAT, PING,
-    PONG, Pass, record_compute_barrier,
+    DEPTH_NORMAL_FORMAT, DenoiseImages, DenoisePush, Denoiser, FLAG_GRADIENT, FLAG_RESET,
+    MOTION_FORMAT, PING, PONG, Pass, record_compute_barrier,
 };
 use crate::denoise::{DenoiseSettings, MAX_HISTORY, MOMENTS_ALPHA, math as dmath};
 use crate::dynamic::{
@@ -742,7 +742,8 @@ impl Renderer {
                 self.pass_times.add(label, t);
                 match label {
                     "trace" => self.wait_stats.trace_gpu += t,
-                    "temporal" | "variance" | "atrous" | "composite" => {
+                    "gradient" | "grad_filter" | "temporal" | "variance" | "atrous"
+                    | "composite" => {
                         self.wait_stats.denoise_gpu += t;
                     }
                     _ => self.wait_stats.post_gpu += t,
@@ -921,6 +922,7 @@ impl Renderer {
             temporal,
             pmath::jitter_phase_count(traced.height, output.height),
         );
+        let prev_jitter = self.jitter.swap_last(jitter);
         let traced_size = Vec2::new(traced.width as f32, traced.height as f32);
         let unjittered = dmath::projection(params.fov_y, aspect);
         let proj = pmath::jittered_projection(unjittered, jitter, traced_size);
@@ -957,6 +959,37 @@ impl Renderer {
         if let Some(timer) = &mut self.gpu_timer {
             timer.record_start(cmd, self.frame_index);
         }
+        // A-SVGF temporal gradients (docs/learn/14): *before* the trace, because it
+        // compares with last frame's noisy lighting, which the trace overwrites. Needs a
+        // history (nothing to compare with after a reset) and the denoiser.
+        let gradients = settings.enabled && settings.temporal_gradients && reset.is_none();
+        if gradients {
+            let (w, h) = dmath::gradient_extent((traced.width, traced.height));
+            let gradient_push = TracePushConstants {
+                gradient_mode: 1,
+                // Re-trace last frame's sample position, not this frame's (see the
+                // field's doc): the same surface point, so only lighting can differ.
+                gradient_offset: (prev_jitter - jitter).to_array(),
+                ..push
+            };
+            self.trace_pass.record(
+                cmd,
+                self.frame_index,
+                self.textures.set,
+                self.denoiser.set,
+                &gradient_push,
+                vk::Extent2D {
+                    width: w,
+                    height: h,
+                },
+            );
+            if let Some(timer) = &mut self.gpu_timer {
+                timer.mark(cmd, self.frame_index, "gradient");
+            }
+            // The gradient pass read `lit_diffuse`, which the trace overwrites (a
+            // write-after-read hazard), and wrote the gradient image.
+            record_compute_barrier(device, cmd);
+        }
         self.trace_pass.record(
             cmd,
             self.frame_index,
@@ -979,7 +1012,10 @@ impl Renderer {
             DenoisePush {
                 render_size: [traced.width, traced.height],
                 cur: parity,
-                flags: if reset.is_some() { FLAG_RESET } else { 0 },
+                // FLAG_GRADIENT: record_denoise reconstructs the gradient image the
+                // gradient pass wrote, and the temporal pass uses it.
+                flags: if reset.is_some() { FLAG_RESET } else { 0 }
+                    | if gradients { FLAG_GRADIENT } else { 0 },
                 temporal_alpha: settings.temporal_alpha,
                 moments_alpha: MOMENTS_ALPHA.max(settings.temporal_alpha),
                 exposure,
@@ -1354,6 +1390,8 @@ fn frame_push_constants(
         parity,
         lod_bias: 0.0,
         jitter: [0.0; 2],
+        gradient_offset: [0.0; 2],
+        gradient_mode: 0,
     }
 }
 
@@ -1395,7 +1433,43 @@ fn record_denoise(
             denoiser.dispatch(cmd, pass, &push, extent);
             record_compute_barrier(device, cmd);
         };
-        pass(Pass::Temporal, 0, PING, 0);
+        // A-SVGF: reconstruct the gradient image (written by the trace's gradient pass
+        // into PONG, one texel per 3x3 stratum) with a few à-trous passes at that small
+        // size: PONG -> PING -> PONG -> history[cur]. history[cur] is free until the
+        // first à-trous pass below (this frame's history is written there; last frame's,
+        // which the temporal pass reads, is history[1 - cur]); PING is the temporal
+        // pass's output, so the result must not end there.
+        let gradients = base.flags & FLAG_GRADIENT != 0;
+        let mut gradient_src = 0;
+        if gradients {
+            let (w, h) = dmath::gradient_extent((extent.width, extent.height));
+            let strata = vk::Extent2D {
+                width: w,
+                height: h,
+            };
+            let chain = [(PONG, PING), (PING, PONG), (PONG, cur)];
+            debug_assert_eq!(chain.len() as u32, dmath::GRADIENT_ATROUS_ITERATIONS);
+            for (i, (src, dst)) in chain.into_iter().enumerate() {
+                let push = DenoisePush {
+                    src,
+                    dst,
+                    step_size: 1 << i,
+                    ..base
+                };
+                denoiser.dispatch(cmd, Pass::Gradient, &push, strata);
+                record_compute_barrier(device, cmd);
+            }
+            gradient_src = cur;
+            mark("grad_filter");
+        }
+        let push = DenoisePush {
+            src: gradient_src,
+            dst: PING,
+            step_size: 0,
+            ..base
+        };
+        denoiser.dispatch(cmd, Pass::Temporal, &push, extent);
+        record_compute_barrier(device, cmd);
         mark("temporal");
         let iterations = settings.atrous_iterations;
         pass(

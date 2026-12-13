@@ -211,17 +211,19 @@ Every denoiser trades **noise** (too little averaging) against **ghosting and bl
   temporal reuse at all.
 - `atrous_iterations` (0..5, default 5): fewer = sharper but noisier.
 - `denoiser`: off shows the raw image (also `LIGHTGO_DENOISE=0` in the client).
+- `temporal_gradients` (default on): A-SVGF, section 9b. Client:
+  `LIGHTGO_TEMPORAL_GRADIENTS=0` turns it off.
 - `debug_view`: `Final`, `Noisy` (raw), `Lighting` (filtered lighting, no albedo),
   `MotionVectors`, `HistoryLength` (red = new, green = 32 frames), `Variance`,
-  `Normals`, `Depth`. Editor: View > Debug view. Client: `LIGHTGO_DEBUG_VIEW=history`.
+  `Normals`, `Depth`, `Gradient` (A-SVGF λ: black = unchanged, red/yellow = changed).
+  Editor: View > Debug view. Client: `LIGHTGO_DEBUG_VIEW=history`.
 
 Known ghosting cases (classic SVGF limits):
 
 - **Moving shadows on static surfaces**: the floor under a running player is static, so
-  its history passes every check, but the shadow on it moved. It lags by a few frames
-  (softened trail). The fix is A-SVGF's *temporal gradients* (Schied 2018): re-trace a
-  few pixels with last frame's random numbers and shorten history where the result
-  changed. A candidate for M7b.
+  its history passes every check, but the shadow on it moved. Without help it lags by a
+  few frames (softened trail). Fixed by A-SVGF's *temporal gradients*, section 9b (on by
+  default; `temporal_gradients` turns them off for comparison).
 - **Unkeyed dynamic objects** (rocket effects) count as static: their history is
   rejected by the id/depth checks, so they look noisier, not smeared.
 - **Glossy highlights** under fast camera motion are slightly soft (short clamped history).
@@ -229,6 +231,83 @@ Known ghosting cases (classic SVGF limits):
 
 Because the variance and history drive the blur, a disoccluded strip is blurrier for a
 few frames. At 100+ FPS this is hardly visible.
+
+## 9b. Temporal gradients (A-SVGF)
+
+**The problem.** SVGF decides "may I reuse last frame's value here?" by looking at the
+*surface*: same object, similar depth, similar normal. That catches disocclusions, but not
+a *lighting* change on an unchanged surface. A player walks between a lamp and a wall: the
+wall did not move, every history test passes, and the wall keeps blending the old (lit)
+value into the new (shadowed) one for ~1/alpha = 10 frames. The shadow trails behind the
+player like a smear.
+
+**Why not just compare this frame with last frame's value?** Because both are *noisy*
+(one or two shadow rays per pixel): a penumbra pixel flips between lit and unlit every
+frame by chance. A plain difference would be "changed" everywhere there is noise, and we
+would throw away exactly the history the denoiser needs.
+
+**The trick (Schied et al. 2018).** Make the noise identical on purpose. Our random
+numbers are a deterministic function of (pixel, light, frame counter): `shadow_base_sample`
+in `rt_scene.comp`. If we shade *the same surface point* with *the same random numbers* as
+last frame, the shadow rays go to exactly the same points on the light. Any difference in
+the result can then only come from the scene: an occluder moved, a light moved or changed.
+That difference is the **temporal gradient**.
+
+How we do it (`gradient_pass()` in `rt_scene.comp`, CPU copies in `denoise/math.rs`):
+
+1. **Strata.** Re-shading every pixel would double the lighting cost. The image is cut into
+   3x3 tiles (*strata*), and one pixel per tile is re-shaded: 1/9 of the cost. Which pixel
+   rotates every frame (`gradient_pixel`: per-tile phase from an integer hash + frame
+   counter), so within 9 frames every pixel of the tile has been tested, and neighboring
+   tiles do not all pick the same position (that would show as a grid).
+2. **Same sample.** The pass runs as its own dispatch of the trace shader (`gradient_mode`
+   push constant), one invocation per stratum, *before* the normal trace, because it needs
+   last frame's noisy lighting (`lit_diffuse`), which the trace then overwrites. It shoots
+   the primary ray through *last frame's* jittered position of that pixel
+   (`gradient_offset` = last jitter - this jitter: with TAA every frame's ray goes through
+   a different sub-pixel point, and a sub-pixel move alone changes normal-mapped shading
+   enough to look like "changed" everywhere; we measured exactly that before adding the
+   offset). Then it follows the motion vector back to the pixel `pp` that saw this point
+   last frame, checks it saw the same object, and shades with `pp`'s random numbers
+   (`g_frame_back = 1`).
+   The paper *forward*-projects last frame's sample (same barycentrics on the moved
+   triangle); our backward version is simpler and exact for a still camera, a sub-pixel
+   approximation for a moving one.
+3. **Normalize.** Output per stratum: `delta = |new - old|` and `max(new, old)` in
+   luminance. λ = delta / max (`gradient_lambda`): 0 = same lighting, 1 = changed
+   completely (lit -> black). Relative, so a dim corner and a bright floor are judged alike.
+4. **Reconstruct.** One sample per tile, and some tiles have none (sky, disocclusion): three
+   à-trous passes at tile resolution (steps 1, 2, 4 tiles; `denoise_gradient.comp`) blur
+   numerator and denominator *separately* (a ratio of sums is much less noisy than a sum of
+   ratios: one dark sample with a tiny denominator would otherwise dominate). Holes are
+   filled by their neighbors (validity is filtered along).
+5. **Use it.** The temporal pass reads λ at its pixel's tile: the new frame's weight
+   becomes `(1 - λ)·alpha + λ` and the history length shrinks to `len·(1 - λ)`
+   (`gradient_temporal`). The shorter history also makes the variance estimate and the
+   `1/len` minimum alpha react for the next few frames, and the spatial filter blurs more
+   there, hiding the extra noise of the fresh pixels.
+
+**Where the images live.** No new memory: the raw gradient goes into the `PONG` scratch
+image (free until the variance pass), the à-trous chain is PONG -> PING -> PONG ->
+`history[cur]` (this frame's diffuse history is only written later, by the first à-trous
+pass of the main filter), and the temporal pass reads it from there.
+
+**What it costs and what it fixes** (1920x1137, lights_demo with 4 bots, TAA, RTX 4060
+Laptop; the GPU clocks vary a lot at a capped frame rate, so ranges): gradient re-shade
+0.08-0.19 ms, gradient filter 0.02-0.04 ms, ~0.1-0.23 ms in total. Screenshots:
+`target/screenshots/asvgf/` (`compare_crops_noisy_lighting_history.png`: raw lighting,
+filtered lighting off/on, history length off/on around a walking bot's shadow;
+`debug_view_gradient.png`). With gradients the shadow's leading and trailing edges stay
+close to where the raw image has them, and the history view shows the history being cut
+exactly along the moving shadow; static areas keep their full history (black in the
+gradient view).
+
+**Limits.** λ is per tile and blurred, so a fresh pixel's neighbors also lose some history
+(slightly noisier right around moving shadows: the intended trade). Only the *diffuse*
+lighting is compared; specular reuses the diffuse λ. The gradient à-trous has no
+edge-stopping (the paper uses SVGF's weights there too); "changed" bleeds a few pixels
+across geometric edges. Camera motion makes the backward projection approximate, which
+can read as a small gradient on normal-mapped surfaces while turning.
 
 ## 10. Measurements
 
@@ -281,7 +360,8 @@ makes this denoiser resample its history (section 3 there).
 - Schied et al., "Spatiotemporal Variance-Guided Filtering: Real-Time Reconstruction for
   Path-Traced Global Illumination", HPG 2017.
 - Schied et al., "Gradient Estimation for Real-Time Adaptive Temporal Filtering"
-  (A-SVGF), HPG 2018.
+  (A-SVGF), HPG 2018 (section 9b).
+- Wellons, "Prospecting for Hash Functions" (the `lowbias32` integer hash).
 - Dammertz et al., "Edge-Avoiding À-Trous Wavelet Transform for fast Global Illumination
   Filtering", HPG 2010.
 - Cigolle et al., "A Survey of Efficient Representations for Independent Unit Vectors"

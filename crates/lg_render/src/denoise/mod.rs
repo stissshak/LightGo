@@ -37,6 +37,10 @@ pub struct DenoiseSettings {
     pub temporal_alpha: f32,
     /// What to show instead of (or on the way to) the final image.
     pub debug_view: DebugView,
+    /// A-SVGF temporal gradients: detect where the *lighting* changed (a shadow moving
+    /// over a static wall) and drop the history there, so moving shadows do not lag.
+    /// Costs a re-shade of 1 pixel in 9 plus three tiny filter passes.
+    pub temporal_gradients: bool,
 }
 
 /// Default [`DenoiseSettings::atrous_iterations`].
@@ -59,6 +63,7 @@ impl Default for DenoiseSettings {
             atrous_iterations: DEFAULT_ATROUS_ITERATIONS,
             temporal_alpha: DEFAULT_TEMPORAL_ALPHA,
             debug_view: DebugView::Final,
+            temporal_gradients: true,
         }
     }
 }
@@ -99,11 +104,13 @@ pub enum DebugView {
     Normals,
     /// Linear view depth: near = white.
     Depth,
+    /// A-SVGF temporal gradient: black = lighting unchanged, red/yellow = changed.
+    Gradient,
 }
 
 impl DebugView {
     /// Every view, in menu order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Final,
         Self::Noisy,
         Self::Lighting,
@@ -112,6 +119,7 @@ impl DebugView {
         Self::Variance,
         Self::Normals,
         Self::Depth,
+        Self::Gradient,
     ];
 
     /// The number the composite shader switches on (`VIEW_*` there).
@@ -132,6 +140,7 @@ impl DebugView {
             Self::Variance => "variance",
             Self::Normals => "normals",
             Self::Depth => "depth",
+            Self::Gradient => "gradient",
         }
     }
 
@@ -162,6 +171,7 @@ mod tests {
         // The composite shader's constants.
         assert_eq!(DebugView::Final.index(), 0);
         assert_eq!(DebugView::Depth.index(), 7);
+        assert_eq!(DebugView::Gradient.index(), 8);
     }
 
     #[test]

@@ -51,6 +51,8 @@ const GROUP_SIZE: u32 = 8;
 /// | 208    | parity (which copy of the double-buffered G-buffer images to write) |
 /// | 212    | lod_bias (added to every texture LOD; negative with TAA) |
 /// | 216    | jitter (vec2: TAA sub-pixel offset of the primary rays, render pixels) |
+/// | 224    | gradient_offset (vec2: last frame's jitter - this frame's, gradient pass only) |
+/// | 232    | gradient_mode (1: the A-SVGF temporal gradient pass, one invocation per 3x3) |
 ///
 /// Lighting (sun, lights, sky, exposure) used to live here too; it moved into the
 /// lighting buffer (binding 5, see `lights.rs`), which has room for hundreds of lights.
@@ -75,12 +77,22 @@ pub struct TracePushConstants {
     /// The sub-pixel offset `inv_proj` applies to the rays (zero without TAA). The shader
     /// subtracts it from the motion vectors, so they hold the scene's motion only.
     pub jitter: [f32; 2],
+    /// Gradient pass only: last frame's jitter minus this frame's (render pixels). The
+    /// re-shaded sample must be *the same surface point* as last frame's, or the
+    /// sub-pixel move alone (normal maps, texture detail, shadow edges) reads as a
+    /// lighting change: with TAA every pixel would look "changed". Shifting the ray by
+    /// this puts it where last frame's ray of that pixel went (exact for a still camera).
+    pub gradient_offset: [f32; 2],
+    /// 1: run as the A-SVGF temporal gradient pass instead of the normal trace: one
+    /// invocation per 3x3 stratum, re-shading one pixel with last frame's random numbers
+    /// (docs/learn/14, "Temporal gradients"). 0: the normal trace.
+    pub gradient_mode: u32,
 }
 
 impl TracePushConstants {
     /// Size in bytes: three 4x4 float matrices, a uvec2, two floats, a uint, a float and
-    /// a vec2 (8-byte aligned: it lands at 216 right after `lod_bias`).
-    const SIZE: u32 = 3 * 64 + 2 * 4 + 2 * 4 + 4 + 4 + 2 * 4;
+    /// a vec2 (8-byte aligned: it lands at 216 right after `lod_bias`), a vec2, a uint.
+    const SIZE: u32 = 3 * 64 + 2 * 4 + 2 * 4 + 4 + 4 + 2 * 4 + 2 * 4 + 4;
 
     /// Serialize in the shader's layout. Built field by field rather than by casting the
     /// struct to bytes, so no `unsafe` (and no padding surprises) are involved.
@@ -97,6 +109,8 @@ impl TracePushConstants {
             .chain(self.parity.to_ne_bytes())
             .chain(self.lod_bias.to_ne_bytes())
             .chain(self.jitter.iter().flat_map(|f| f.to_ne_bytes()))
+            .chain(self.gradient_offset.iter().flat_map(|f| f.to_ne_bytes()))
+            .chain(self.gradient_mode.to_ne_bytes())
             .collect()
     }
 }
@@ -379,6 +393,8 @@ mod tests {
             parity: 1,
             lod_bias: -0.5,
             jitter: [0.125, -0.375],
+            gradient_offset: [0.25, 0.5],
+            gradient_mode: 1,
         };
         let bytes = push.to_bytes();
         assert_eq!(bytes.len(), TracePushConstants::SIZE as usize);
@@ -395,5 +411,7 @@ mod tests {
         assert_eq!(u32_at(208), 1); // parity
         assert_eq!(float_at(212), -0.5); // lod_bias
         assert_eq!((float_at(216), float_at(220)), (0.125, -0.375)); // jitter
+        assert_eq!((float_at(224), float_at(228)), (0.25, 0.5)); // gradient_offset
+        assert_eq!(u32_at(232), 1); // gradient_mode
     }
 }
