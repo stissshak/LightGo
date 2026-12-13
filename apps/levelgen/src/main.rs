@@ -279,7 +279,11 @@ fn build_glb(boxes: &[BoxSpec]) -> Result<Vec<u8>> {
             { "bufferView": 2, "componentType": UNSIGNED_INT, "count": indices.len(), "type": "SCALAR" }
         ]
     });
-    let mut json_bytes = serde_json::to_vec(&root)?;
+    // Sort object keys before writing. The workspace enables serde_json's `preserve_order`
+    // (so tools see fields in declaration order); sorting here keeps the generated file
+    // byte-identical to the committed one no matter how the `json!` literals above are
+    // ordered, so `committed_level_is_up_to_date` only fails on real content changes.
+    let mut json_bytes = serde_json::to_vec(&sort_keys(root))?;
 
     // --- GLB container ---
     // Chunks must be 4-byte aligned: pad JSON with spaces (still valid JSON), BIN with 0.
@@ -322,6 +326,19 @@ fn main() -> Result<()> {
         glb.len()
     );
     Ok(())
+}
+
+/// Recursively sort every object's keys (alphabetically), giving a canonical JSON form.
+fn sort_keys(v: Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(entries.into_iter().map(|(k, v)| (k, sort_keys(v))).collect())
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(sort_keys).collect()),
+        other => other,
+    }
 }
 
 #[cfg(test)]

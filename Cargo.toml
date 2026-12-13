@@ -43,8 +43,11 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # glTF 2.0 parsing (lg_assets). No default features: we read buffers ourselves and do not
 # need its image decoding; "utils" gives the typed accessor readers.
 gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
-# JSON: apps/levelgen (glTF chunk), lg_reflect / lg_command (values, commands, scenes).
-serde_json = "1"
+# JSON: apps/levelgen (glTF chunk), lg_reflect / lg_command (values, commands, scenes),
+# lg_remote / apps/mcp (wire protocols). `preserve_order`: `serde_json::Value` objects keep
+# insertion order instead of sorting keys, so schemas and replies list fields in declaration
+# order (`translation, rotation, scale`; `x, y, z`), which humans and LLMs read far better.
+serde_json = { version = "1", features = ["preserve_order"] }
 # Serialization framework (lg_reflect `Value`, lg_command commands and scene files).
 serde = { version = "1", features = ["derive"] }
 # Proc-macro toolkit for `#[derive(Reflect)]` (crates/lg_reflect_derive).

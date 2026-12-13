@@ -66,9 +66,9 @@ impl History {
     /// response, or `{"error": {"kind", "message"}}`. The one-call entry point for text
     /// front-ends (the CLI example, an MCP server).
     ///
-    /// Returns text rather than a `serde_json::Value` on purpose: `serde_json::Value`
-    /// sorts object keys alphabetically, while serializing the response directly keeps
-    /// declaration order (`translation, rotation, scale`; `x, y, z`).
+    /// Field order is declaration order (`translation, rotation, scale`; `x, y, z`): the
+    /// workspace enables serde_json's `preserve_order`, so even `serde_json::Value` keeps
+    /// it. See [`History::execute_value`] for the structured variant used by tools.
     pub fn execute_json(&mut self, world: &mut World, text: &str) -> String {
         let result = Command::from_json(text).and_then(|cmd| self.execute(world, &cmd));
         let json = match result {
