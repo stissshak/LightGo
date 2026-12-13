@@ -119,7 +119,11 @@ impl Device {
             .dynamic_rendering(true)
             // Simpler, more explicit barriers and queue submission (vkCmdPipelineBarrier2,
             // vkQueueSubmit2).
-            .synchronization2(true);
+            .synchronization2(true)
+            // `discard` in a fragment shader compiles to "demote to helper invocation" for
+            // Vulkan 1.3 targets (the pixel stops writing but still helps its 2x2 quad
+            // compute derivatives): the raster pass's alpha test (docs/learn/18).
+            .shader_demote_to_helper_invocation(true);
         let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
             .acceleration_structure(true);
         let mut ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
@@ -315,6 +319,10 @@ fn evaluate(
         ),
         (v13.dynamic_rendering, "dynamicRendering"),
         (v13.synchronization2, "synchronization2"),
+        (
+            v13.shader_demote_to_helper_invocation,
+            "shaderDemoteToHelperInvocation",
+        ),
         (v12.buffer_device_address, "bufferDeviceAddress"),
         (v12.runtime_descriptor_array, "runtimeDescriptorArray"),
         (

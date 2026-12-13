@@ -748,7 +748,7 @@ impl Renderer {
             for (label, t) in times {
                 self.pass_times.add(label, t);
                 match label {
-                    "trace" | "raster" => self.wait_stats.trace_gpu += t,
+                    "trace" | "raster" | "shade" => self.wait_stats.trace_gpu += t,
                     "gradient" | "grad_filter" | "temporal" | "variance" | "atrous"
                     | "composite" => {
                         self.wait_stats.denoise_gpu += t;
@@ -1031,7 +1031,9 @@ impl Renderer {
             raster_primary,
         );
         if let Some(timer) = &mut self.gpu_timer {
-            timer.mark(cmd, self.frame_index, "trace");
+            // Raster path: this pass shades the visibility buffer (no primary rays).
+            let label = if raster_primary { "shade" } else { "trace" };
+            timer.mark(cmd, self.frame_index, label);
         }
         record_compute_barrier(device, cmd);
         let exposure = self.lighting.exposure();

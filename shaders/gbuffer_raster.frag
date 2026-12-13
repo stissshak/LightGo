@@ -30,6 +30,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Ma
 };
 
 layout(location = 0) in vec2 v_uv;
+layout(location = 1) flat in uint v_triangle;
 layout(location = 0) out uvec2 out_visibility;
 
 void main() {
@@ -46,5 +47,5 @@ void main() {
             discard;
         }
     }
-    out_visibility = uvec2(pc.instance_id + 1u, uint(gl_PrimitiveID));
+    out_visibility = uvec2(pc.instance_id + 1u, v_triangle);
 }
