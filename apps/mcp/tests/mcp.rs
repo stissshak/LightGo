@@ -92,7 +92,7 @@ fn handshake_list_and_call_through_serve() {
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "spawn",
             "arguments": {"name": "Box", "components": {"Transform": {"translation": [1, 2, 3]}}}}}),
         json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}),
-        json!({"jsonrpc": "2.0", "id": 5, "method": "resources/list"}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "sampling/createMessage"}),
     ]
     .iter()
     .map(Value::to_string)
@@ -115,6 +115,14 @@ fn handshake_list_and_call_through_serve() {
         "echoes a known version"
     );
     assert!(init["capabilities"]["tools"].is_object());
+    assert!(init["capabilities"]["resources"].is_object());
+    assert!(init["capabilities"]["prompts"].is_object());
+    assert!(
+        init["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("lightgo://guide")
+    );
     assert_eq!(init["serverInfo"]["name"], "lightgo-mcp");
     assert!(init["instructions"].as_str().unwrap().contains("status"));
 
@@ -174,6 +182,205 @@ fn handshake_list_and_call_through_serve() {
     assert_eq!(replies[4]["error"]["code"], -32601);
     assert_eq!(replies[5]["error"]["code"], -32700);
     assert!(replies[5]["id"].is_null());
+}
+
+#[test]
+fn resources_list_and_read() {
+    let root = temp_root("resources");
+    let mut s = offline_server(&root);
+    let list = rpc(&mut s, 1, "resources/list", json!({}));
+    let uris: Vec<&str> = list["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        uris,
+        [
+            "lightgo://guide",
+            "lightgo://level-conventions",
+            "lightgo://catalog"
+        ]
+    );
+    let templates = rpc(&mut s, 2, "resources/templates/list", json!({}));
+    assert_eq!(templates["result"]["resourceTemplates"], json!([]));
+
+    let guide = rpc(
+        &mut s,
+        3,
+        "resources/read",
+        json!({"uri": "lightgo://guide"}),
+    );
+    let c = &guide["result"]["contents"][0];
+    assert_eq!(c["uri"], "lightgo://guide");
+    assert_eq!(c["mimeType"], "text/markdown");
+    assert!(c["text"].as_str().unwrap().contains("## 4. Recipes"));
+    let conv = rpc(
+        &mut s,
+        4,
+        "resources/read",
+        json!({"uri": "lightgo://level-conventions"}),
+    );
+    assert!(
+        conv["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("floor_cube/0")
+    );
+
+    // The catalog is generated from the offline world's registry, with examples that
+    // the tools accept as they are.
+    ok(
+        &mut s,
+        "set_resource",
+        json!({"resource": "MoveConfig", "path": "gravity", "value": 15}),
+    );
+    let cat = rpc(
+        &mut s,
+        5,
+        "resources/read",
+        json!({"uri": "lightgo://catalog"}),
+    );
+    let c = &cat["result"]["contents"][0];
+    assert_eq!(c["mimeType"], "application/json");
+    let cat: Value = serde_json::from_str(c["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cat["mode"], "offline");
+    assert!(
+        cat["meshes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("crate_cube/0"))
+    );
+    let comps = cat["components"].as_array().unwrap();
+    for name in ["Transform", "StaticMesh", "BoxCollider", "MaterialOverride"] {
+        let entry = comps.iter().find(|c| c["name"] == name).unwrap();
+        assert!(
+            entry["schema"].is_object() && entry["default_value"].is_object(),
+            "{entry}"
+        );
+        ok(
+            &mut s,
+            "spawn",
+            json!({"name": format!("example_{name}"), "components": {name: entry["minimal_example"]}}),
+        );
+    }
+    let mc = cat["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "MoveConfig")
+        .unwrap();
+    assert_eq!(mc["present"], true);
+    assert_eq!(mc["default_value"]["gravity"], 15.0, "current value");
+
+    let missing = rpc(
+        &mut s,
+        6,
+        "resources/read",
+        json!({"uri": "lightgo://nope"}),
+    );
+    assert_eq!(missing["error"]["code"], -32002);
+    assert!(
+        missing["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("lightgo://guide")
+    );
+    let bad = rpc(&mut s, 7, "resources/read", json!({}));
+    assert_eq!(bad["error"]["code"], -32602);
+}
+
+#[test]
+fn prompts_list_and_get() {
+    let root = temp_root("prompts");
+    let mut s = offline_server(&root);
+    let list = rpc(&mut s, 1, "prompts/list", json!({}));
+    let prompts = list["result"]["prompts"].as_array().unwrap();
+    let names: Vec<&str> = prompts
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["build_level", "inspect_and_fix", "tour_level"]);
+    assert_eq!(prompts[0]["arguments"][0]["name"], "description");
+    assert_eq!(prompts[0]["arguments"][0]["required"], true);
+    assert_eq!(prompts[2]["arguments"], json!([]));
+
+    let got = rpc(
+        &mut s,
+        2,
+        "prompts/get",
+        json!({"name": "build_level", "arguments": {"description": "a tower with a spiral staircase"}}),
+    );
+    let messages = got["result"]["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["role"], "user");
+    let text = messages[0]["content"]["text"].as_str().unwrap();
+    assert!(text.contains("a tower with a spiral staircase") && text.contains("save_scene"));
+    // The conventions travel along as an embedded resource.
+    assert_eq!(messages[1]["content"]["type"], "resource");
+    assert_eq!(
+        messages[1]["content"]["resource"]["uri"],
+        "lightgo://level-conventions"
+    );
+
+    let fix = rpc(
+        &mut s,
+        3,
+        "prompts/get",
+        json!({"name": "inspect_and_fix", "arguments": {"problem": "I fall through the floor"}}),
+    );
+    assert!(
+        fix["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("I fall through the floor")
+    );
+    let tour = rpc(&mut s, 4, "prompts/get", json!({"name": "tour_level"}));
+    assert!(tour["result"]["messages"].as_array().unwrap().len() == 2);
+
+    for (params, needle) in [
+        (json!({"name": "build_level"}), "description"),
+        (
+            json!({"name": "build_level", "arguments": {"description": "  "}}),
+            "description",
+        ),
+        (json!({"name": "nope"}), "build_level"),
+    ] {
+        let r = rpc(&mut s, 5, "prompts/get", params);
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert!(
+            r["error"]["message"].as_str().unwrap().contains(needle),
+            "{r}"
+        );
+    }
+}
+
+#[test]
+fn offline_static_mesh_names_are_checked() {
+    let root = temp_root("meshes");
+    let mut s = offline_server(&root);
+    let status = ok(&mut s, "status", json!({}));
+    assert!(
+        status["meshes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("wall_cube/0"))
+    );
+    let err = fails(
+        &mut s,
+        "spawn",
+        json!({"name": "Teapot", "components": {"StaticMesh": {"mesh": "teapot"}}}),
+    );
+    assert!(
+        err.contains("rejected") && err.contains("crate_cube/0"),
+        "{err}"
+    );
+    assert_eq!(ok(&mut s, "list_entities", json!({}))["count"], 0);
+    ok(
+        &mut s,
+        "spawn",
+        json!({"name": "Crate", "components": {"StaticMesh": {"mesh": "crate_cube/0"}}}),
+    );
 }
 
 #[test]
@@ -535,6 +742,25 @@ fn live_mode_against_the_headless_host() {
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     let decoded = image::load_from_memory(&png).unwrap();
     assert_eq!(decoded.width(), 64);
+
+    // The catalog in live mode comes from the host's own type list.
+    let cat = rpc(
+        &mut s,
+        7,
+        "resources/read",
+        json!({"uri": "lightgo://catalog"}),
+    );
+    let cat: Value =
+        serde_json::from_str(cat["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cat["mode"], "live");
+    let transform = cat["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Transform")
+        .unwrap();
+    assert_eq!(transform["minimal_example"], json!({}));
+    assert_eq!(transform["default_value"]["scale"]["x"], 1.0);
 
     // Logs come from the host's ring buffer.
     let logs = ok(&mut s, "get_logs", json!({"lines": 5}));

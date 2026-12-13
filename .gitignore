@@ -4,3 +4,4 @@
 .vscode/
 *.swp
 /.claude/worktrees/
+/scenes/llm_test.json

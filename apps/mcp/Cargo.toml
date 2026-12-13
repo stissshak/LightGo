@@ -11,7 +11,7 @@ name = "lightgo-mcp"
 path = "src/main.rs"
 
 # Headless: no lg_render / lg_platform. No MCP SDK either: the protocol is JSON-RPC 2.0
-# over stdin/stdout plus three methods we need (initialize, tools/list, tools/call); about
+# over stdin/stdout plus the methods we need (initialize, tools/*, resources/*, prompts/*); about
 # 200 lines with serde_json, easy to read and to learn from. The official Rust SDK (`rmcp`)
 # is async (tokio) and macro-heavy, which would add far more concepts than it saves code.
 [dependencies]
@@ -19,6 +19,10 @@ lg_core.workspace = true
 lg_ecs.workspace = true
 lg_engine.workspace = true
 lg_command.workspace = true
+# Headless too: the mesh library (default level's mesh names) for offline StaticMesh checks.
+lg_game.workspace = true
+lg_assets.workspace = true
+lg_reflect.workspace = true
 lg_remote.workspace = true
 serde_json.workspace = true
 log.workspace = true

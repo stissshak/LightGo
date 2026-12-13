@@ -53,7 +53,10 @@ pub fn example_from_schema(schema: &J) -> J {
     for key in ["anyOf", "oneOf"] {
         if let Some(options) = schema.get(key).and_then(J::as_array) {
             // `null` is the smallest choice when allowed (an `Option` field).
-            if options.iter().any(|o| o.get("type") == Some(&json!("null"))) {
+            if options
+                .iter()
+                .any(|o| o.get("type") == Some(&json!("null")))
+            {
                 return J::Null;
             }
             return options.first().map_or(J::Null, example_from_schema);

@@ -21,18 +21,27 @@
 //! - **offline**: an in-memory world inside this process, for building scene files
 //!   without running the game.
 //!
-//! Walkthrough: `docs/learn/10-mcp-and-remote-control.md`.
+//! Besides tools, the server offers *resources* (the LLM operating manual
+//! `lightgo://guide`, the cheat sheet `lightgo://level-conventions` and a generated type
+//! catalog `lightgo://catalog`) and *prompts* (`build_level`, `inspect_and_fix`,
+//! `tour_level`); see [`resources`].
+//!
+//! Walkthrough: `docs/learn/10-mcp-and-remote-control.md`. Manual for LLMs:
+//! `docs/llm/mcp-guide.md`.
 
+pub mod resources;
 pub mod tools;
 
 use std::io::{BufRead, Write};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lg_command::{History, Scene, ScenePaths};
 use lg_ecs::World;
 use lg_engine::MoveConfig;
+use lg_game::MeshLibrary;
+use lg_reflect::ReflectWorldExt;
 use lg_remote::protocol::{port_from_env, token_from_env};
 use lg_remote::{ClientError, RemoteClient};
 use serde_json::{Value, json};
@@ -45,13 +54,15 @@ use crate::tools::{Action, Tool};
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS: &str = "Tools to inspect and edit a LightGo game world (Rust ECS engine). \
-Call `status` first: it says whether you are connected to a live running app or working on an \
+Before building or changing a level, read the resource lightgo://guide (operating manual with \
+exact recipes) and lightgo://level-conventions (player size, step/jump limits, rules); \
+lightgo://catalog lists every component with an example value. Call `status` first: it says whether you are connected to a live running app or working on an \
 offline in-memory world (for scene files). Entities are addressed by stable id (number) or \
 unique name (string). Learn value shapes with list_component_types / describe_type. Every edit \
 is validated (types, ranges, read-only fields) and undoable with `undo`; errors explain how to \
 fix the call. Positions are meters, +Y up; rotations accept {\"yaw_pitch_roll_deg\": [y, p, r]}. \
 In the game client, level pieces are entities with Transform, StaticMesh {mesh: name} (`status` \
-lists the loaded mesh names), BoxCollider (local box; player collision follows it) and optional \
+lists the mesh names), BoxCollider (local box; player collision follows it) and optional \
 MaterialOverride {base_color: [r, g, b, a] linear} to recolor one piece.";
 
 /// Default time to wait for a live reply.
@@ -65,6 +76,8 @@ mod code {
     pub const INVALID_REQUEST: i64 = -32600;
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
+    /// MCP's code for `resources/read` of an unknown URI.
+    pub const RESOURCE_NOT_FOUND: i64 = -32002;
 }
 
 /// How the server is set up.
@@ -157,6 +170,9 @@ impl Offline {
 pub struct McpServer {
     config: ServerConfig,
     offline: Offline,
+    /// The meshes a level may use (the default test level's), so offline edits get the
+    /// same `StaticMesh` check as the live client. `None` if the file could not be read.
+    meshes: Option<MeshLibrary>,
     live: Option<RemoteClient>,
     tools: Vec<Tool>,
 }
@@ -165,8 +181,10 @@ impl McpServer {
     /// Create the server; with `auto_connect`, try the live app once (quietly).
     #[must_use]
     pub fn new(config: ServerConfig) -> Self {
+        let meshes = load_mesh_library(&config.scene_paths);
         let mut server = Self {
             offline: Offline::new(),
+            meshes,
             live: None,
             tools: tools::tools(),
             config,
@@ -230,6 +248,15 @@ impl McpServer {
                 Ok(json!({"tools": self.tools.iter().map(Tool::to_json).collect::<Vec<_>>()}))
             }
             "tools/call" => self.tools_call(&params),
+            "resources/list" => Ok(resources::list()),
+            "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
+            "resources/read" => self.resources_read(&params),
+            "prompts/list" => Ok(resources::prompts_list()),
+            "prompts/get" => {
+                let name = params["name"].as_str().unwrap_or_default();
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                resources::prompt_get(name, &args).map_err(|m| (code::INVALID_PARAMS, m))
+            }
             other => Err((code::METHOD_NOT_FOUND, format!("method not found: {other}"))),
         };
         Some(match result {
@@ -246,10 +273,108 @@ impl McpServer {
             .unwrap_or(&PROTOCOL_VERSIONS[0]);
         json!({
             "protocolVersion": version,
-            "capabilities": {"tools": {"listChanged": false}},
+            "capabilities": {
+                "tools": {"listChanged": false},
+                "resources": {"listChanged": false, "subscribe": false},
+                "prompts": {"listChanged": false},
+            },
             "serverInfo": {"name": "lightgo-mcp", "title": "LightGo engine", "version": env!("CARGO_PKG_VERSION")},
             "instructions": INSTRUCTIONS,
         })
+    }
+
+    fn resources_read(&mut self, params: &Value) -> Result<Value, (i64, String)> {
+        let uri = params["uri"].as_str().ok_or((
+            code::INVALID_PARAMS,
+            "resources/read needs params.uri".to_owned(),
+        ))?;
+        if let Some(text) = resources::static_text(uri) {
+            return Ok(resources::contents(uri, "text/markdown", text.to_owned()));
+        }
+        if uri == resources::CATALOG_URI {
+            let catalog = self.catalog().map_err(|e| {
+                (
+                    code::INVALID_PARAMS,
+                    format!("catalog unavailable ({}): {}", e.kind, e.message),
+                )
+            })?;
+            return Ok(resources::contents(
+                uri,
+                "application/json",
+                serde_json::to_string_pretty(&catalog).unwrap_or_default(),
+            ));
+        }
+        Err((
+            code::RESOURCE_NOT_FOUND,
+            format!(
+                "resource not found: {uri}; resources: {}, {}, {}",
+                resources::GUIDE_URI,
+                resources::CONVENTIONS_URI,
+                resources::CATALOG_URI
+            ),
+        ))
+    }
+
+    /// The type catalog of the world the tools work on. Offline: straight from the
+    /// in-memory world's registry. Live: the app's own type list (it may register types
+    /// this process does not know), with examples generated from each schema and default
+    /// values from our registry where the type is known here too.
+    fn catalog(&mut self) -> Result<Value, ToolError> {
+        let mesh_note = "StaticMesh.mesh must be one of these names; all are unit cubes \
+                         (-0.5..0.5), so BoxCollider {} matches them at any Transform scale";
+        if self.live.is_none() {
+            let mut cat = lg_command::catalog::catalog(&self.offline.world)?;
+            cat["mode"] = json!("offline");
+            cat["meshes"] = json!(self.meshes.as_ref().map(MeshLibrary::names));
+            cat["meshes_note"] = json!(mesh_note);
+            fill_mesh_examples(&mut cat);
+            return Ok(cat);
+        }
+        let types = self.command(&json!({"op": "list_component_types"}))?;
+        let res = self.command(&json!({"op": "list_resources"}))?;
+        let status = self.app_call("status", json!({}), CALL_TIMEOUT)?;
+        let local = self.offline.world.registry();
+        let entry = |t: &Value, default: Option<Value>| {
+            lg_command::catalog::catalog_entry(
+                t["name"].as_str().unwrap_or_default(),
+                t["docs"].as_str(),
+                &t["schema"],
+                default,
+            )
+        };
+        let components: Vec<Value> = types["types"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| {
+                let default = local
+                    .and_then(|r| lg_command::catalog::component_default(r, t["name"].as_str()?));
+                entry(t, default)
+            })
+            .collect();
+        let mut resources = Vec::new();
+        for r in res["resources"].as_array().into_iter().flatten() {
+            let name = r["name"].as_str().unwrap_or_default();
+            let current = if r["present"] == true {
+                self.command(&json!({"op": "get_resource", "resource": name}))
+                    .ok()
+                    .map(|v| v["value"].clone())
+            } else {
+                None
+            };
+            let mut e = entry(r, current);
+            e["present"] = r["present"].clone();
+            resources.push(e);
+        }
+        let mut cat = json!({
+            "mode": "live",
+            "components": components,
+            "resources": resources,
+            "meshes": status.get("meshes"),
+            "meshes_note": mesh_note,
+        });
+        fill_mesh_examples(&mut cat);
+        Ok(cat)
     }
 
     fn tools_call(&mut self, params: &Value) -> Result<Value, (i64, String)> {
@@ -417,6 +542,7 @@ impl McpServer {
             "entities": self.offline.world.len(),
             "can_undo": self.offline.history.can_undo(),
             "scene_folders": self.config.scene_paths.allowed(),
+            "meshes": self.meshes.as_ref().map(MeshLibrary::names),
             "note": format!(
                 "No live app connected: tools edit an in-memory world; use save_scene/load_scene \
                  for files. To edit a running game, start an app with the remote endpoint (e.g. \
@@ -430,10 +556,15 @@ impl McpServer {
     fn command(&mut self, cmd: &Value) -> Result<Value, ToolError> {
         match self.live.as_mut() {
             Some(_) => self.app_call("execute", json!({"command": cmd}), CALL_TIMEOUT),
-            None => Ok(self
-                .offline
-                .history
-                .execute_value(&mut self.offline.world, cmd)?),
+            None => {
+                // Same mesh-name check as the live client, so a scene built offline loads.
+                let meshes = self.meshes.as_ref();
+                Ok(self.offline.history.execute_value_checked(
+                    &mut self.offline.world,
+                    cmd,
+                    &mut |w| meshes.map_or(Ok(()), |m| m.validate_world(w)),
+                )?)
+            }
         }
     }
 
@@ -513,7 +644,12 @@ impl McpServer {
             // Like opening a file: fresh world and history; the old one is dropped only if
             // the load succeeds.
             let mut fresh = Offline::new();
-            fresh.history.execute_value(&mut fresh.world, &import)?;
+            let meshes = self.meshes.as_ref();
+            fresh
+                .history
+                .execute_value_checked(&mut fresh.world, &import, &mut |w| {
+                    meshes.map_or(Ok(()), |m| m.validate_world(w))
+                })?;
             fresh.history.clear();
             self.offline = fresh;
             return Ok(json!({"loaded": path, "entities": count, "replaced": true}));
@@ -522,6 +658,42 @@ impl McpServer {
         Ok(
             json!({"loaded": path, "entities": count, "replaced": false, "undo": "one undo removes them again"}),
         )
+    }
+}
+
+/// `StaticMesh {}` means mesh `""`, which no app accepts: make its examples name the
+/// first loaded mesh, so every example in the catalog works as given.
+fn fill_mesh_examples(catalog: &mut Value) {
+    let Some(first) = catalog["meshes"].get(0).cloned() else {
+        return;
+    };
+    for entry in catalog["components"].as_array_mut().into_iter().flatten() {
+        if entry["name"] == "StaticMesh" {
+            entry["minimal_example"] = json!({"mesh": first});
+            if entry["default_value"].is_object() {
+                entry["default_value"]["mesh"] = first.clone();
+            }
+        }
+    }
+}
+
+/// The mesh library scene levels use: the default test level, from the project root or
+/// (when the server runs elsewhere) from this source tree.
+fn load_mesh_library(paths: &ScenePaths) -> Option<MeshLibrary> {
+    let rel = Path::new(lg_game::level::DEFAULT_LEVEL);
+    let candidates = [
+        paths.root().join(rel),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(rel),
+    ];
+    let file = candidates.iter().find(|p| p.exists())?;
+    match lg_assets::load_gltf(file) {
+        Ok(scene) => Some(MeshLibrary::from_scene(&scene)),
+        Err(e) => {
+            log::warn!("cannot read the mesh library {}: {e:#}", file.display());
+            None
+        }
     }
 }
 
