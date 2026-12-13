@@ -288,3 +288,71 @@ fn jump_pad_and_teleport_are_predicted_and_snap_remotes() {
         "B drew A {worst} m away from anywhere A has been (interpolated across a teleport?)"
     );
 }
+
+/// `scenes/arena_demo.json`: loads, has 2 pads + 2 teleporters with resolved
+/// destinations, survives a save/load round trip unchanged, and its platform pad really
+/// throws a player onto the platform.
+#[test]
+fn arena_demo_scene_round_trips_and_its_pad_reaches_the_platform() {
+    use lg_engine::reflect::register_world_types;
+    use lg_engine::{VolumeEffect, step_with_volumes};
+
+    let path = lg_game::project_root().join("scenes/arena_demo.json");
+    let level = lg_game::load_level(&path).expect("arena_demo.json loads");
+    let (collision, volumes) = lg_game::level_simulation(&level).unwrap();
+    assert!(volumes.unresolved.is_empty(), "{:?}", volumes.unresolved);
+    let pads = volumes
+        .volumes
+        .iter()
+        .filter(|v| matches!(v.effect, VolumeEffect::JumpPad { .. }))
+        .count();
+    let teleports = volumes
+        .volumes
+        .iter()
+        .filter(|v| matches!(v.effect, VolumeEffect::Teleport { .. }))
+        .count();
+    assert_eq!((pads, teleports), (2, 2));
+
+    // Round trip: spawn, save, load the saved scene into a fresh world: same volumes.
+    let mut world = World::new();
+    register_world_types(&mut world);
+    lg_game::spawn_level(&mut world, &level).unwrap();
+    let saved = lg_command::save_scene(&mut world, &lg_command::EntityFilter::default())
+        .unwrap()
+        .to_json();
+    let reloaded = lg_command::Scene::from_json(&saved).unwrap();
+    let mut world2 = World::new();
+    register_world_types(&mut world2);
+    lg_command::load_scene(&mut world2, &reloaded).unwrap();
+    let again = volumes_from_world(&world2);
+    assert_eq!(
+        again.volumes.iter().map(|v| (v.aabb, v.effect)).collect::<Vec<_>>(),
+        volumes.volumes.iter().map(|v| (v.aabb, v.effect)).collect::<Vec<_>>()
+    );
+    let tp = world2
+        .query_ref::<&Teleporter>()
+        .next()
+        .expect("teleporter saved");
+    assert!(tp.destination.ends_with("_exit"));
+
+    // Stand on the platform pad (8.75, -4) and do nothing: launched onto the platform,
+    // whose top is at y = 1.5 (x 6.5..11, z -16..-11).
+    let cfg = MoveConfig::default();
+    let dt = 1.0 / lg_game::TICK_RATE_HZ as f32;
+    let mut s = MoveState::new(Vec3::new(8.75, 0.5, -4.0), &cfg);
+    let mut launched = false;
+    for _ in 0..400 {
+        s = step_with_volumes(&s, &PlayerInput::default(), &cfg, &collision, &volumes, dt);
+        launched |= s.velocity.y > 5.0;
+        if launched && s.on_ground {
+            break;
+        }
+    }
+    assert!(launched);
+    assert!(s.on_ground);
+    assert!(
+        (s.position.y - 1.5).abs() < 0.05 && (-16.0..-11.0).contains(&s.position.z),
+        "landed on the platform: {:?}",
+        s.position
+    );
+}
