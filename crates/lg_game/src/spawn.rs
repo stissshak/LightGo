@@ -39,6 +39,48 @@ pub fn spawn_point(slot: usize, world: &AabbWorld, cfg: &MoveConfig) -> (Vec3, f
     (Vec3::new(0.0, FLOOR_Y, 0.0), 0.0)
 }
 
+/// Radii tried for *respawns*: the whole 40 x 40 m test level, not just the middle.
+const RESPAWN_RADII: [f32; 4] = [3.0, 8.0, 13.0, 17.0];
+
+/// Where a dead player respawns: the free spot (16 angles x [`RESPAWN_RADII`]) farthest
+/// from the nearest living enemy, facing the center. Spawning next to the player who just
+/// killed you (or in front of their crosshair) feels terrible, so "maximize the distance
+/// to the closest enemy" is the classic rule. Ties keep the first candidate (deterministic).
+/// Without enemies it falls back to the player's own slot on the ring.
+#[must_use]
+pub fn respawn_point(
+    slot: usize,
+    world: &AabbWorld,
+    cfg: &MoveConfig,
+    enemies: &[Vec3],
+) -> (Vec3, f32) {
+    if enemies.is_empty() {
+        return spawn_point(slot, world, cfg);
+    }
+    let mut best: Option<(f32, Vec3)> = None;
+    for radius in RESPAWN_RADII {
+        for index in 0..RING_SLOTS {
+            let angle = std::f32::consts::TAU * index as f32 / RING_SLOTS as f32;
+            let (sin, cos) = sim_math::sin_cos(angle);
+            let pos = Vec3::new(radius * sin, FLOOR_Y, radius * cos);
+            if !is_free(pos, world, cfg) {
+                continue;
+            }
+            let nearest = enemies
+                .iter()
+                .map(|e| e.distance(pos))
+                .fold(f32::INFINITY, f32::min);
+            if best.is_none_or(|(d, _)| nearest > d) {
+                best = Some((nearest, pos));
+            }
+        }
+    }
+    match best {
+        Some((_, pos)) => (pos, sim_math::atan2(pos.x, pos.z)),
+        None => spawn_point(slot, world, cfg),
+    }
+}
+
 /// Can a standing player be placed with its feet at `pos`?
 fn is_free(pos: Vec3, world: &AabbWorld, cfg: &MoveConfig) -> bool {
     // The player's collision box, lifted 1 cm so merely *standing on* the floor box is not
@@ -85,7 +127,7 @@ mod tests {
         let spots: Vec<_> = (0..16).map(|s| spawn_point(s, &world, &cfg)).collect();
         for (i, &(p, yaw)) in spots.iter().enumerate() {
             assert!(is_free(p, &world, &cfg), "slot {i} at {p}");
-            let facing = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
+            let facing = Vec3::new(-sim_math::sin(yaw), 0.0, -sim_math::cos(yaw));
             assert!(
                 facing.dot(-p.normalize()) > 0.999,
                 "slot {i} faces {facing}"
@@ -97,6 +139,23 @@ mod tests {
         }
         // Slot 0's ring spot is blocked by the crate, so it moved to another radius.
         assert!((spots[0].0.length() - 3.0).abs() > 0.1, "{}", spots[0].0);
+    }
+
+    #[test]
+    fn respawn_is_far_from_enemies() {
+        let world = AabbWorld::from_aabbs([Aabb::new(
+            Vec3::new(-20.0, -0.5, -20.0),
+            Vec3::new(20.0, 0.0, 20.0),
+        )]);
+        let cfg = MoveConfig::default();
+        let enemy = Vec3::new(10.0, 0.0, 10.0);
+        let (p, _) = respawn_point(0, &world, &cfg, &[enemy]);
+        assert!(p.distance(enemy) > 25.0, "{p}");
+        assert!(is_free(p, &world, &cfg));
+        assert_eq!(
+            respawn_point(3, &world, &cfg, &[]),
+            spawn_point(3, &world, &cfg)
+        );
     }
 
     #[test]

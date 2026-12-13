@@ -27,6 +27,13 @@
 //! hitch (window resize, screenshot: measured 317 ms) it put the clock 20 ticks ahead of
 //! the server and the client then froze for ~0.3 s waiting for the server to catch up.
 //!
+//! Combat (milestone 6) hooks in at two points: every newly *applied* snapshot updates
+//! [`ClientCombat`] (own health/weapon reconciliation, events, rocket matching), and every
+//! freshly predicted tick steps the predicted weapon (and makes our tracer or rocket right
+//! away). Before predicting a tick we also stamp the input with `view_age` (how far in the
+//! past remote players are drawn right now: the server's lag compensation needs it) and,
+//! while dead, strip it down to mouse look exactly like the server does.
+//!
 //! Note the simulation is driven by the *replication clock*, not by `lg_engine::App`'s
 //! `FixedClock`: online, which tick to simulate is decided by where the server is, not by
 //! how much local time has passed.
@@ -39,12 +46,16 @@ use std::time::{Duration, Instant};
 use lg_core::Tick;
 use lg_engine::{AabbWorld, PlayerInput};
 use lg_math::Vec3;
-use lg_net::replication::{self, ClientReplication, RemoteView};
+use lg_net::replication::{self, ClientReplication, ReliableMessage, RemoteView, SnapshotEvent};
 use lg_net::transport::{
     self, Channel, Client, ClientEvent, ClientId, ClientState, ConnectionStats, DisconnectReason,
     SimConfig, Socket,
 };
 
+use crate::client_combat::{
+    ClientCombat, ClientCombatStats, ExplosionView, ProjectileView, Tracer,
+};
+use crate::hud::CombatHud;
 use crate::{TICK_RATE_HZ, move_config};
 
 /// Where the connection is, for the window title and logs.
@@ -83,6 +94,9 @@ pub struct NetSession {
     /// Last status we logged, so changes are logged once.
     logged_status: NetStatus,
     rtt_filter: RttFilter,
+    combat: ClientCombat,
+    /// `now` of the latest frame (for effect ages).
+    last_now: Option<Instant>,
 }
 
 /// The clock gets the *lowest* RTT of the last [`RttFilter::WINDOW`], not the latest.
@@ -163,6 +177,8 @@ impl NetSession {
             predicted_ticks: 0,
             logged_status: NetStatus::Connecting,
             rtt_filter: RttFilter::default(),
+            combat: ClientCombat::new(move_config(), TICK_RATE_HZ),
+            last_now: None,
         }
     }
 
@@ -177,6 +193,7 @@ impl NetSession {
         input: &mut dyn FnMut(Tick, u32) -> PlayerInput,
     ) -> u32 {
         // 1. Network in (the packets, not their meaning yet).
+        self.last_now = Some(now);
         self.transport.update(now);
         if self.transport.is_connected() {
             // 2 + 3. RTT (reads 0 until the transport's first sample), then elapsed time.
@@ -184,7 +201,7 @@ impl NetSession {
             self.replication.advance(frame_dt);
         }
         // 4. Snapshots.
-        self.handle_events();
+        self.handle_events(now);
 
         let mut predicted = 0;
         let connected = self.transport.is_connected();
@@ -216,42 +233,91 @@ impl NetSession {
                 let Some(tick) = self.replication.current_tick().map(Tick::next) else {
                     break;
                 };
-                let tick_input = input(tick, ticks - i);
-                if self.replication.predict(tick_input, &self.world).is_none() {
+                let mut tick_input = input(tick, ticks - i);
+                if self.combat.frozen_at(tick) {
+                    tick_input = tick_input.without_actions();
+                }
+                tick_input.view_age = self.view_age(tick);
+                let Some(used) = self.replication.predict(tick_input, &self.world) else {
                     break;
+                };
+                if let Some(state) = self.replication.own_state() {
+                    let remotes = self.replication.remote_players();
+                    self.combat
+                        .on_predicted(tick, &used, &state, &self.world, &remotes, now);
                 }
                 self.send_inputs();
                 predicted += 1;
             }
         }
         self.predicted_ticks += u64::from(predicted);
+        let remotes = self.replication.remote_players();
+        self.combat.update_effects(
+            self.replication.clock().render_tick(),
+            &remotes,
+            &self.world,
+            now,
+        );
 
         // 6. Network out.
         self.transport.flush(now);
         predicted
     }
 
-    /// Step 4: hand received snapshots to replication.
-    fn handle_events(&mut self) {
+    /// `view_age` for an input of `tick`: how many quarter ticks before `tick` the remote
+    /// players are drawn right now (see `PlayerInput::view_age` and `lagcomp`).
+    fn view_age(&self, tick: Tick) -> u8 {
+        self.replication.clock().render_tick().map_or(0, |r| {
+            ((f64::from(tick.0) - r) * 4.0).round().clamp(0.0, 255.0) as u8
+        })
+    }
+
+    /// Step 4: hand received snapshots to replication, reliable messages to combat.
+    fn handle_events(&mut self, now: Instant) {
         while let Some(event) = self.transport.receive() {
             match event {
-                ClientEvent::Connected(_) | ClientEvent::Disconnected(_) => {}
-                ClientEvent::Message(Channel::Unreliable, bytes) => self.apply_snapshot(&bytes),
+                ClientEvent::Connected(id) => self.combat.set_me(u32::from(id.0)),
+                ClientEvent::Disconnected(_) => {}
+                ClientEvent::Message(Channel::Unreliable, bytes) => {
+                    self.apply_snapshot(&bytes, now);
+                }
                 ClientEvent::Message(Channel::Reliable, bytes) => {
-                    log::debug!("Ignoring {} reliable bytes", bytes.len());
+                    match ReliableMessage::decode(&bytes) {
+                        Ok(msg) => self.combat.on_reliable(&msg, now),
+                        Err(e) => log::debug!("Bad reliable message: {e}"),
+                    }
                 }
             }
         }
         self.log_status_change();
     }
 
-    fn apply_snapshot(&mut self, bytes: &[u8]) {
-        if let Err(e) = self.replication.receive_snapshot(bytes, &self.world) {
-            // A delta against a snapshot we never got, or garbage: drop it. The server
-            // keeps encoding against the last snapshot we *acked*, so the next one decodes
-            // again.
-            self.bad_snapshots += 1;
-            log::debug!("Dropped snapshot: {e}");
+    fn apply_snapshot(&mut self, bytes: &[u8], now: Instant) {
+        match self.replication.receive_snapshot(bytes, &self.world) {
+            Ok(SnapshotEvent::Applied { tick, .. }) => {
+                let freeze = self
+                    .replication
+                    .snapshot(tick)
+                    .and_then(|snap| self.combat.on_snapshot(snap, now));
+                if let Some((from, to)) = freeze {
+                    // We died: the server freezes our inputs from the next tick to the
+                    // respawn. Rewrite our stored predictions the same way, so the next
+                    // replay matches (one correction per death, not one per snapshot).
+                    self.replication.map_predicted_inputs(|t, input| {
+                        if t >= from && t < to {
+                            *input = input.without_actions();
+                        }
+                    });
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                // A delta against a snapshot we never got, or garbage: drop it. The server
+                // keeps encoding against the last snapshot we *acked*, so the next one
+                // decodes again.
+                self.bad_snapshots += 1;
+                log::debug!("Dropped snapshot: {e}");
+            }
         }
     }
 
@@ -276,7 +342,7 @@ impl NetSession {
     /// nothing (used to let the server catch up at the end of a test).
     pub fn pump(&mut self, now: Instant) {
         self.transport.update(now);
-        self.handle_events();
+        self.handle_events(now);
         self.transport.flush(now);
     }
 
@@ -359,6 +425,50 @@ impl NetSession {
     #[must_use]
     pub fn remote_players(&self) -> Vec<RemoteView> {
         self.replication.remote_players()
+    }
+
+    /// HUD data for this frame (health, ammo, hit markers, kill feed, ...).
+    #[must_use]
+    pub fn hud(&self) -> CombatHud {
+        let now = self.last_now.unwrap_or_else(Instant::now);
+        self.combat
+            .hud(now, self.replication.newest_snapshot_tick())
+    }
+
+    /// Projectiles to draw this frame (see `ClientCombat::projectiles`).
+    #[must_use]
+    pub fn projectiles(&self) -> Vec<ProjectileView> {
+        let clock = self.replication.clock();
+        self.combat.projectiles(
+            self.replication.newest_snapshot(),
+            clock.client_time(),
+            clock.render_tick(),
+            &self.world,
+        )
+    }
+
+    /// Hitscan tracers to draw this frame (ours and others').
+    #[must_use]
+    pub fn tracers(&self) -> Vec<Tracer> {
+        self.combat
+            .tracers(self.last_now.unwrap_or_else(Instant::now))
+    }
+
+    /// Explosions to draw this frame.
+    #[must_use]
+    pub fn explosions(&self) -> Vec<ExplosionView> {
+        self.combat
+            .explosions(self.last_now.unwrap_or_else(Instant::now))
+    }
+
+    #[must_use]
+    pub fn combat(&self) -> &ClientCombat {
+        &self.combat
+    }
+
+    #[must_use]
+    pub fn combat_stats(&self) -> ClientCombatStats {
+        self.combat.stats()
     }
 
     #[must_use]

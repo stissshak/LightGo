@@ -318,6 +318,13 @@ impl ClientReplication {
         self.prediction.as_mut().map(|p| p.predict(input, world))
     }
 
+    /// Rewrite the not-yet-confirmed predicted inputs (see [`Prediction::map_inputs`]).
+    pub fn map_predicted_inputs(&mut self, f: impl FnMut(Tick, &mut PlayerInput)) {
+        if let Some(p) = &mut self.prediction {
+            p.map_inputs(f);
+        }
+    }
+
     /// The [`InputMessage`] payload to send now: the newest inputs + the newest snapshot
     /// we decoded (the server's delta baseline ack).
     #[must_use]
