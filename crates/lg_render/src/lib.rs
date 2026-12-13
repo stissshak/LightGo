@@ -12,6 +12,7 @@
 mod dynamic;
 mod font;
 mod overlay;
+mod overlay_pass;
 mod renderer;
 mod scene;
 mod screenshot;

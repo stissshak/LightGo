@@ -223,12 +223,7 @@ impl Overlay {
         let uv = font::solid_uv();
         let max = min + size;
         self.quad(
-            [
-                min,
-                Vec2::new(max.x, min.y),
-                max,
-                Vec2::new(min.x, max.y),
-            ],
+            [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)],
             [uv; 4],
             color,
         );
@@ -384,7 +379,10 @@ mod tests {
         assert_eq!(c[0], 1.0);
         assert!((c[1] - 0.2158).abs() < 1e-3);
         assert_eq!(c[2], 0.0);
-        assert!((c[3] - 128.0 / 255.0).abs() < 1e-6, "alpha is not gamma-decoded");
+        assert!(
+            (c[3] - 128.0 / 255.0).abs() < 1e-6,
+            "alpha is not gamma-decoded"
+        );
         assert_eq!(Color::WHITE.with_alpha(0.25).a, 0.25);
     }
 
@@ -399,7 +397,10 @@ mod tests {
             Vec2::new(690.0, 575.0)
         );
         // Centered axes ignore the margin.
-        assert_eq!(Anchor::Center.place(screen, item, m), Vec2::new(350.0, 290.0));
+        assert_eq!(
+            Anchor::Center.place(screen, item, m),
+            Vec2::new(350.0, 290.0)
+        );
         assert_eq!(Anchor::Top.place(screen, item, m), Vec2::new(350.0, 5.0));
         assert_eq!(Anchor::Left.place(screen, item, m), Vec2::new(10.0, 290.0));
         // Rounded to whole pixels (odd sizes would otherwise land on .5).
@@ -461,7 +462,12 @@ mod tests {
     #[test]
     fn line_has_thickness() {
         let mut o = Overlay::new(800, 600);
-        o.line(Vec2::new(0.0, 10.0), Vec2::new(20.0, 10.0), 4.0, Color::WHITE);
+        o.line(
+            Vec2::new(0.0, 10.0),
+            Vec2::new(20.0, 10.0),
+            4.0,
+            Color::WHITE,
+        );
         let ys: Vec<f32> = o.vertices().iter().map(|v| v.pos[1]).collect();
         assert!(ys.iter().all(|&y| y == 8.0 || y == 12.0));
         let xs: Vec<f32> = o.vertices().iter().map(|v| v.pos[0]).collect();

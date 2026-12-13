@@ -1,12 +1,41 @@
 //! Turning the GPU's output image into a PNG file.
 //!
-//! The renderer copies its `R16G16B16A16_SFLOAT` storage image (linear color, see
-//! `trace_pass::STORAGE_FORMAT`) into a host-visible buffer; this module converts those
-//! pixels to 8-bit sRGB, the encoding PNG viewers expect, and writes the file.
+//! Normally the renderer copies the **final swapchain image** (ray traced frame + overlay,
+//! exactly what is presented) into a host-visible buffer. Its pixels are already 8-bit
+//! sRGB, the encoding PNG viewers expect, so [`swapchain_to_rgba8`] only reorders the
+//! channels (the usual swapchain format stores blue first: BGRA).
+//!
+//! Fallback, for surfaces that do not allow reading swapchain images: the
+//! `R16G16B16A16_SFLOAT` storage image (linear color, see `trace_pass::STORAGE_FORMAT`,
+//! no overlay), converted to 8-bit sRGB on the CPU by [`rgba16f_to_srgb8`].
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use ash::vk;
+
+/// Convert tightly packed 4-byte swapchain pixels of `format` to RGBA8 for a PNG.
+///
+/// The bytes are kept as they are (no color conversion): an `*_SRGB` image already stores
+/// sRGB-encoded values. Alpha is forced to 255: the window is opaque, and the swapchain's
+/// alpha channel is whatever the blit and blending left there, not meaningful opacity.
+pub fn swapchain_to_rgba8(pixels: &[u8], format: vk::Format) -> Result<Vec<u8>> {
+    let bgra = match format {
+        vk::Format::B8G8R8A8_SRGB | vk::Format::B8G8R8A8_UNORM => true,
+        vk::Format::R8G8B8A8_SRGB | vk::Format::R8G8B8A8_UNORM => false,
+        other => anyhow::bail!("cannot save a screenshot of a {other:?} swapchain image"),
+    };
+    Ok(pixels
+        .chunks_exact(4)
+        .flat_map(|p| {
+            if bgra {
+                [p[2], p[1], p[0], 255]
+            } else {
+                [p[0], p[1], p[2], 255]
+            }
+        })
+        .collect())
+}
 
 /// Convert tightly packed RGBA16F pixels (8 bytes each, native endianness) to RGBA8 sRGB.
 #[must_use]
@@ -85,6 +114,20 @@ mod tests {
         assert_eq!(linear_to_srgb8(1.0), 255);
         assert_eq!(linear_to_srgb8(2.0), 255);
         assert_eq!(linear_to_srgb8(0.5), 188); // mid-grey in linear is bright in sRGB
+    }
+
+    #[test]
+    fn swaps_bgra_channels() {
+        let bgra = [10, 20, 30, 0, 1, 2, 3, 4];
+        assert_eq!(
+            swapchain_to_rgba8(&bgra, vk::Format::B8G8R8A8_SRGB).unwrap(),
+            vec![30, 20, 10, 255, 3, 2, 1, 255]
+        );
+        assert_eq!(
+            swapchain_to_rgba8(&bgra, vk::Format::R8G8B8A8_SRGB).unwrap(),
+            vec![10, 20, 30, 255, 1, 2, 3, 255]
+        );
+        assert!(swapchain_to_rgba8(&bgra, vk::Format::R16G16B16A16_SFLOAT).is_err());
     }
 
     #[test]
