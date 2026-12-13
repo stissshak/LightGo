@@ -1,0 +1,12 @@
+[package]
+name = "lg_math"
+description = "LightGo math: glam re-export plus engine types."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+
+[lints]
+workspace = true

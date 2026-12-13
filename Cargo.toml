@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+# Our crates
+lg_core = { path = "crates/lg_core" }
+lg_math = { path = "crates/lg_math" }
+lg_ecs = { path = "crates/lg_ecs" }
+lg_platform = { path = "crates/lg_platform" }
+lg_render = { path = "crates/lg_render" }
+
+# External
+ash = "0.38"
+ash-window = "0.13"
+raw-window-handle = "0.6"
+winit = "0.30"
+glam = "0.34"
+log = "0.4"
+env_logger = "0.11"
+thiserror = "2"
+anyhow = "1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Dependencies are optimized even in debug builds: keeps the engine usable while we debug our own code.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"

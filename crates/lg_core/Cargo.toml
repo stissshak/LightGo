@@ -1,0 +1,13 @@
+[package]
+name = "lg_core"
+description = "LightGo core: logging, time, fixed-tick clock."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+log.workspace = true
+env_logger.workspace = true
+
+[lints]
+workspace = true

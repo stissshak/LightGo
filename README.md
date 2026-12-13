@@ -1,0 +1,12 @@
+# LightGo
+
+A 3D game engine for online shooters, written in Rust on Vulkan with hardware ray tracing.
+
+Status: early development (milestone 1).
+
+```sh
+cargo run -p client
+```
+
+Requirements: Rust 1.85+, a Vulkan 1.3 GPU with ray tracing (RTX 20+, RX 6000+, Arc), the
+Vulkan validation layers and `glslc` for shader development.

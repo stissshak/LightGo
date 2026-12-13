@@ -1,0 +1,26 @@
+# LightGo
+
+A 3D game engine for online shooters: Rust + Vulkan (ash), ray tracing required (RTX 20+),
+ECS-based, authoritative-server netcode. Architecture doc: https://claude.ai/artifact/933dwxJkhCEX6RrFkTvHS5
+
+## Owner
+Solo developer learning Rust, Vulkan and netcode through this project. Explain *why* in
+comments for every non-obvious concept (Vulkan objects, sync, ECS storage, netcode), and add
+a short explainer under `docs/learn/` when a milestone introduces a new topic.
+
+## Layout
+- `crates/lg_core`: logging, `FixedClock`, `Tick`. No engine deps.
+- `crates/lg_math`: glam re-export + `Transform`.
+- `crates/lg_ecs`: our own archetype ECS.
+- `crates/lg_platform`: winit window + input as plain data.
+- `crates/lg_render`: Vulkan backend + render modes.
+- `apps/client`: game client binary.
+- `shaders/`: GLSL, compiled to SPIR-V with `glslc` (from shaderc).
+
+## Rules
+- Simulation crates (`lg_ecs`, `lg_physics`, `lg_net`) never depend on `lg_render`/`lg_platform`.
+- Gameplay never reads wall-clock time; it uses `Tick` and `FixedClock::dt()`.
+- Every `unsafe` block has a `// SAFETY:` comment.
+- Gate before merge: `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo fmt --check`, no validation-layer errors in debug runs.
+- Dev machine has an NVIDIA RTX 4060 Laptop plus an Intel iGPU: always prefer the discrete GPU.

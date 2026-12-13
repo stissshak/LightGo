@@ -1,0 +1,11 @@
+[package]
+name = "lg_ecs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lg_core.workspace = true
+
+[lints]
+workspace = true
