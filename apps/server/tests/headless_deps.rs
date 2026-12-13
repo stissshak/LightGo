@@ -1,5 +1,6 @@
-//! The dedicated server must stay headless: no renderer, no window, no GPU API, and no
-//! image codecs (textures are decoded only by the renderer; `lg_assets` keeps images
+//! The dedicated server must stay headless: no renderer, no window, no GPU API, no audio
+//! (`lg_audio` and its sound backend: a server has no speakers, and audio is never part
+//! of the simulation), and no image codecs (textures are decoded only by the renderer; `lg_assets` keeps images
 //! encoded unless its `decode` feature is on). Checked on the real dependency graph with
 //! `cargo tree`, so a new dependency anywhere below the server is caught.
 
@@ -45,6 +46,9 @@ fn server_dependency_tree_is_headless() {
         "png",
         "zune-jpeg",
         "egui",
+        "lg_audio",
+        "kira",
+        "cpal",
     ] {
         assert!(
             !crates.contains(&banned),

@@ -90,6 +90,8 @@ fn aimbot_kills_a_strafing_target_at_100ms_rtt() {
     // Shots/hits on ticks where B was alive on the server. Shots fired at B's corpse (A
     // still *sees* B alive for ~180 ms after the kill) correctly miss and don't count.
     let (mut live_shots, mut live_hits) = (0u64, 0u64);
+    // Sounds each client would play (`GameSound`, drained every frame like the client).
+    let mut heard: [Vec<lg_game::GameSound>; 2] = [Vec::new(), Vec::new()];
     while now - t0 < Duration::from_secs(25) {
         now += STEP;
         if now >= next_tick {
@@ -139,6 +141,9 @@ fn aimbot_kills_a_strafing_target_at_100ms_rtt() {
             }
             .quantized()
         });
+        for (h, s) in heard.iter_mut().zip(sessions.iter_mut()) {
+            h.extend(s.drain_sounds());
+        }
 
         if let NetStatus::Playing(id) = sessions[1].status() {
             if let Some(f) = server.combat().fighter(u32::from(id.0)) {
@@ -219,6 +224,16 @@ fn aimbot_kills_a_strafing_target_at_100ms_rtt() {
     assert!(hud_a.kills >= 1);
     assert!(b.deaths_seen >= 1);
     assert!(b.spawn_messages >= 1 || a.spawn_messages >= 1);
+    // Sound events: the shooter hears its own (predicted) shots and hit confirmations;
+    // the target hears the shots from where the shooter stands, its pain and respawn.
+    use lg_game::GameSound as S;
+    let count = |h: &[S], f: fn(&S) -> bool| h.iter().filter(|s| f(s)).count();
+    assert!(count(&heard[0], |s| matches!(s, S::OwnShot { .. })) >= 4);
+    assert!(count(&heard[0], |s| matches!(s, S::HitConfirmed { .. })) >= 1);
+    assert!(count(&heard[1], |s| matches!(s, S::RemoteShot { .. })) >= 1);
+    assert!(count(&heard[1], |s| matches!(s, S::Hurt { .. })) >= 1);
+    assert!(count(&heard[1], |s| matches!(s, S::Respawned)) >= 1);
+    assert_eq!(count(&heard[1], |s| matches!(s, S::OwnShot { .. })), 0);
     assert_eq!(
         a.weapon_corrections, 0,
         "weapon prediction matches the server"
