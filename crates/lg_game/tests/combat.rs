@@ -31,8 +31,8 @@ const STEP: Duration = Duration::from_millis(1);
 const TICK: Duration = Duration::from_micros(15_625);
 const FRAME: Duration = Duration::from_micros(6_944); // 144 Hz clients
 
-#[test]
-fn aimbot_kills_a_strafing_target_at_100ms_rtt() {
+/// Server + two clients over a ~100 ms RTT, 1% loss link.
+fn setup() -> (GameServer, Vec<NetSession>) {
     lg_core::log_init::init();
     let net = MemoryNetwork::new();
     let server_addr = SocketAddr::from(SERVER_ADDR);
@@ -54,15 +54,21 @@ fn aimbot_kills_a_strafing_target_at_100ms_rtt() {
         },
     );
     let world = box_room();
-    let mut server = GameServer::new(transport, world.clone());
+    let server = GameServer::new(transport, world.clone());
 
-    let mut sessions: Vec<NetSession> = (0..2)
+    let sessions: Vec<NetSession> = (0..2)
         .map(|i| {
             let addr = SocketAddr::from(([10, 0, 0, 2 + i], 40_000));
             let socket: Box<dyn Socket> = Box::new(net.socket(addr));
             NetSession::with_socket(socket, server_addr, world.clone())
         })
         .collect();
+    (server, sessions)
+}
+
+#[test]
+fn aimbot_kills_a_strafing_target_at_100ms_rtt() {
+    let (mut server, mut sessions) = setup();
     let mut shooter = AimBot::new(
         BotConfig {
             aim_error: 0.0,
@@ -222,6 +228,87 @@ fn aimbot_kills_a_strafing_target_at_100ms_rtt() {
     // shooter's prediction is unaffected by combat.
     assert!(corr[0] <= 20, "shooter corrections {}", corr[0]);
     assert!(corr[1] <= 30, "target corrections {}", corr[1]);
+}
+
+/// The rocket launcher end to end: the shooter's client predicts its rocket, the server's
+/// copy replaces it, the explosion hurts and pushes the (standing) target, and both
+/// clients see the explosion.
+#[test]
+fn rockets_are_predicted_confirmed_and_explode() {
+    let (mut server, mut sessions) = setup();
+    let mut shooter = AimBot::new(
+        BotConfig {
+            aim_error: 0.0,
+            strafe: false,
+            weapon_slot: 2,
+            ..BotConfig::default()
+        },
+        3,
+    );
+    let t0 = Instant::now();
+    let (mut now, mut next_tick, mut next_frame, mut last_frame) = (t0, t0, t0, t0);
+    let mut target_max_speed = 0.0f32;
+    let mut weapon_corrections_at_settle = None;
+    while now - t0 < Duration::from_secs(6) {
+        now += STEP;
+        if now >= next_tick {
+            server.tick(now);
+            next_tick += TICK;
+            if let NetStatus::Playing(id) = sessions[1].status() {
+                let v = server
+                    .replication()
+                    .state(u32::from(id.0))
+                    .unwrap()
+                    .velocity;
+                target_max_speed = target_max_speed.max(v.length());
+            }
+        }
+        if now < next_frame {
+            continue;
+        }
+        let dt = (now - last_frame).as_secs_f32();
+        last_frame = now;
+        next_frame += FRAME;
+        let settled = now - t0 >= Duration::from_millis(1500);
+        if settled {
+            weapon_corrections_at_settle
+                .get_or_insert(sessions[0].combat_stats().weapon_corrections);
+        }
+        shooter.plan(&sessions[0]);
+        sessions[0].frame(now, dt, &mut |tick, _| {
+            let mut input = shooter.input(tick);
+            if !settled {
+                input.buttons = lg_engine::Buttons::NONE;
+            }
+            input
+        });
+        // The target stands still (so any speed it gets is knockback).
+        sessions[1].frame(now, dt, &mut |tick, _| PlayerInput {
+            tick,
+            ..PlayerInput::default()
+        });
+    }
+    let st = server.combat_stats();
+    let a = sessions[0].combat_stats();
+    let b = sessions[1].combat_stats();
+    eprintln!("server {st:?}\nshooter {a:?}\ntarget {b:?}\ntarget max speed {target_max_speed}");
+    assert!(st.rockets_fired >= 2);
+    assert!(st.explosions >= 1);
+    assert!(st.damage_events >= 1, "splash hurt someone");
+    assert!(target_max_speed > 3.0, "knockback pushed the target");
+    assert!(a.rockets_predicted >= 2);
+    assert!(
+        a.rockets_confirmed >= 1,
+        "the server's rocket replaced the prediction"
+    );
+    assert!(a.explosions_seen >= 1 && b.explosions_seen >= 1);
+    // The weapon switch at start-up may be corrected (inputs of the first round trip
+    // arrive late, see online.rs); after that the weapon prediction must be exact.
+    assert_eq!(
+        Some(a.weapon_corrections),
+        weapon_corrections_at_settle,
+        "weapon mispredicted after start-up"
+    );
 }
 
 /// Worst case for the snapshot size: a full server (16 players), 20 rockets in flight,
