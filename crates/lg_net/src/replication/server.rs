@@ -1,0 +1,441 @@
+//! Server side: buffer each client's inputs by tick, apply exactly one per player per tick,
+//! and build per-client, delta-compressed snapshots.
+//!
+//! # Tick-aligned inputs (why the server never "waits")
+//!
+//! Every input names the tick it is for, and the server applies the input for tick `t`
+//! when it simulates tick `t`: no earlier, no later. The server never waits for a slow
+//! client (that would let one bad connection stall everyone). Instead:
+//!
+//! - inputs that arrive early sit in a small per-client buffer keyed by tick (the client
+//!   runs a couple of ticks ahead on purpose: that's the "jitter buffer", see
+//!   [`ClockSync`](super::ClockSync));
+//! - if the input for `t` hasn't arrived when `t` is simulated, the server **repeats the
+//!   previous input** (the best guess: players usually hold keys for many ticks) and counts
+//!   a *miss*. The client's prediction used its real input, so it will probably be
+//!   corrected when the snapshot arrives;
+//! - an input that arrives after its tick was simulated is *late*: dropped and counted.
+//!
+//! Redundancy: every [`InputMessage`] carries the last 8 inputs, so the same input arrives
+//! up to 8 times. The buffer is keyed by tick and keeps the first copy (they are identical).
+//!
+//! # Snapshots and baselines
+//!
+//! The server remembers the last [`ServerConfig::snapshot_history`] snapshots it sent to
+//! each client. When the client acknowledges one (via [`ServerReplication::on_snapshot_acked`]
+//! or the `last_snapshot` field of its input message), the next snapshots are encoded as a
+//! delta against the newest acknowledged one. Only acked snapshots can be baselines: the
+//! client must already have the baseline to decode a delta, and a lost packet is exactly
+//! a snapshot it doesn't have.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use lg_core::Tick;
+use lg_engine::{CollisionWorld, MoveConfig, MoveState, PlayerInput, step};
+use lg_math::Vec3;
+
+use super::DecodeError;
+use super::messages::{InputMessage, RemotePlayer, Snapshot};
+
+/// Identifies a connected client (and its player). Assigned by the transport/integration.
+pub type ClientId = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerConfig {
+    /// Simulation rate. Must match the clients'.
+    pub tick_hz: u32,
+    /// Send a snapshot every N ticks (1 = every tick = 64 Hz). Competitive shooters send
+    /// every tick; 2 halves the bandwidth at the cost of one extra tick of interpolation
+    /// delay on clients.
+    pub snapshot_interval: u32,
+    /// Inputs more than this many ticks in the future are dropped (bounds the buffer and
+    /// stops a client from filling server memory). 128 ticks = 2 s.
+    pub max_input_lead: u32,
+    /// Sent snapshots remembered per client as possible delta baselines. 64 = 1 s at
+    /// 64 Hz: an ack older than that (RTT > 1 s) just means a full snapshot.
+    pub snapshot_history: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            tick_hz: 64,
+            snapshot_interval: 1,
+            max_input_lead: 128,
+            snapshot_history: 64,
+        }
+    }
+}
+
+/// Per-client counters, for debugging and the network graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClientStats {
+    /// Ticks simulated with the client's real input.
+    pub inputs_applied: u64,
+    /// Ticks where the input was missing and the previous one was repeated.
+    pub inputs_missed: u64,
+    /// Inputs that arrived after their tick was simulated (with a repeated input).
+    pub inputs_late: u64,
+    /// Inputs dropped for being too far in the future.
+    pub inputs_too_early: u64,
+    /// Input messages that failed to decode.
+    pub decode_errors: u64,
+    pub snapshots_sent: u64,
+    /// Snapshots sent without a baseline (first ones, or after a long loss streak).
+    pub full_snapshots_sent: u64,
+    pub snapshot_bytes: u64,
+}
+
+#[derive(Debug)]
+struct ClientSlot {
+    state: MoveState,
+    /// Future inputs keyed by tick. Bounded by `max_input_lead`.
+    inputs: BTreeMap<u32, PlayerInput>,
+    /// The input applied on the previous tick (repeated when one is missing).
+    last_input: PlayerInput,
+    last_applied: Tick,
+    last_repeated: bool,
+    newest_received: Option<Tick>,
+    /// Recently missed ticks, to recognize a late input (vs. a redundant duplicate).
+    missed: VecDeque<u32>,
+    /// Snapshots sent recently (logical form): the possible baselines.
+    sent: VecDeque<Snapshot>,
+    acked: Option<Tick>,
+    /// Newest snapshot tick the client says it has received (for lag compensation).
+    view_tick: Option<Tick>,
+    stats: ClientStats,
+}
+
+/// The server half of replication. Owns each player's authoritative [`MoveState`].
+pub struct ServerReplication {
+    cfg: ServerConfig,
+    move_cfg: MoveConfig,
+    dt: f32,
+    tick: Tick,
+    // BTreeMap, not HashMap: iteration order is by id, so snapshots are reproducible.
+    clients: BTreeMap<ClientId, ClientSlot>,
+}
+
+const MISSED_LOG: usize = 64;
+
+impl ServerReplication {
+    #[must_use]
+    pub fn new(cfg: ServerConfig, move_cfg: MoveConfig) -> Self {
+        let cfg = ServerConfig {
+            tick_hz: cfg.tick_hz.max(1),
+            snapshot_interval: cfg.snapshot_interval.max(1),
+            snapshot_history: cfg.snapshot_history.max(1),
+            ..cfg
+        };
+        Self {
+            dt: 1.0 / cfg.tick_hz as f32,
+            cfg,
+            move_cfg,
+            tick: Tick(0),
+            clients: BTreeMap::new(),
+        }
+    }
+
+    /// The last simulated tick.
+    #[must_use]
+    pub fn current_tick(&self) -> Tick {
+        self.tick
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &ServerConfig {
+        &self.cfg
+    }
+
+    /// Add a client with a player standing at `spawn` (feet). Reconnecting an existing id
+    /// resets it.
+    pub fn connect(&mut self, id: ClientId, spawn: Vec3) {
+        let state = MoveState::new(spawn, &self.move_cfg);
+        self.clients.insert(
+            id,
+            ClientSlot {
+                state,
+                inputs: BTreeMap::new(),
+                last_input: PlayerInput::default(),
+                last_applied: self.tick,
+                last_repeated: false,
+                newest_received: None,
+                missed: VecDeque::new(),
+                sent: VecDeque::new(),
+                acked: None,
+                view_tick: None,
+                stats: ClientStats::default(),
+            },
+        );
+    }
+
+    /// Remove a client; its player disappears from everyone's next snapshot.
+    pub fn disconnect(&mut self, id: ClientId) {
+        self.clients.remove(&id);
+    }
+
+    pub fn client_ids(&self) -> impl Iterator<Item = ClientId> + '_ {
+        self.clients.keys().copied()
+    }
+
+    /// Authoritative state of a player.
+    #[must_use]
+    pub fn state(&self, id: ClientId) -> Option<&MoveState> {
+        self.clients.get(&id).map(|c| &c.state)
+    }
+
+    /// Overwrite a player's state (respawn, teleport). The client gets corrected.
+    pub fn set_state(&mut self, id: ClientId, state: MoveState) {
+        if let Some(c) = self.clients.get_mut(&id) {
+            c.state = state;
+        }
+    }
+
+    #[must_use]
+    pub fn stats(&self, id: ClientId) -> Option<ClientStats> {
+        self.clients.get(&id).map(|c| c.stats)
+    }
+
+    /// The newest snapshot tick client `id` reported having received: what that player
+    /// saw when it sent its latest input. Lag compensation will rewind hit boxes to here.
+    #[must_use]
+    pub fn client_view_tick(&self, id: ClientId) -> Option<Tick> {
+        self.clients.get(&id).and_then(|c| c.view_tick)
+    }
+
+    /// Handle an [`InputMessage`] payload from client `id`. Returns how many new inputs
+    /// were buffered. Unknown clients are ignored (`Ok(0)`).
+    ///
+    /// # Errors
+    /// [`DecodeError`] if the payload is malformed (also counted in the stats).
+    pub fn receive_input(&mut self, id: ClientId, bytes: &[u8]) -> Result<usize, DecodeError> {
+        let now = self.tick.0;
+        let max_lead = self.cfg.max_input_lead;
+        let Some(c) = self.clients.get_mut(&id) else {
+            return Ok(0);
+        };
+        let msg = match InputMessage::decode(bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                c.stats.decode_errors += 1;
+                return Err(e);
+            }
+        };
+        let mut added = 0;
+        for input in msg.inputs {
+            let t = input.tick.0;
+            if t <= now {
+                // Already simulated. If we had to guess that tick, this input was late;
+                // otherwise it's a redundant copy of one we used.
+                if let Some(i) = c.missed.iter().position(|&m| m == t) {
+                    c.missed.remove(i);
+                    c.stats.inputs_late += 1;
+                }
+            } else if t - now > max_lead {
+                c.stats.inputs_too_early += 1;
+            } else if let std::collections::btree_map::Entry::Vacant(e) = c.inputs.entry(t) {
+                e.insert(input);
+                added += 1;
+                if c.newest_received.is_none_or(|n| input.tick > n) {
+                    c.newest_received = Some(input.tick);
+                }
+            }
+        }
+        if let Some(t) = msg.last_snapshot {
+            if c.view_tick.is_none_or(|v| t > v) {
+                c.view_tick = Some(t);
+            }
+            self.on_snapshot_acked(id, t);
+        }
+        Ok(added)
+    }
+
+    /// Simulate one tick: for every client apply its input for the new tick (or repeat the
+    /// last one) with the deterministic `movement::step`. Returns the new tick.
+    pub fn tick(&mut self, world: &dyn CollisionWorld) -> Tick {
+        self.tick = self.tick.next();
+        let t = self.tick;
+        for c in self.clients.values_mut() {
+            // Drop anything stale (can't normally happen: we never buffer past ticks).
+            while c.inputs.first_key_value().is_some_and(|(&k, _)| k < t.0) {
+                c.inputs.pop_first();
+            }
+            let input = if let Some(input) = c.inputs.remove(&t.0) {
+                c.stats.inputs_applied += 1;
+                c.last_repeated = false;
+                input
+            } else {
+                c.stats.inputs_missed += 1;
+                c.last_repeated = true;
+                c.missed.push_back(t.0);
+                if c.missed.len() > MISSED_LOG {
+                    c.missed.pop_front();
+                }
+                // Repeat everything, including the mouse delta: a player turning steadily
+                // keeps turning, which is the likelier guess. Either way the client gets
+                // corrected if the guess was wrong.
+                PlayerInput {
+                    tick: t,
+                    ..c.last_input
+                }
+            };
+            c.state = step(&c.state, &input, &self.move_cfg, world, self.dt);
+            c.last_input = input;
+            c.last_applied = t;
+        }
+        t
+    }
+
+    /// True on ticks where snapshots should be sent (every `snapshot_interval` ticks).
+    #[must_use]
+    pub fn is_snapshot_tick(&self) -> bool {
+        self.tick.0.is_multiple_of(self.cfg.snapshot_interval)
+    }
+
+    /// The logical snapshot of the current tick for client `id` (not encoded, not recorded).
+    #[must_use]
+    pub fn snapshot_for(&self, id: ClientId) -> Option<Snapshot> {
+        let c = self.clients.get(&id)?;
+        let players = self
+            .clients
+            .iter()
+            .filter(|(other, _)| **other != id)
+            .map(|(&other, oc)| RemotePlayer::from_state(other, &oc.state))
+            .collect();
+        Some(Snapshot {
+            tick: self.tick,
+            last_processed_input: c.last_applied,
+            input_repeated: c.last_repeated,
+            input_slack: c
+                .newest_received
+                .map(|n| (i64::from(n.0) - i64::from(self.tick.0)).clamp(-128, 127) as i8),
+            own: Some(c.state),
+            players,
+        })
+    }
+
+    /// Build, encode and remember the snapshot of the current tick for client `id`.
+    /// Returns `(snapshot tick, payload)`; the tick identifies the snapshot in
+    /// [`ServerReplication::on_snapshot_acked`].
+    pub fn build_snapshot(&mut self, id: ClientId) -> Option<(Tick, Vec<u8>)> {
+        let snap = self.snapshot_for(id)?;
+        let history = self.cfg.snapshot_history;
+        let c = self.clients.get_mut(&id)?;
+        let baseline = c.acked.and_then(|t| c.sent.iter().find(|s| s.tick == t));
+        let bytes = snap.encode(baseline);
+        let is_full = super::Snapshot::peek_header(&bytes).is_ok_and(|(_, b)| b.is_none());
+        c.stats.snapshots_sent += 1;
+        c.stats.snapshot_bytes += bytes.len() as u64;
+        if is_full {
+            c.stats.full_snapshots_sent += 1;
+        }
+        let tick = snap.tick;
+        if c.sent.back().is_some_and(|s| s.tick == tick) {
+            c.sent.pop_back();
+        }
+        c.sent.push_back(snap);
+        while c.sent.len() > history {
+            c.sent.pop_front();
+        }
+        Some((tick, bytes))
+    }
+
+    /// Client `id` has received the snapshot of `tick` (the transport saw the packet acked,
+    /// or the client said so in its input message). Integration: record the snapshot tick
+    /// returned by [`ServerReplication::build_snapshot`] next to the transport's
+    /// `SendTicket`, and call this for each ticket `drain_acked()` returns. Optional: the
+    /// `last_snapshot` field of input messages already acks implicitly, just ~RTT/2 later. Future snapshots may be deltas against
+    /// it. Unknown ticks (never sent, or forgotten) are ignored, so a lying client can only
+    /// make its own snapshots bigger, never undecodable for someone else.
+    pub fn on_snapshot_acked(&mut self, id: ClientId, tick: Tick) {
+        let Some(c) = self.clients.get_mut(&id) else {
+            return;
+        };
+        if c.acked.is_some_and(|a| a >= tick) {
+            return;
+        }
+        if c.sent.iter().any(|s| s.tick == tick) {
+            c.acked = Some(tick);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lg_engine::AabbWorld;
+    use lg_math::Vec2;
+
+    fn fwd(t: u32) -> PlayerInput {
+        PlayerInput {
+            tick: Tick(t),
+            move_axis: Vec2::new(0.0, 1.0),
+            ..Default::default()
+        }
+        .quantized()
+    }
+
+    fn send(server: &mut ServerReplication, id: ClientId, ticks: std::ops::RangeInclusive<u32>) {
+        let inputs: Vec<_> = ticks.map(fwd).collect();
+        server
+            .receive_input(id, &InputMessage::new(&inputs, None).encode())
+            .unwrap();
+    }
+
+    #[test]
+    fn applies_one_input_per_tick_and_dedupes() {
+        let world = AabbWorld::with_ground(0.0);
+        let mut s = ServerReplication::new(ServerConfig::default(), MoveConfig::default());
+        s.connect(1, Vec3::ZERO);
+        send(&mut s, 1, 1..=3);
+        send(&mut s, 1, 1..=4); // redundant copies of 1..3
+        for _ in 0..4 {
+            s.tick(&world);
+        }
+        let st = s.stats(1).unwrap();
+        assert_eq!(st.inputs_applied, 4);
+        assert_eq!(st.inputs_missed, 0);
+        // Tick 5 has no input: repeated, then the late input for 5 is counted.
+        s.tick(&world);
+        send(&mut s, 1, 2..=6);
+        let st = s.stats(1).unwrap();
+        assert_eq!((st.inputs_missed, st.inputs_late), (1, 1));
+        s.tick(&world);
+        assert_eq!(s.stats(1).unwrap().inputs_applied, 5);
+    }
+
+    #[test]
+    fn rejects_far_future_and_garbage() {
+        let mut s = ServerReplication::new(ServerConfig::default(), MoveConfig::default());
+        s.connect(1, Vec3::ZERO);
+        send(&mut s, 1, 1000..=1001);
+        assert_eq!(s.stats(1).unwrap().inputs_too_early, 2);
+        assert!(s.receive_input(1, &[1, 2, 3]).is_err());
+        assert_eq!(s.stats(1).unwrap().decode_errors, 1);
+        assert_eq!(s.receive_input(99, &[1, 2, 3]), Ok(0)); // unknown client
+    }
+
+    #[test]
+    fn deltas_only_after_ack() {
+        let world = AabbWorld::with_ground(0.0);
+        let mut s = ServerReplication::new(ServerConfig::default(), MoveConfig::default());
+        s.connect(1, Vec3::ZERO);
+        s.connect(2, Vec3::new(3.0, 0.0, 0.0));
+        s.tick(&world);
+        let (t1, b1) = s.build_snapshot(1).unwrap();
+        assert_eq!(Snapshot::peek_header(&b1).unwrap().1, None);
+        s.tick(&world);
+        let (_, b2) = s.build_snapshot(1).unwrap();
+        assert_eq!(
+            Snapshot::peek_header(&b2).unwrap().1,
+            None,
+            "nothing acked yet"
+        );
+        s.on_snapshot_acked(1, Tick(999)); // never sent: ignored
+        s.on_snapshot_acked(1, t1);
+        s.tick(&world);
+        let (_, b3) = s.build_snapshot(1).unwrap();
+        assert_eq!(Snapshot::peek_header(&b3).unwrap().1, Some(t1));
+        assert!(b3.len() < b1.len());
+    }
+}
