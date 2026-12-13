@@ -1,0 +1,777 @@
+//! Tests: every command, undo/redo exactness, batches, queries, errors, scenes.
+
+use lg_ecs::World;
+use lg_engine::{
+    Camera, MoveConfig, MoveState, Player, reflect::register_world_types, spawn_player,
+};
+use lg_math::{Transform, Vec3};
+use lg_reflect::{Reflect, ReflectWorldExt, Value};
+
+use crate::identity::{find_by_id, find_by_name};
+use crate::{
+    ChangeEvent, Command, CommandError, EntityFilter, History, Response, Scene, load_scene,
+    save_scene,
+};
+
+/// AI state of a test enemy.
+#[derive(Reflect, Debug, Clone, PartialEq)]
+enum Ai {
+    Idle,
+    Chase { target: u64, speed: f32 },
+}
+
+/// Test component with an enum, an option, a range and a read-only field.
+#[derive(Reflect, Debug, Clone, PartialEq)]
+struct Enemy {
+    #[reflect(range(0, 100))]
+    hp: i32,
+    #[reflect(readonly)]
+    kind: String,
+    ai: Ai,
+    home: Option<Vec3>,
+}
+
+fn world() -> World {
+    let mut w = World::new();
+    register_world_types(&mut w);
+    w.register_component::<Enemy>();
+    w
+}
+
+fn cmd(json: &str) -> Command {
+    Command::from_json(json).unwrap_or_else(|e| panic!("{e}: {json}"))
+}
+
+fn run(h: &mut History, w: &mut World, json: &str) -> Response {
+    h.execute(w, &cmd(json))
+        .unwrap_or_else(|e| panic!("{e}\n  for {json}"))
+}
+
+fn fail(h: &mut History, w: &mut World, json: &str) -> CommandError {
+    match h.execute(w, &cmd(json)) {
+        Ok(r) => panic!("expected an error, got {r:?} for {json}"),
+        Err(e) => e,
+    }
+}
+
+/// The whole reflected world state, for "restored exactly" comparisons.
+fn snapshot(w: &mut World) -> Scene {
+    save_scene(w, &EntityFilter::default()).unwrap()
+}
+
+const CRATE: &str = r#"{"op": "spawn", "name": "Crate", "components": {
+    "Transform": {"translation": [1, 2, 3]},
+    "Enemy": {"hp": 50, "kind": "box", "ai": "Idle", "home": null}
+}}"#;
+
+fn spawned_id(r: &Response) -> u64 {
+    match r {
+        Response::Spawned { id, .. } => *id,
+        other => panic!("not a spawn: {other:?}"),
+    }
+}
+
+#[test]
+fn spawn_undo_redo_keeps_the_id() {
+    let (mut w, mut h) = (world(), History::new());
+    let id = spawned_id(&run(&mut h, &mut w, CRATE));
+    let e = find_by_id(&w, id).unwrap();
+    assert_eq!(
+        w.get::<Transform>(e).unwrap().translation,
+        Vec3::new(1.0, 2.0, 3.0)
+    );
+    assert_eq!(w.get::<Enemy>(e).unwrap().hp, 50);
+    let after = snapshot(&mut w);
+
+    assert_eq!(
+        run(&mut h, &mut w, r#"{"op": "undo"}"#),
+        Response::Undone { op: "spawn".into() }
+    );
+    assert!(find_by_id(&w, id).is_none());
+    assert!(snapshot(&mut w).entities.is_empty());
+
+    run(&mut h, &mut w, r#"{"op": "redo"}"#);
+    assert_eq!(
+        snapshot(&mut w),
+        after,
+        "redo restores the same id, name and values"
+    );
+}
+
+#[test]
+fn despawn_undo_restores_exactly() {
+    let (mut w, mut h) = (world(), History::new());
+    run(&mut h, &mut w, CRATE);
+    // A player spawned by game code: gets an id lazily, has an unreflected CurrentInput.
+    let p = spawn_player(&mut w, 7, Vec3::new(0.3, 0.0, -1.0), &MoveConfig::default());
+    w.insert(p, Camera::default());
+    run(&mut h, &mut w, r#"{"op": "list_entities"}"#);
+    let pid = crate::identity::id_of(&w, p).unwrap();
+    let before = snapshot(&mut w);
+
+    let r = run(
+        &mut h,
+        &mut w,
+        &format!(r#"{{"op": "despawn", "entity": {pid}}}"#),
+    );
+    match r {
+        Response::Despawned {
+            id,
+            lost_components,
+        } => {
+            assert_eq!(id, pid);
+            assert_eq!(lost_components.len(), 1);
+            assert!(lost_components[0].ends_with("CurrentInput"));
+        }
+        other => panic!("{other:?}"),
+    }
+    run(&mut h, &mut w, r#"{"op": "despawn", "entity": "Crate"}"#);
+    assert!(snapshot(&mut w).entities.is_empty());
+
+    run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    assert_eq!(snapshot(&mut w), before);
+    let p2 = find_by_id(&w, pid).unwrap();
+    assert_eq!(w.get::<Player>(p2), Some(&Player { id: 7 }));
+}
+
+#[test]
+fn rename_and_name_rules() {
+    let (mut w, mut h) = (world(), History::new());
+    run(&mut h, &mut w, CRATE);
+    run(&mut h, &mut w, r#"{"op": "spawn", "name": "Other"}"#);
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "rename", "entity": "Crate", "name": "Box"}"#,
+    );
+    assert_eq!(find_by_name(&w, "Box").len(), 1);
+    assert!(find_by_name(&w, "Crate").is_empty());
+
+    let e = fail(
+        &mut h,
+        &mut w,
+        r#"{"op": "rename", "entity": "Box", "name": "Other"}"#,
+    );
+    assert_eq!(e.kind(), "name_taken");
+    let e = fail(&mut h, &mut w, r#"{"op": "spawn", "name": "Other"}"#);
+    assert!(e.to_string().contains("already used by entity 2"), "{e}");
+    let e = fail(
+        &mut h,
+        &mut w,
+        r#"{"op": "rename", "entity": "Box", "name": " "}"#,
+    );
+    assert!(e.to_string().contains("must not be empty"), "{e}");
+
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "rename", "entity": "Box", "name": null}"#,
+    );
+    assert!(find_by_name(&w, "Box").is_empty());
+    run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    assert_eq!(find_by_name(&w, "Crate").len(), 1);
+}
+
+#[test]
+fn add_set_remove_component_with_exact_undo() {
+    let (mut w, mut h) = (world(), History::new());
+    run(&mut h, &mut w, CRATE);
+    let s0 = snapshot(&mut w);
+
+    // add (partial value: Camera is `#[reflect(default)]`)
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "add_component", "entity": "Crate", "component": "Camera", "value": {"fov_y": 1.2}}"#,
+    );
+    let e = find_by_name(&w, "Crate")[0];
+    assert_eq!(w.get::<Camera>(e).unwrap().fov_y, 1.2);
+    let err = fail(
+        &mut h,
+        &mut w,
+        r#"{"op": "add_component", "entity": "Crate", "component": "Camera"}"#,
+    );
+    assert_eq!(err.kind(), "component_exists");
+    let s1 = snapshot(&mut w);
+
+    // set (partial patch: only y changes)
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "set_component", "entity": "Crate", "component": "Transform", "value": {"translation": {"y": 9}, "scale": [2, 2, 2]}}"#,
+    );
+    let t = *w.get::<Transform>(e).unwrap();
+    assert_eq!(t.translation, Vec3::new(1.0, 9.0, 3.0));
+    assert_eq!(t.scale, Vec3::splat(2.0));
+    let s2 = snapshot(&mut w);
+
+    // set_field on an enum and an option
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "set_field", "entity": "Crate", "component": "Enemy", "path": "ai", "value": {"Chase": {"target": 3, "speed": 0.1}}}"#,
+    );
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "set_field", "entity": "Crate", "component": "Enemy", "path": "home", "value": [1, 1, 1]}"#,
+    );
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "set_field", "entity": "Crate", "component": "Enemy", "path": "ai.Chase.speed", "value": 0.3333333}"#,
+    );
+    assert_eq!(
+        w.get::<Enemy>(e).unwrap().ai,
+        Ai::Chase {
+            target: 3,
+            speed: 0.333_333_3
+        }
+    );
+    let s3 = snapshot(&mut w);
+
+    // remove
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "remove_component", "entity": "Crate", "component": "Enemy"}"#,
+    );
+    assert!(!w.contains::<Enemy>(e));
+    let err = fail(
+        &mut h,
+        &mut w,
+        r#"{"op": "remove_component", "entity": "Crate", "component": "Enemy"}"#,
+    );
+    assert!(
+        err.to_string()
+            .contains("has no `Enemy` component (it has: Camera, Transform)"),
+        "{err}"
+    );
+
+    // Undo everything step by step, checking each intermediate state.
+    run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    assert_eq!(snapshot(&mut w), s3);
+    for _ in 0..3 {
+        run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    }
+    assert_eq!(snapshot(&mut w), s2);
+    run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    assert_eq!(snapshot(&mut w), s1);
+    run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    assert_eq!(snapshot(&mut w), s0);
+    // And all the way forward again.
+    for _ in 0..6 {
+        run(&mut h, &mut w, r#"{"op": "redo"}"#);
+    }
+    assert!(!w.contains::<Enemy>(find_by_name(&w, "Crate")[0]));
+    run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    assert_eq!(snapshot(&mut w), s3);
+}
+
+#[test]
+fn undo_restores_f32_bits() {
+    let (mut w, mut h) = (world(), History::new());
+    let e = w.spawn((MoveState {
+        yaw: 1.0 / 3.0,
+        velocity: Vec3::new(0.1, -7.123_456_7, 1e-30),
+        ..MoveState::default()
+    },));
+    let before = *w.get::<MoveState>(e).unwrap();
+    run(&mut h, &mut w, r#"{"op": "list_entities"}"#);
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "set_component", "entity": 1, "component": "MoveState", "value": {"yaw": 2, "velocity": [0, 0, 0]}}"#,
+    );
+    run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    let after = *w.get::<MoveState>(e).unwrap();
+    assert_eq!(after.yaw.to_bits(), before.yaw.to_bits());
+    assert_eq!(after, before);
+}
+
+#[test]
+fn batch_is_one_undo_step_and_atomic() {
+    let (mut w, mut h) = (world(), History::new());
+    run(&mut h, &mut w, CRATE);
+    let s0 = snapshot(&mut w);
+
+    let r = run(
+        &mut h,
+        &mut w,
+        r#"{"op": "batch", "commands": [
+        {"op": "spawn", "name": "A", "components": {"Transform": {}}},
+        {"op": "set_field", "entity": "A", "component": "Transform", "path": "translation.x", "value": 5},
+        {"op": "get_field", "entity": "A", "component": "Transform", "path": "translation.x"},
+        {"op": "despawn", "entity": "Crate"}
+    ]}"#,
+    );
+    let Response::Batch { results } = r else {
+        panic!()
+    };
+    assert_eq!(
+        results[2],
+        Response::Value {
+            value: Value::Float(5.0)
+        }
+    );
+    assert_eq!(h.undo_labels().collect::<Vec<_>>(), ["spawn", "batch"]);
+
+    run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    assert_eq!(snapshot(&mut w), s0, "one undo reverts the whole batch");
+
+    // Failing batch: the 3rd command fails, the first two are rolled back.
+    let e = fail(
+        &mut h,
+        &mut w,
+        r#"{"op": "batch", "commands": [
+        {"op": "spawn", "name": "B"},
+        {"op": "set_field", "entity": "Crate", "component": "Enemy", "path": "hp", "value": 10},
+        {"op": "set_field", "entity": "Crate", "component": "Enemy", "path": "hp", "value": 1000}
+    ]}"#,
+    );
+    assert_eq!(e.kind(), "batch_failed");
+    assert!(
+        e.to_string().starts_with("batch command #2 (set_field) failed, so the whole batch was rolled back: invalid value for `Enemy`: at `hp`: value 1000 is out of range 0..=100"),
+        "{e}"
+    );
+    assert_eq!(snapshot(&mut w), s0);
+    assert_eq!(
+        h.undo_labels().count(),
+        1,
+        "a failed command adds no undo step"
+    );
+}
+
+#[test]
+fn history_rules_and_events() {
+    let (mut w, mut h) = (world(), History::new());
+    assert_eq!(
+        fail(&mut h, &mut w, r#"{"op": "undo"}"#).kind(),
+        "nothing_to_undo"
+    );
+    let id = spawned_id(&run(&mut h, &mut w, CRATE));
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "set_field", "entity": "Crate", "component": "Enemy", "path": "hp", "value": 1}"#,
+    );
+    run(&mut h, &mut w, r#"{"op": "list_entities"}"#); // queries are not undo steps
+    run(&mut h, &mut w, r#"{"op": "undo"}"#);
+    assert!(h.can_redo());
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "rename", "entity": "Crate", "name": "X"}"#,
+    );
+    assert!(!h.can_redo(), "a new edit clears redo");
+    assert_eq!(
+        fail(&mut h, &mut w, r#"{"op": "redo"}"#).kind(),
+        "nothing_to_redo"
+    );
+
+    let events = h.drain_events();
+    let changed = ChangeEvent::ComponentChanged {
+        id,
+        component: "Enemy".into(),
+    };
+    assert_eq!(
+        events,
+        [
+            ChangeEvent::EntitySpawned { id },
+            changed.clone(),
+            changed, // the undo
+            ChangeEvent::EntityRenamed {
+                id,
+                name: Some("X".into())
+            },
+        ]
+    );
+    assert!(h.drain_events().is_empty());
+
+    // The stateless entry point rejects undo.
+    assert_eq!(
+        crate::execute(&mut w, &Command::Undo).unwrap_err().kind(),
+        "needs_history"
+    );
+}
+
+#[test]
+fn queries() {
+    let (mut w, mut h) = (world(), History::new());
+    run(&mut h, &mut w, CRATE);
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "spawn", "name": "High", "components": {"Transform": {"translation": [0, 10, 0]}}}"#,
+    );
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "spawn", "name": "Cam", "components": {"Camera": {}}}"#,
+    );
+
+    let names = |r: Response| match r {
+        Response::Entities { entities, count } => {
+            assert_eq!(count, entities.len());
+            entities
+                .into_iter()
+                .map(|e| e.name.unwrap())
+                .collect::<Vec<_>>()
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        names(run(&mut h, &mut w, r#"{"op": "list_entities"}"#)),
+        ["Crate", "High", "Cam"]
+    );
+    assert_eq!(
+        names(run(
+            &mut h,
+            &mut w,
+            r#"{"op": "list_entities", "filter": {"with": ["Transform"], "without": ["Enemy"]}}"#
+        )),
+        ["High"]
+    );
+    assert_eq!(
+        names(run(
+            &mut h,
+            &mut w,
+            r#"{"op": "list_entities", "filter": {"name_contains": "a"}}"#
+        )),
+        ["Crate", "Cam"]
+    );
+    assert_eq!(
+        names(run(
+            &mut h,
+            &mut w,
+            r#"{"op": "list_entities", "filter": {"where": [{"component": "Transform", "path": "translation.y", "op": "gt", "value": 5}]}}"#
+        )),
+        ["High"]
+    );
+    assert_eq!(
+        names(run(
+            &mut h,
+            &mut w,
+            r#"{"op": "list_entities", "filter": {"where": [{"component": "Enemy", "path": "ai", "op": "eq", "value": "Idle"}]}}"#
+        )),
+        ["Crate"]
+    );
+    assert_eq!(
+        names(run(
+            &mut h,
+            &mut w,
+            r#"{"op": "list_entities", "filter": {"limit": 1}}"#
+        )),
+        ["Crate"]
+    );
+
+    let Response::Entity { entity } =
+        run(&mut h, &mut w, r#"{"op": "get_entity", "entity": "High"}"#)
+    else {
+        panic!()
+    };
+    assert_eq!(entity.components, ["Transform"]);
+    let values = entity.values.unwrap();
+    assert_eq!(
+        values
+            .get("Transform")
+            .unwrap()
+            .as_map()
+            .unwrap()
+            .get("translation")
+            .unwrap()
+            .to_string(),
+        r#"{"x":0.0,"y":10.0,"z":0.0}"#
+    );
+
+    let Response::ComponentTypes { types } =
+        run(&mut h, &mut w, r#"{"op": "list_component_types"}"#)
+    else {
+        panic!()
+    };
+    let type_names: Vec<&str> = types.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(
+        type_names,
+        [
+            "Camera",
+            "Enemy",
+            "MoveState",
+            "Player",
+            "PreviousTransform",
+            "Transform"
+        ]
+    );
+
+    let Response::Type { schema, .. } = run(
+        &mut h,
+        &mut w,
+        r#"{"op": "describe_type", "component": "Enemy", "path": "hp"}"#,
+    ) else {
+        panic!()
+    };
+    assert_eq!(schema["maximum"], 100.0);
+    let Response::Type { schema, .. } = run(
+        &mut h,
+        &mut w,
+        r#"{"op": "describe_type", "component": "Camera"}"#,
+    ) else {
+        panic!()
+    };
+    assert_eq!(
+        schema["properties"]["fov_y"]["description"],
+        "Vertical field of view in radians."
+    );
+
+    assert!(!h.can_undo() || h.undo_labels().all(|l| l == "spawn"));
+}
+
+#[test]
+fn error_messages_guide_the_caller() {
+    let (mut w, mut h) = (world(), History::new());
+    run(&mut h, &mut w, CRATE);
+    let msg = |h: &mut History, w: &mut World, j: &str| fail(h, w, j).to_string();
+
+    assert_eq!(
+        msg(
+            &mut h,
+            &mut w,
+            r#"{"op": "get_field", "entity": "Crate", "component": "Transfrom"}"#
+        ),
+        "unknown component type `Transfrom` (did you mean `Transform`?); registered types: Camera, Enemy, MoveState, Player, PreviousTransform, Transform"
+    );
+    assert_eq!(
+        msg(
+            &mut h,
+            &mut w,
+            r#"{"op": "set_field", "entity": "Crate", "component": "Transform", "path": "translation.w", "value": 1}"#
+        ),
+        "invalid value for `Transform`: at `translation`: no field `w`; available: x, y, z"
+    );
+    assert_eq!(
+        msg(
+            &mut h,
+            &mut w,
+            r#"{"op": "set_field", "entity": "Crate", "component": "Transform", "path": "translation.x", "value": "far"}"#
+        ),
+        "invalid value for `Transform`: at `translation.x`: expected a number (f32), found string \"far\""
+    );
+    assert_eq!(
+        msg(
+            &mut h,
+            &mut w,
+            r#"{"op": "set_field", "entity": "Crate", "component": "Enemy", "path": "kind", "value": "rock"}"#
+        ),
+        "invalid value for `Enemy`: at `kind`: field `kind` of Enemy is read-only"
+    );
+    assert_eq!(
+        msg(&mut h, &mut w, r#"{"op": "get_entity", "entity": "Crat"}"#),
+        "no entity named \"Crat\" (did you mean `Crate`?)"
+    );
+    assert_eq!(
+        msg(&mut h, &mut w, r#"{"op": "get_entity", "entity": 99}"#),
+        "no entity with id 99"
+    );
+    assert!(
+        msg(
+            &mut h,
+            &mut w,
+            r#"{"op": "add_component", "entity": "Crate", "component": "Player", "value": {}}"#
+        )
+        .contains("missing field(s) `id` for Player")
+    );
+    assert!(
+        msg(&mut h, &mut w, r#"{"op": "set_component", "entity": "Crate", "component": "Enemy", "value": {"ai": "Run"}}"#)
+            .contains("unknown variant `Run` of Ai; variants are: Idle, Chase")
+    );
+    let parse_err = |j: &str| Command::from_json(j).unwrap_err().to_string();
+    let e = parse_err(r#"{"op": "set_feild", "entity": 1}"#);
+    assert!(
+        e.starts_with("invalid command: unknown variant `set_feild`"),
+        "{e}"
+    );
+    let e = parse_err(r#"{"op": "get_entity", "entity": 1, "extra": true}"#);
+    assert!(e.contains("unknown field `extra`"), "{e}");
+    let e = msg(
+        &mut h,
+        &mut w,
+        r#"{"op": "list_entities", "filter": {"with": ["Enmy"]}}"#,
+    );
+    assert!(e.contains("did you mean `Enemy`"), "{e}");
+    let e = msg(
+        &mut h,
+        &mut w,
+        r#"{"op": "list_entities", "filter": {"where": [{"component": "Enemy", "path": "hp", "op": "lt", "value": "x"}]}}"#,
+    );
+    assert_eq!(
+        e,
+        "invalid filter: `Lt` compares numbers, but the value is string \"x\""
+    );
+
+    // JSON form of an error.
+    let parse = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
+    let j = parse(h.execute_json(&mut w, r#"{"op": "get_entity", "entity": 99}"#));
+    assert_eq!(j["error"]["kind"], "entity_not_found");
+    assert_eq!(j["error"]["message"], "no entity with id 99");
+    let j = parse(h.execute_json(&mut w, "not json"));
+    assert_eq!(j["error"]["kind"], "invalid_command");
+}
+
+#[test]
+fn ambiguous_names_from_game_code() {
+    let (mut w, mut h) = (world(), History::new());
+    w.spawn((crate::Name("Dup".into()),));
+    w.spawn((crate::Name("Dup".into()),));
+    let e = fail(&mut h, &mut w, r#"{"op": "get_entity", "entity": "Dup"}"#);
+    assert_eq!(
+        e.to_string(),
+        "2 entities are named \"Dup\" (ids [1, 2]); refer to one by id"
+    );
+}
+
+#[test]
+fn scene_round_trip_through_json() {
+    let (mut w, mut h) = (world(), History::new());
+    run(&mut h, &mut w, CRATE);
+    let p = spawn_player(&mut w, 2, Vec3::new(4.0, 0.0, 1.5), &MoveConfig::default());
+    w.insert(p, Camera::default());
+    run(
+        &mut h,
+        &mut w,
+        r#"{"op": "spawn", "components": {"Transform": {"rotation": [0, 0.7071068, 0, 0.7071068]}}}"#,
+    );
+    let scene = save_scene(&mut w, &EntityFilter::default()).unwrap();
+    let json = scene.to_json();
+    assert!(json.contains("\"format\": \"lightgo.scene\""));
+    assert!(json.contains("\"version\": 1"));
+    assert!(!json.contains("CurrentInput"));
+
+    let mut w2 = world();
+    let ids = load_scene(&mut w2, &Scene::from_json(&json).unwrap()).unwrap();
+    assert_eq!(ids, [1, 2, 3]);
+    let again = save_scene(&mut w2, &EntityFilter::default()).unwrap();
+    assert_eq!(again, scene);
+    assert_eq!(again.to_json(), json, "saving is deterministic");
+    let p2 = find_by_id(&w2, 2).unwrap();
+    assert_eq!(w2.get::<MoveState>(p2), w.get::<MoveState>(p));
+
+    // Loading again with the same ids fails atomically.
+    let e = load_scene(&mut w2, &scene).unwrap_err();
+    assert!(
+        e.to_string().contains("an entity with id 1 already exists"),
+        "{e}"
+    );
+    assert_eq!(
+        save_scene(&mut w2, &EntityFilter::default()).unwrap(),
+        scene
+    );
+
+    // Import with fresh ids is fine, and one undo removes the whole import.
+    let mut h2 = History::new();
+    let import = Command::ImportScene {
+        scene: scene.clone(),
+        keep_ids: false,
+    };
+    let r = h2.execute(&mut w2, &import);
+    // Names are unique, so importing the named Crate twice is rejected...
+    assert_eq!(r.unwrap_err().kind(), "batch_failed");
+    // ...but an unnamed subset imports fine.
+    let filtered = save_scene(
+        &mut w2,
+        &serde_json::from_str(r#"{"without": ["Enemy"]}"#).unwrap(),
+    )
+    .unwrap();
+    h2.execute(
+        &mut w2,
+        &Command::ImportScene {
+            scene: filtered,
+            keep_ids: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        save_scene(&mut w2, &EntityFilter::default())
+            .unwrap()
+            .entities
+            .len(),
+        5
+    );
+    h2.undo(&mut w2).unwrap();
+    assert_eq!(
+        save_scene(&mut w2, &EntityFilter::default()).unwrap(),
+        scene
+    );
+}
+
+#[test]
+fn scene_version_and_format_are_checked() {
+    let e = Scene::from_json(
+        r#"{"format": "lightgo.scene", "version": 2, "entities": [], "layers": []}"#,
+    )
+    .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "invalid scene: unsupported version 2 (this build reads version 1)"
+    );
+    let e = Scene::from_json(r#"{"version": 1, "entities": []}"#).unwrap_err();
+    assert!(e.to_string().contains("format is \"<missing>\""), "{e}");
+    let e = Scene::from_json(r#"{"format": "lightgo.scene", "version": 1, "entities": [{"id": 1, "components": {"Transform": {}}, "nmae": "x"}]}"#).unwrap_err();
+    assert!(e.to_string().contains("unknown field `nmae`"), "{e}");
+
+    let mut w = world();
+    let bad = Scene::from_json(
+        r#"{"format": "lightgo.scene", "version": 1, "entities": [
+        {"id": 1, "components": {"Transform": {}}},
+        {"id": 2, "components": {"Transform": {"translation": [1, 2]}}}
+    ]}"#,
+    )
+    .unwrap();
+    let e = load_scene(&mut w, &bad).unwrap_err();
+    assert!(e.to_string().contains("batch command #1 (spawn)"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("expected an array of 3 element(s) for Vec3, found 2"),
+        "{e}"
+    );
+    assert!(
+        save_scene(&mut w, &EntityFilter::default())
+            .unwrap()
+            .entities
+            .is_empty()
+    );
+}
+
+#[test]
+fn commands_round_trip_as_json() {
+    for json in [
+        CRATE,
+        r#"{"op": "batch", "commands": [{"op": "undo"}, {"op": "list_component_types"}]}"#,
+        r#"{"op": "set_field", "entity": "A", "component": "Transform", "path": "translation.x", "value": 1.5}"#,
+        r#"{"op": "list_entities", "filter": {"where": [{"component": "Enemy", "path": "hp", "op": "ge", "value": 3}]}, "include_values": true}"#,
+    ] {
+        let c = cmd(json);
+        assert_eq!(cmd(&c.to_json()), c);
+    }
+}
+
+#[test]
+fn ids_are_never_reused() {
+    let (mut w, mut h) = (world(), History::new());
+    let a = spawned_id(&run(&mut h, &mut w, r#"{"op": "spawn"}"#));
+    run(
+        &mut h,
+        &mut w,
+        &format!(r#"{{"op": "despawn", "entity": {a}}}"#),
+    );
+    let b = spawned_id(&run(&mut h, &mut w, r#"{"op": "spawn"}"#));
+    assert_ne!(a, b);
+    let c = spawned_id(&run(&mut h, &mut w, r#"{"op": "spawn", "id": 100}"#));
+    assert_eq!(c, 100);
+    let d = spawned_id(&run(&mut h, &mut w, r#"{"op": "spawn"}"#));
+    assert_eq!(d, 101);
+    assert_eq!(
+        fail(&mut h, &mut w, r#"{"op": "spawn", "id": 100}"#).kind(),
+        "id_taken"
+    );
+}

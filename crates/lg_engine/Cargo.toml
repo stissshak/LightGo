@@ -12,6 +12,8 @@ rust-version.workspace = true
 lg_core.workspace = true
 lg_math.workspace = true
 lg_ecs.workspace = true
+# Reflection: component schemas for the editor / LLM command API (lg_command).
+lg_reflect.workspace = true
 log.workspace = true
 libm.workspace = true
 

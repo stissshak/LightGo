@@ -13,6 +13,10 @@ use ash::vk;
 
 /// SPIR-V of `shaders/rt_scene.comp`.
 pub const RT_SCENE_COMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt_scene.comp.spv"));
+/// SPIR-V of `shaders/overlay.vert` (2D overlay, vertex stage).
+pub const OVERLAY_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay.vert.spv"));
+/// SPIR-V of `shaders/overlay.frag` (2D overlay, fragment stage).
+pub const OVERLAY_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay.frag.spv"));
 
 /// Create a shader module from SPIR-V bytes. The module can be destroyed as soon as the
 /// pipelines using it are created.
@@ -27,11 +31,13 @@ pub fn create_module(device: &ash::Device, spirv: &[u8], name: &str) -> Result<v
 
 #[cfg(test)]
 mod tests {
-    use super::RT_SCENE_COMP;
+    use super::{OVERLAY_FRAG, OVERLAY_VERT, RT_SCENE_COMP};
 
     #[test]
-    fn embedded_shader_is_spirv() {
-        let words = ash::util::read_spv(&mut std::io::Cursor::new(RT_SCENE_COMP)).unwrap();
-        assert_eq!(words[0], 0x0723_0203, "SPIR-V magic number");
+    fn embedded_shaders_are_spirv() {
+        for spirv in [RT_SCENE_COMP, OVERLAY_VERT, OVERLAY_FRAG] {
+            let words = ash::util::read_spv(&mut std::io::Cursor::new(spirv)).unwrap();
+            assert_eq!(words[0], 0x0723_0203, "SPIR-V magic number");
+        }
     }
 }

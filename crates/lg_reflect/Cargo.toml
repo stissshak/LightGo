@@ -1,0 +1,19 @@
+[package]
+name = "lg_reflect"
+description = "LightGo reflection: describe component types as data, get/set fields by path, Value trees and JSON, a component type registry for lg_ecs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# No lg_render / lg_platform: reflection is used by the headless server, the editor and
+# the LLM (MCP) front-end alike.
+[dependencies]
+lg_math.workspace = true
+lg_ecs.workspace = true
+lg_reflect_derive.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

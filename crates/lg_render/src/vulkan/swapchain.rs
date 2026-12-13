@@ -43,6 +43,12 @@ pub struct Swapchain {
     /// provably safe (the validation layer flags the per-frame version).
     pub render_finished: Vec<vk::Semaphore>,
     pub extent: vk::Extent2D,
+    /// Pixel format of the images (normally `B8G8R8A8_SRGB`). Graphics pipelines that draw
+    /// into them (the overlay) must be built for this format.
+    pub format: vk::Format,
+    /// True if the images were created with `TRANSFER_SRC` usage, i.e. screenshots can
+    /// copy the final presented pixels (ray traced frame + overlay) out of them.
+    pub readable: bool,
 }
 
 impl Swapchain {
@@ -129,6 +135,19 @@ impl Swapchain {
             surface_format.format
         );
 
+        // TRANSFER_SRC lets screenshots copy the *final* image (overlay included) back to
+        // the CPU. Optional: without it, screenshots fall back to the ray traced image.
+        let readable = caps
+            .supported_usage_flags
+            .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+            && format_props
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::TRANSFER_SRC);
+        let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        if readable {
+            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+        }
+
         // One more image than the minimum, so we rarely wait on the driver to release one.
         // max_image_count == 0 means "no upper limit".
         let mut image_count = caps.min_image_count + 1;
@@ -165,9 +184,9 @@ impl Swapchain {
             .image_extent(extent)
             .image_array_layers(1)
             // TRANSFER_DST: we blit the ray traced image into it (checked above).
-            // COLOR_ATTACHMENT: kept so later raster passes (UI, debug lines) can draw on
-            // top; every surface supports it.
-            .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            // COLOR_ATTACHMENT: the overlay's raster pipeline draws on top of it; the spec
+            // guarantees every surface supports it. TRANSFER_SRC (if supported): screenshots.
+            .image_usage(usage)
             .image_sharing_mode(sharing)
             .queue_family_indices(indices)
             .pre_transform(caps.current_transform)
@@ -193,6 +212,8 @@ impl Swapchain {
             views: Vec::new(),
             render_finished: Vec::new(),
             extent,
+            format: surface_format.format,
+            readable,
         };
         // SAFETY: `swapchain` was just created by this loader.
         this.images = unsafe { this.loader.get_swapchain_images(swapchain) }?;

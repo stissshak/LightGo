@@ -1,0 +1,148 @@
+//! [`History`]: the undo/redo stacks (and the event queue) around [`execute`](crate::execute).
+//!
+//! ```text
+//! execute(cmd)  -> run cmd,      push its inverse on `undo`, clear `redo`
+//! undo()        -> pop `undo`,   run it, push *its* inverse on `redo`
+//! redo()        -> pop `redo`,   run it, push its inverse on `undo`
+//! ```
+//!
+//! A new edit clears `redo` because the redo steps were computed against a world state
+//! that no longer exists after the new edit (that is what every editor does).
+
+use lg_ecs::World;
+
+use crate::command::{Command, Response};
+use crate::error::CommandError;
+use crate::event::ChangeEvent;
+use crate::exec::apply;
+
+/// One undoable step: the command that reverts it, and the op name for display.
+#[derive(Debug, Clone)]
+struct Step {
+    op: &'static str,
+    revert: Command,
+}
+
+/// Undo/redo history plus pending change events. Owned by whoever drives the world
+/// through commands (the editor, the MCP server); one per world.
+#[derive(Debug, Default)]
+pub struct History {
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    events: Vec<ChangeEvent>,
+}
+
+impl History {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Run any command, including `undo` / `redo`. Mutations become one undo step each
+    /// (a `batch` too). Queries leave the history alone.
+    ///
+    /// # Errors
+    /// If the command fails (then the world and the history are unchanged).
+    pub fn execute(&mut self, world: &mut World, cmd: &Command) -> Result<Response, CommandError> {
+        match cmd {
+            Command::Undo => self.undo(world),
+            Command::Redo => self.redo(world),
+            _ => {
+                let applied = apply(world, cmd)?;
+                if let Some(revert) = applied.inverse {
+                    self.undo.push(Step {
+                        op: cmd.op(),
+                        revert,
+                    });
+                    self.redo.clear();
+                }
+                self.events.extend(applied.events);
+                Ok(applied.response)
+            }
+        }
+    }
+
+    /// Parse a JSON command, run it, and return the JSON reply (pretty-printed): the
+    /// response, or `{"error": {"kind", "message"}}`. The one-call entry point for text
+    /// front-ends (the CLI example, an MCP server).
+    ///
+    /// Returns text rather than a `serde_json::Value` on purpose: `serde_json::Value`
+    /// sorts object keys alphabetically, while serializing the response directly keeps
+    /// declaration order (`translation, rotation, scale`; `x, y, z`).
+    pub fn execute_json(&mut self, world: &mut World, text: &str) -> String {
+        let result = Command::from_json(text).and_then(|cmd| self.execute(world, &cmd));
+        let json = match result {
+            Ok(response) => serde_json::to_string_pretty(&response),
+            Err(e) => serde_json::to_string_pretty(&e),
+        };
+        json.unwrap_or_default()
+    }
+
+    /// Revert the last step.
+    ///
+    /// If the revert fails (game code changed the world underneath, e.g. despawned the
+    /// edited entity), the step is dropped and the error returned, so the history never
+    /// gets stuck on an impossible step.
+    ///
+    /// # Errors
+    /// `NothingToUndo`, or the revert's own error.
+    pub fn undo(&mut self, world: &mut World) -> Result<Response, CommandError> {
+        let step = self.undo.pop().ok_or(CommandError::NothingToUndo)?;
+        let applied = apply(world, &step.revert)?;
+        self.events.extend(applied.events);
+        if let Some(revert) = applied.inverse {
+            self.redo.push(Step {
+                op: step.op,
+                revert,
+            });
+        }
+        Ok(Response::Undone {
+            op: step.op.to_owned(),
+        })
+    }
+
+    /// Re-apply the last undone step.
+    ///
+    /// # Errors
+    /// `NothingToRedo`, or the step's own error (the step is then dropped).
+    pub fn redo(&mut self, world: &mut World) -> Result<Response, CommandError> {
+        let step = self.redo.pop().ok_or(CommandError::NothingToRedo)?;
+        let applied = apply(world, &step.revert)?;
+        self.events.extend(applied.events);
+        if let Some(revert) = applied.inverse {
+            self.undo.push(Step {
+                op: step.op,
+                revert,
+            });
+        }
+        Ok(Response::Redone {
+            op: step.op.to_owned(),
+        })
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Op names of the undo stack, oldest first (for an editor's history panel).
+    pub fn undo_labels(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.undo.iter().map(|s| s.op)
+    }
+
+    /// Take the change events produced since the last call.
+    pub fn drain_events(&mut self) -> Vec<ChangeEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Forget all steps (e.g. after loading a new level).
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+}

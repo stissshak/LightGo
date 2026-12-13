@@ -238,8 +238,9 @@ it with `ash::util::read_spv`, because Vulkan needs 4-byte-aligned `u32` words a
 Everything from `01-vulkan-basics.md` still applies, plus:
 
 - `LIGHTGO_SCREENSHOT=/tmp/shot.png cargo run -p client`: about one second in, saves the
-  ray traced image as a PNG (`Renderer::request_screenshot`; RGBA16F is converted to sRGB
-  on the CPU in `screenshot.rs`).
+  frame as a PNG (`Renderer::request_screenshot`). Since the overlay (`08-overlay-and-hud.md`)
+  it copies the final swapchain image, HUD included; the old path (RGBA16F storage image
+  converted to sRGB on the CPU in `screenshot.rs`) remains as a fallback.
 - On KDE Wayland the compositor may ignore the smoke test's resize request. Run with
   `env -u WAYLAND_DISPLAY` (X11 through XWayland) to exercise swapchain recreation.
 - "Built BLAS 'triangle BLAS': 1 triangle(s) ..." in the log confirms the BLAS build.

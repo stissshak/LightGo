@@ -23,8 +23,10 @@ use crate::movement::{AabbWorld, CollisionWorld, MoveConfig, MoveState, step};
 
 /// Marks a player-controlled character. `id` identifies the controlling client (will be
 /// the network connection id).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, lg_reflect::Reflect)]
 pub struct Player {
+    /// Controlling client's connection id. Assigned by the server; not editable.
+    #[reflect(readonly)]
     pub id: u32,
 }
 

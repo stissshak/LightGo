@@ -19,6 +19,9 @@ lg_game = { path = "crates/lg_game" }
 lg_net = { path = "crates/lg_net" }
 lg_platform = { path = "crates/lg_platform" }
 lg_render = { path = "crates/lg_render" }
+lg_reflect = { path = "crates/lg_reflect" }
+lg_reflect_derive = { path = "crates/lg_reflect_derive" }
+lg_command = { path = "crates/lg_command" }
 
 # External
 ash = "0.38"
@@ -40,8 +43,14 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # glTF 2.0 parsing (lg_assets). No default features: we read buffers ourselves and do not
 # need its image decoding; "utils" gives the typed accessor readers.
 gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
-# Only used by apps/levelgen to write the glTF JSON chunk.
+# JSON: apps/levelgen (glTF chunk), lg_reflect / lg_command (values, commands, scenes).
 serde_json = "1"
+# Serialization framework (lg_reflect `Value`, lg_command commands and scene files).
+serde = { version = "1", features = ["derive"] }
+# Proc-macro toolkit for `#[derive(Reflect)]` (crates/lg_reflect_derive).
+syn = "2"
+quote = "1"
+proc-macro2 = "1"
 # Ctrl+C / SIGTERM handler for the dedicated server (clean shutdown: send disconnects).
 ctrlc = { version = "3.4", features = ["termination"] }
 
