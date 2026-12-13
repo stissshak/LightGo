@@ -1,0 +1,48 @@
+//! The common interface of the two ways to play: offline ([`crate::game::Game`], a local
+//! simulation) and online ([`crate::net_game::NetGame`], a server's simulation predicted
+//! locally).
+//!
+//! `main.rs` only talks to a `Box<dyn Session>`: it turns window input into a
+//! [`FrameInput`], calls [`Session::frame`] and draws the returned [`View`]. It doesn't
+//! know or care where the positions came from. (`dyn Session` is a *trait object*: a
+//! pointer plus a table of the type's methods, so one variable can hold either type.)
+
+use std::time::Duration;
+
+use lg_engine::FrameInput;
+use lg_math::Transform;
+
+/// A player to draw (not the local one: you don't see your own body in first person).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerView {
+    /// Network player id; picks the color.
+    pub id: u32,
+    /// Feet position + facing (and crouch as a vertical squash).
+    pub transform: Transform,
+}
+
+/// Everything the renderer needs from the game for one frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    pub camera: Transform,
+    /// Vertical field of view, radians.
+    pub fov_y: f32,
+    pub players: Vec<PlayerView>,
+}
+
+pub trait Session {
+    /// Run one rendered frame with this frame's input and real frame time.
+    fn frame(&mut self, input: &FrameInput, frame_time: Duration) -> View;
+
+    /// Forget buffered input (the mouse was released), so nothing stale leaks into ticks.
+    fn clear_input(&mut self);
+
+    /// Mouse sensitivity in radians per pixel.
+    fn set_sensitivity(&mut self, radians_per_px: f32);
+
+    /// Start of the once-per-second log line, e.g. `tick 1234`.
+    fn status_line(&mut self) -> String;
+
+    /// What the window title should say.
+    fn title(&self) -> String;
+}

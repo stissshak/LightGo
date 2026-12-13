@@ -17,12 +17,14 @@ use std::time::Duration;
 use lg_assets::SceneAsset;
 use lg_ecs::{Entity, World};
 use lg_engine::{
-    AabbWorld, App, Camera, CurrentInput, CurrentTick, FrameInput, FrameTicks, InputMapper,
-    MoveConfig, MovementPlugin, Player, RenderSnapshot, SharedCollision, Stage, spawn_player,
+    App, Camera, CurrentInput, CurrentTick, FrameInput, FrameTicks, InputMapper, MoveConfig,
+    MovementPlugin, Player, RenderSnapshot, SharedCollision, Stage, spawn_player,
 };
+use lg_game::TICK_RATE_HZ;
 use lg_math::Vec3;
 
-pub const TICK_RATE_HZ: u32 = 64;
+use crate::session::{Session, View};
+
 /// The test level keeps its origin clear for spawning (see `apps/levelgen`).
 const SPAWN_POINT: Vec3 = Vec3::new(0.0, 0.0, 0.0);
 /// Network id of the local player. A real id comes from the server in milestone 5.
@@ -46,14 +48,8 @@ impl Game {
         let mut app = App::new(TICK_RATE_HZ);
 
         // Collision comes from the same file that is rendered, so what you see is what you
-        // bump into. The test level is made only of axis-aligned boxes, so each node's
-        // world AABB *is* its exact shape. (Arbitrary meshes need Rapier: a later milestone.)
-        let collision = AabbWorld::from_aabbs(
-            level
-                .nodes
-                .iter()
-                .map(|node| lg_engine::Aabb::new(node.aabb.min, node.aabb.max)),
-        );
+        // bump into. Built by the same function the dedicated server uses (see lg_game).
+        let collision = lg_game::collision_from_scene(level);
         log::info!("Collision: {} box(es) from the level", level.nodes.len());
         app.insert_resource(SharedCollision::new(collision));
         app.insert_resource(LocalInput(InputMapper::default()));
@@ -112,6 +108,34 @@ impl Game {
 
     pub fn current_tick(&self) -> u32 {
         self.app.current_tick().0
+    }
+}
+
+/// Offline play: the local simulation is the whole game, there are no other players.
+impl Session for Game {
+    fn frame(&mut self, input: &FrameInput, frame_time: Duration) -> View {
+        let camera = Game::frame(self, input, frame_time).camera;
+        View {
+            camera: camera.transform,
+            fov_y: camera.fov_y,
+            players: Vec::new(),
+        }
+    }
+
+    fn clear_input(&mut self) {
+        Game::clear_input(self);
+    }
+
+    fn set_sensitivity(&mut self, radians_per_px: f32) {
+        Game::set_sensitivity(self, radians_per_px);
+    }
+
+    fn status_line(&mut self) -> String {
+        format!("tick {}", self.current_tick())
+    }
+
+    fn title(&self) -> String {
+        "LightGo".to_owned()
     }
 }
 

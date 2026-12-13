@@ -13,6 +13,11 @@
 //! }
 //! draw local player at client.own_render_position(), remotes from client.remote_players()
 //! ```
+//!
+//! With uneven frame times, let the frame's time pass *before* applying its snapshots
+//! (`advance(frame_dt)`, then `receive_snapshot`s, then `advance(0.0)` for the tick count),
+//! otherwise the frame time is counted twice: see `lg_game::client` and
+//! `docs/learn/06c-playing-online.md`.
 
 use std::collections::{BTreeMap, VecDeque};
 
