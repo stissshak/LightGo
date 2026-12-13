@@ -31,6 +31,8 @@ pub struct HudState {
     pub max_health: f32,
     pub ammo_in_mag: u32,
     pub ammo_reserve: u32,
+    /// Armor points; 0 = no armor: the armor line is hidden.
+    pub armor: f32,
     pub reloading: bool,
     /// Empty = no weapon: the ammo counter is hidden.
     pub weapon_name: String,
@@ -57,6 +59,7 @@ impl HudState {
             max_health: 0.0,
             ammo_in_mag: 0,
             ammo_reserve: 0,
+            armor: 0.0,
             reloading: false,
             weapon_name: String::new(),
             alive: true,
@@ -78,6 +81,7 @@ impl HudState {
             max_health: 100.0,
             ammo_in_mag: 23,
             ammo_reserve: 90,
+            armor: 50.0,
             reloading: false,
             weapon_name: "Rifle".to_owned(),
             alive: !dead,
@@ -186,6 +190,9 @@ pub fn build_overlay(hud: &HudState, size: (u32, u32)) -> Overlay {
     }
     if hud.max_health > 0.0 {
         health(&mut o, ui, margin, hud.health, hud.max_health);
+        if hud.armor > 0.0 {
+            armor(&mut o, ui, margin, hud.armor);
+        }
     }
     if !hud.weapon_name.is_empty() {
         ammo(&mut o, ui, margin, hud);
@@ -291,6 +298,35 @@ fn health(o: &mut Overlay, ui: u32, margin: Vec2, health: f32, max: f32) {
         &number,
         3 * ui,
         Color::WHITE,
+    );
+}
+
+/// Armor number, bottom-left just above the health bar (blue, like the armor pickups).
+fn armor(o: &mut Overlay, ui: u32, margin: Vec2, armor: f32) {
+    let px = ui as f32;
+    let number = format!("{:.0}", armor.max(0.0));
+    let number_size = text_size(&number, 2 * ui);
+    let label_size = text_size("AR", ui);
+    let row = Vec2::new(label_size.x + 8.0 * px + number_size.x, number_size.y);
+    // Above the health row (3x text height plus a gap).
+    let health_row = text_size("0", 3 * ui).y;
+    let pos = o.anchored(
+        Anchor::BottomLeft,
+        row,
+        margin + Vec2::new(0.0, health_row + 10.0 * px),
+    );
+    panel(o, pos, row, px);
+    o.text_shadowed(
+        Vec2::new(pos.x, pos.y + (row.y - label_size.y) / 2.0),
+        "AR",
+        ui,
+        Color::rgb(0.8, 0.8, 0.8),
+    );
+    o.text_shadowed(
+        Vec2::new(pos.x + label_size.x + 8.0 * px, pos.y),
+        &number,
+        2 * ui,
+        Color::rgb(0.45, 0.65, 1.0),
     );
 }
 

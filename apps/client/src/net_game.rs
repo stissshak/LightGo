@@ -164,8 +164,9 @@ impl Session for NetGame {
         hud.health = f32::from(c.health);
         hud.max_health = f32::from(c.max_health);
         hud.ammo_in_mag = u32::from(c.ammo);
-        // Reserve ammo is unlimited: show the magazine size ("23 / 30").
-        hud.ammo_reserve = u32::from(c.magazine);
+        // Reserve ammo is finite since pickups: "23 / 90" = magazine / reserve.
+        hud.ammo_reserve = u32::from(c.reserve);
+        hud.armor = f32::from(c.armor);
         hud.reloading = c.reloading;
         hud.weapon_name = capitalize(c.weapon_name);
         hud.alive = c.alive;
