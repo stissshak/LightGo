@@ -1,0 +1,21 @@
+# Pins the Rust toolchain for everyone who builds LightGo: you, CI, and coding agents.
+# rustup reads this file and switches (installing if needed) to the toolchain below whenever
+# `cargo`/`rustc` runs inside this directory.
+#
+# Why pin, when `Cargo.toml` already says `rust-version = "1.87"`?
+# - `rust-version` is the *minimum* (MSRV) for the core crates; it does not choose a compiler.
+#   The editor needs more: egui 0.35 requires Rust 1.92, and 0.35 is the newest egui that
+#   1.93 builds (see the comment on `egui` in the root `Cargo.toml`). So the whole workspace
+#   is really developed and tested on 1.93.
+# - Clippy gains new lints every release, and the merge gate runs it with `-D warnings`. A
+#   floating `stable` would let a new Rust release break CI with no code change; a pin makes
+#   "green locally" mean "green in CI".
+# - Upgrading becomes a deliberate one-line change here (then fix new lints, maybe bump egui).
+#
+# "1.93" means the newest 1.93.x patch release (bug fixes only).
+[toolchain]
+channel = "1.93"
+# clippy and rustfmt are part of the merge gate, so every install must have them.
+components = ["clippy", "rustfmt"]
+# "minimal" skips the offline docs (rust-docs), which CI never reads.
+profile = "minimal"

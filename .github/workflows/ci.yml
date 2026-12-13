@@ -1,0 +1,283 @@
+# Continuous integration for LightGo (GitHub Actions).
+#
+# What this file is: GitHub reads every YAML file in `.github/workflows/` and runs it on
+# its own machines ("runners") when the events under `on:` happen. A workflow has *jobs*;
+# each job gets a fresh virtual machine and runs its *steps* top to bottom. A step either
+# runs shell commands (`run:`) or calls a reusable *action* (`uses:`), which is someone's
+# published script (for example `actions/checkout` clones the repo).
+#
+# Jobs here:
+#   check   - the merge gate (build, test, clippy; plus fmt and doc on Linux), on Linux
+#             and Windows. Runs for every push to main and every pull request.
+#   miri    - `cargo +nightly miri test -p lg_ecs`: checks the ECS storage `unsafe` code.
+#   release - optimized client/server/editor/lightgo-mcp binaries, uploaded as downloadable
+#             artifacts. Only for pushes to main (after `check` passed).
+#
+# CI runners have no GPU and no display, so nothing here may open a window or a Vulkan
+# device. Today no test does (renderer tests only check struct layouts, SPIR-V and CPU
+# copies of shader math); `LIGHTGO_NO_GPU=1` below is the agreed switch for any future
+# test that would need one: such a test must skip itself when it is set.
+
+name: CI
+
+# When to run.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# If you push twice to the same branch/PR quickly, cancel the older, now useless run.
+# `github.ref` is e.g. `refs/heads/main` or `refs/pull/12/merge`. Runs on main are never
+# cancelled (every main commit gets a full result and its release binaries).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# The default token gets only read access: these jobs never write to the repository.
+permissions:
+  contents: read
+
+# Environment variables for every step of every job.
+env:
+  # Colored cargo output in the web log.
+  CARGO_TERM_COLOR: always
+  # Full backtraces when a test panics, so a CI failure can be read without re-running.
+  RUST_BACKTRACE: 1
+  # "There is no GPU here": tests that need a Vulkan device must skip when this is set.
+  LIGHTGO_NO_GPU: 1
+
+jobs:
+  # ---------------------------------------------------------------------------------------
+  check:
+    name: check (${{ matrix.os }})
+    # A *matrix* runs this same job once per value: here once on Linux, once on Windows,
+    # in parallel. `${{ matrix.os }}` is replaced by the current value.
+    strategy:
+      # Keep the other OS running when one fails: you want to see both results.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    # A safety net against a hung test (a network test waiting forever, say).
+    timeout-minutes: 60
+
+    steps:
+      # Windows runners have git's `core.autocrlf=true`: checked-out text files would get
+      # CRLF line endings. Tests compare text byte for byte (scene JSON, docs the MCP tests
+      # run verbatim), so we check out exactly what is in the repository instead.
+      - name: Keep LF line endings (Windows)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      # Clone the repository (the commit or PR merge result being tested) into the runner.
+      - name: Check out
+        uses: actions/checkout@v7
+
+      # Rust: runners come with `rustup` preinstalled. With no argument, `rustup toolchain
+      # install` installs the toolchain named in `rust-toolchain.toml` (1.93 with clippy
+      # and rustfmt), so CI and your machine use the same compiler and the same lints.
+      - name: Install Rust (from rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo clippy --version
+
+      # Shader compiler. `crates/lg_render/build.rs` runs `glslc` (from Google's shaderc)
+      # to turn `shaders/*.{vert,frag,comp}` into SPIR-V, so nothing builds without it.
+      # Linux: Ubuntu packages it (24.04 ships shaderc 2023.8, which compiles our shaders;
+      # if a new shader ever needs a newer glslc, use the LunarG SDK step below on Linux
+      # too).
+      - name: Install glslc (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc
+          glslc --version
+
+      # Windows has no package manager copy of glslc, so we install the LunarG Vulkan SDK
+      # (which contains glslc) with a maintained action. It caches the SDK between runs.
+      # The version is pinned so CI does not change under us when LunarG ships a new SDK.
+      # We only need the compiler: no Vulkan runtime (there is no GPU to use it anyway).
+      - name: Install Vulkan SDK for glslc (Windows)
+        if: runner.os == 'Windows'
+        uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          vulkan_version: 1.4.363.1
+          install_runtime: false
+          cache: true
+
+      # Point build.rs at the SDK's glslc explicitly through the `GLSLC` variable it
+      # understands, instead of relying on the SDK's `Bin` folder being on PATH.
+      # Writing `NAME=value` into the file `$GITHUB_ENV` sets a variable for all later
+      # steps of this job.
+      - name: Find glslc (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $roots = @($env:VULKAN_SDK, 'C:\VulkanSDK') | Where-Object { $_ -and (Test-Path $_) }
+          $glslc = Get-ChildItem -Path $roots -Recurse -Filter glslc.exe -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $glslc) { throw "glslc.exe not found in the Vulkan SDK (VULKAN_SDK=$env:VULKAN_SDK)" }
+          & $glslc --version
+          "GLSLC=$glslc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # Cache compiled dependencies (`target/`) and downloaded crates (`~/.cargo`) between
+      # runs. A cold build of this workspace takes many minutes; with the cache only our
+      # own crates rebuild. The cache key includes the OS, the rustc version and
+      # Cargo.lock, so a toolchain or dependency change starts a fresh cache.
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Only main writes the cache; PRs read it (keeps PRs from evicting main's cache
+          # from the limited per-repository cache storage).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Formatting first: it takes a second and is the most common failure.
+      # rustfmt output is the same on every OS, so Linux alone is enough.
+      - name: cargo fmt --check
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+
+      # `--locked`: fail instead of silently updating Cargo.lock if it is out of date with
+      # the Cargo.toml files (CI must build exactly the dependency versions you committed).
+      # `--all-targets`: also tests, examples and benches, not just the libraries/binaries.
+      - name: cargo build
+        run: cargo build --workspace --all-targets --locked
+
+      # Unit, integration and doc tests of every crate. They run headless: no test opens a
+      # window or a GPU device (see the note at the top). The server's `headless_deps`
+      # test runs `cargo tree --offline`, which works because the build above already
+      # downloaded every crate.
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+      # Lints are errors (`-D warnings`), exactly like the local merge gate. This includes
+      # the determinism guard (`disallowed-methods` in lg_engine/lg_game `clippy.toml`).
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # The API docs must build without warnings (broken intra-doc links, bad code
+      # blocks...). `RUSTDOCFLAGS` passes `-D warnings` to rustdoc only. Docs are the same
+      # on every OS, so Linux alone is enough.
+      - name: cargo doc
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace --locked
+
+  # ---------------------------------------------------------------------------------------
+  # Miri is an interpreter for Rust's intermediate code that detects undefined behavior
+  # (use-after-free, misaligned or out-of-bounds pointers, aliasing violations) in
+  # `unsafe` code. lg_ecs stores components in type-erased byte columns, which needs
+  # `unsafe`; Miri checks it. Miri only exists on the nightly toolchain, so this job
+  # installs nightly next to the pinned stable one (`+nightly` selects it per command).
+  # Nightly changes daily: if this job breaks with no code change, it may be nightly's fault.
+  miri:
+    name: miri (lg_ecs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Install nightly Rust with Miri
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src
+          # Builds Miri's own copy of the standard library (with extra checks) once.
+          cargo +nightly miri setup
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          # A separate cache from the `check` job: different toolchain, different artifacts.
+          key: miri
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # lg_ecs depends only on lg_core, so this does not need glslc or the GPU crates.
+      - name: cargo miri test -p lg_ecs
+        run: cargo +nightly miri test -p lg_ecs --locked
+
+  # ---------------------------------------------------------------------------------------
+  # Release binaries for every commit on main, downloadable from the run's summary page
+  # ("Artifacts" at the bottom). Each artifact holds the four programs plus `assets/` and
+  # `scenes/`: the apps look for those folders next to where you run them (or use
+  # LIGHTGO_PROJECT_ROOT / LIGHTGO_LEVEL), so unzip and run from inside that folder.
+  release:
+    name: release (${{ matrix.os }})
+    # Only for pushes to main, and only once the merge gate passed on both OSes.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: Keep LF line endings (Windows)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Install glslc (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc
+
+      - name: Install Vulkan SDK for glslc (Windows)
+        if: runner.os == 'Windows'
+        uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          vulkan_version: 1.4.363.1
+          install_runtime: false
+          cache: true
+
+      - name: Find glslc (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $roots = @($env:VULKAN_SDK, 'C:\VulkanSDK') | Where-Object { $_ -and (Test-Path $_) }
+          $glslc = Get-ChildItem -Path $roots -Recurse -Filter glslc.exe -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $glslc) { throw "glslc.exe not found in the Vulkan SDK (VULKAN_SDK=$env:VULKAN_SDK)" }
+          "GLSLC=$glslc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # Release builds have their own cache (`--release` artifacts differ from debug ones).
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+
+      # `-p` picks the packages; `--bins` only their binaries. The MCP package is `mcp`,
+      # its binary is `lightgo-mcp`. Release shaders are compiled with `glslc -O`.
+      - name: cargo build --release
+        run: cargo build --release --locked --bins -p client -p server -p editor -p mcp
+
+      # Gather the binaries and the data folders into one directory to upload.
+      # `bash` exists on Windows runners too (Git Bash), so one script serves both OSes;
+      # only the file extension differs (`.exe` on Windows).
+      - name: Collect binaries
+        shell: bash
+        run: |
+          ext=""
+          if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
+          mkdir -p dist
+          for bin in client server editor lightgo-mcp; do
+            cp "target/release/${bin}${ext}" dist/
+          done
+          cp -r assets scenes dist/
+
+      # Store `dist/` as a zip attached to this workflow run (kept 30 days).
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: lightgo-${{ runner.os }}-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
