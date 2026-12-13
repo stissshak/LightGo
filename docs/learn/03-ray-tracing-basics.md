@@ -9,6 +9,11 @@ frame.
 Read `01-vulkan-basics.md` first: this page builds on the instance, device, swapchain,
 frames in flight and barriers explained there.
 
+> **Milestone 3 update:** the triangle is gone. `shaders/rt_triangle.comp` became
+> `shaders/rt_scene.comp`, the renderer draws a glTF scene with sun shadows, and the camera
+> comes from the caller (`FrameParams`). Everything on this page still applies; the
+> additions are explained in `05-scenes-and-shadows.md`.
+
 Code map:
 
 | File | What it does |

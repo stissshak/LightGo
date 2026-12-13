@@ -1,14 +1,17 @@
 //! The public renderer: owns every Vulkan object and draws one frame per call.
 //!
-//! Milestone 2 draws a single triangle with **ray tracing**: a compute shader shoots one
-//! ray per pixel at a top-level acceleration structure (TLAS) holding one instance of a
-//! one-triangle BLAS. See `docs/learn/03-ray-tracing-basics.md`.
+//! Milestone 3 ray traces a loaded scene ([`Renderer::load_scene`]): a compute shader
+//! shoots one camera ray per pixel at a top-level acceleration structure (TLAS) holding
+//! one instance per scene node, shades hits with a sun (plus a shadow ray) and a sky
+//! ambient term, and tonemaps. The caller supplies the camera every frame
+//! ([`FrameParams`]). See `docs/learn/03-ray-tracing-basics.md` and
+//! `docs/learn/05-scenes-and-shadows.md`.
 //!
 //! One frame, in order (see `docs/learn/01-vulkan-basics.md` for the basic picture):
 //! 1. wait for this frame slot's fence (the GPU finished using it 2 frames ago);
 //! 2. acquire a swapchain image (GPU signals `image_available` when it is really free);
 //! 3. record a command buffer:
-//!    a. write this frame's TLAS instance list (rotated triangle) and rebuild the TLAS,
+//!    a. write this frame's TLAS instance list (the scene's instances) and rebuild the TLAS,
 //!    then barrier: AS build writes -> compute shader AS reads;
 //!    b. storage image -> GENERAL, dispatch the ray query compute shader into it;
 //!    c. storage image -> TRANSFER_SRC, swapchain image -> TRANSFER_DST, blit (converts
@@ -22,12 +25,14 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use ash::vk;
-use lg_math::{Mat4, Vec3, camera};
+use lg_assets::SceneAsset;
+use lg_math::{Mat4, Transform, Vec3, camera};
 use raw_window_handle::HasDisplayHandle;
 
+use crate::scene::GpuScene;
 use crate::screenshot;
-use crate::trace_pass::{STORAGE_FORMAT, TracePass, TracePushConstants};
-use crate::vulkan::accel::{self, AccelerationStructure, FrameTlas, TriangleMesh};
+use crate::trace_pass::{STORAGE_FORMAT, TracePass, TracePushConstants, TraceResources};
+use crate::vulkan::accel::FrameTlas;
 use crate::vulkan::device::Device;
 use crate::vulkan::frame::{FRAMES_IN_FLIGHT, Frame};
 use crate::vulkan::instance::Instance;
@@ -51,21 +56,42 @@ pub struct RendererOptions {
     pub present_mode: PresentModePreference,
 }
 
-/// The hard-coded Milestone 2 triangle, in its local space (x right, y up, z towards the
-/// camera). Each vertex is just a position; see `accel::TriangleMesh` for richer vertices.
-const TRIANGLE_POSITIONS: [[f32; 3]; 3] = [[-0.8, -0.6, 0.0], [0.8, -0.6, 0.0], [0.0, 0.8, 0.0]];
-const TRIANGLE_INDICES: [u32; 3] = [0, 1, 2];
-/// Rotation speed of the triangle around the vertical axis.
-const SPIN_RADIANS_PER_SECOND: f32 = 0.6;
-/// Instances one TLAS can hold. One is all Milestone 2 needs.
-const MAX_INSTANCES: u32 = 16;
+/// What to draw this frame: where the camera is and how wide it sees.
+///
+/// Conventions (shared with `lg_engine`): meters, +Y up, the camera looks down its local
+/// -Z axis (so a yaw of 0 looks toward -Z), +X is to its right.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameParams {
+    /// World-space camera position and orientation. Scale is ignored.
+    pub camera_transform: Transform,
+    /// Vertical field of view in radians.
+    pub fov_y: f32,
+    /// Seconds since start. Only for visual effects, never gameplay.
+    pub time: f32,
+}
+
+/// TLAS capacity before any scene is loaded; `load_scene` grows it as needed.
+const INITIAL_MAX_INSTANCES: u32 = 16;
+/// Near/far clip distances of the projection, in meters. With ray tracing they only shape
+/// the ray directions (no depth buffer precision to worry about); the shader's own ray
+/// length decides how far we see.
+const Z_NEAR: f32 = 0.05;
+const Z_FAR: f32 = 1000.0;
+/// Unit vector toward the sun: about 45 degrees up, from the +X/+Z quadrant, so walls cast
+/// long diagonal shadows across the floor.
+const SUN_DIRECTION: Vec3 = Vec3::new(0.55, 0.70, 0.45);
+/// Sun intensity in linear RGB, slightly warm. The units are arbitrary ("what looks right
+/// with exposure 1"); they already include Lambert's 1/pi.
+const SUN_COLOR: Vec3 = Vec3::new(2.6, 2.45, 2.2);
+/// Brightness multiplier before tonemapping (a camera's exposure).
+const EXPOSURE: f32 = 0.6;
 
 /// The Vulkan renderer.
 pub struct Renderer {
     // DROP ORDER MATTERS: Rust drops fields top to bottom, after `Drop::drop` (which waits
     // for the GPU to go idle). Children must go before their parents: everything holding
-    // GPU memory -> allocator -> device -> surface -> instance. TLASes reference the BLAS
-    // by address, so they go first.
+    // GPU memory -> allocator -> device -> surface -> instance. TLASes reference the
+    // scene's BLASes by address, so they go first.
     trace_pass: TracePass,
     /// Ray traced output, same size as the swapchain. `None` until the first swapchain.
     ///
@@ -75,7 +101,10 @@ pub struct Renderer {
     storage_image: Option<Image>,
     /// One TLAS per frame in flight, indexed by `frame_index` (see `accel::FrameTlas`).
     tlases: Vec<FrameTlas>,
-    blas: AccelerationStructure,
+    /// How many instances each of `tlases` can hold.
+    tlas_capacity: u32,
+    /// The loaded scene (empty until [`Renderer::load_scene`]).
+    scene: GpuScene,
     frames: Vec<Frame>,
     swapchain: Option<Swapchain>,
     allocator: GpuAllocator,
@@ -118,25 +147,16 @@ impl Renderer {
             .collect::<Result<Vec<_>>>()
             .context("failed to create per-frame resources")?;
 
-        let blas = build_triangle_blas(&device, &allocator)?;
-        let tlases = (0..FRAMES_IN_FLIGHT)
-            .map(|i| {
-                FrameTlas::new(
-                    &device,
-                    &allocator,
-                    &format!("TLAS frame {i}"),
-                    MAX_INSTANCES,
-                )
-            })
-            .collect::<Result<Vec<_>>>()
-            .context("failed to create per-frame TLASes")?;
+        let scene = GpuScene::empty(&device, &allocator)?;
+        let tlases = create_tlases(&device, &allocator, INITIAL_MAX_INSTANCES)?;
         let trace_pass = TracePass::new(&device, FRAMES_IN_FLIGHT)?;
 
         let mut renderer = Self {
             trace_pass,
             storage_image: None,
             tlases,
-            blas,
+            tlas_capacity: INITIAL_MAX_INSTANCES,
+            scene,
             frames,
             swapchain: None,
             allocator,
@@ -174,15 +194,43 @@ impl Renderer {
         self.screenshot_request = Some(path.into());
     }
 
-    /// Render one frame: the ray traced triangle, rotated according to `time_seconds`
-    /// (seconds since the start of the program).
+    /// Upload `scene` to the GPU (one BLAS per mesh, material and mesh-info tables, one
+    /// TLAS instance per node), replacing the previous scene. Blocks until done: call it
+    /// at load time, not every frame.
+    ///
+    /// # Errors
+    /// Fails if a GPU allocation or acceleration structure build fails, or if the scene is
+    /// malformed (a node pointing at a missing mesh).
+    pub fn load_scene(&mut self, scene: &SceneAsset) -> Result<()> {
+        // The old scene's buffers and BLASes (and the descriptor sets pointing at them)
+        // may be in use by frames in flight. Loading is rare: just wait for the GPU.
+        // SAFETY: valid device; no other thread uses it.
+        unsafe { self.device.device.device_wait_idle() }?;
+        let gpu = GpuScene::upload(&self.device, &self.allocator, scene)?;
+
+        let needed = u32::try_from(gpu.instances.len())?;
+        if needed > self.tlas_capacity {
+            // Grow with headroom, so a few objects spawning later do not force another
+            // reallocation right away.
+            let capacity = needed.next_power_of_two();
+            self.tlases = create_tlases(&self.device, &self.allocator, capacity)?;
+            self.tlas_capacity = capacity;
+        }
+        // Dropping the old scene is safe: the device is idle and nothing references it once
+        // the descriptor sets are rewritten below (TLASes are rebuilt every frame).
+        self.scene = gpu;
+        self.write_descriptor_sets();
+        Ok(())
+    }
+
+    /// Render one frame of the loaded scene, seen from `params.camera_transform`.
     ///
     /// Does nothing while the window is minimized.
     ///
     /// # Errors
     /// Returns an error on unrecoverable Vulkan failures (e.g. device lost), or if a
     /// requested screenshot cannot be written.
-    pub fn render_frame(&mut self, time_seconds: f32) -> Result<()> {
+    pub fn render_frame(&mut self, params: &FrameParams) -> Result<()> {
         if self.window_size.0 == 0 || self.window_size.1 == 0 {
             return Ok(()); // minimized: nothing to draw into
         }
@@ -262,14 +310,14 @@ impl Renderer {
             )?;
         }
 
-        // 3a. Move the triangle: new instance transform, TLAS rebuilt on the GPU.
-        let transform = Mat4::from_rotation_y(time_seconds * SPIN_RADIANS_PER_SECOND);
-        let instances = [accel::instance(&self.blas, transform, 0)];
-        self.tlases[self.frame_index].record_build(&self.device, cmd, &instances)?;
+        // 3a. Rebuild this frame's TLAS from the scene's instance list. The scene is static
+        // for now, but rebuilding every frame (microseconds for a few hundred instances)
+        // keeps the path open for moving objects: just edit the instance transforms.
+        self.tlases[self.frame_index].record_build(&self.device, cmd, &self.scene.instances)?;
 
         // 3b. Trace.
         record_to_general(device, cmd, storage.image);
-        let push = camera_push_constants(extent, time_seconds);
+        let push = frame_push_constants(extent, params);
         self.trace_pass.record(cmd, self.frame_index, &push, extent);
 
         // 3c. Copy to the swapchain image (and the screenshot buffer).
@@ -368,17 +416,31 @@ impl Renderer {
                 // STORAGE: written by the compute shader. TRANSFER_SRC: blitted/copied out.
                 vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
             )?;
+            self.storage_image = Some(image);
             // Every frame's descriptor set points at the output image: repoint them all
             // (safe: the device is idle).
-            for (i, tlas) in self.tlases.iter().enumerate() {
-                self.trace_pass.write_set(i, tlas.accel.handle, image.view);
-            }
-            self.storage_image = Some(image);
+            self.write_descriptor_sets();
         }
         // Assigning drops the old swapchain (after the new one was created from it).
         self.swapchain = new;
         self.needs_recreate = false;
         Ok(())
+    }
+
+    /// Point every descriptor set at the current output image, scene tables and TLASes.
+    /// Only call while the device is idle. Without an output image yet (no swapchain), it
+    /// does nothing: `recreate_swapchain` calls it again once the image exists.
+    fn write_descriptor_sets(&self) {
+        let Some(image) = &self.storage_image else {
+            return;
+        };
+        let tlases: Vec<_> = self.tlases.iter().map(|t| t.accel.handle).collect();
+        self.trace_pass.write_sets(&TraceResources {
+            image_view: image.view,
+            mesh_infos: self.scene.mesh_infos.buffer,
+            materials: self.scene.materials.buffer,
+            tlases: &tlases,
+        });
     }
 }
 
@@ -413,53 +475,37 @@ fn check_storage_format(instance: &Instance, device: &Device) -> Result<()> {
     Ok(())
 }
 
-/// Upload the hard-coded triangle and build its BLAS. The vertex/index buffers are only
-/// build inputs: the BLAS keeps its own copy of the geometry, so they are dropped here.
-fn build_triangle_blas(device: &Device, allocator: &GpuAllocator) -> Result<AccelerationStructure> {
-    // Build inputs are read through their device address, and must say so in their usage.
-    let usage = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
-        | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
-    let vertices = Buffer::new_with_data(
-        device,
-        allocator,
-        "triangle vertices",
-        &TRIANGLE_POSITIONS,
-        usage,
-    )?;
-    let indices = Buffer::new_with_data(
-        device,
-        allocator,
-        "triangle indices",
-        &TRIANGLE_INDICES,
-        usage,
-    )?;
-    accel::build_blas(
-        device,
-        allocator,
-        "triangle BLAS",
-        &TriangleMesh {
-            vertices: &vertices,
-            vertex_count: TRIANGLE_POSITIONS.len() as u32,
-            vertex_stride: size_of::<[f32; 3]>() as u64,
-            indices: &indices,
-            index_count: TRIANGLE_INDICES.len() as u32,
-        },
-    )
+/// One TLAS per frame in flight, each able to hold `capacity` instances.
+fn create_tlases(
+    device: &Device,
+    allocator: &GpuAllocator,
+    capacity: u32,
+) -> Result<Vec<FrameTlas>> {
+    (0..FRAMES_IN_FLIGHT)
+        .map(|i| FrameTlas::new(device, allocator, &format!("TLAS frame {i}"), capacity))
+        .collect::<Result<Vec<_>>>()
+        .context("failed to create per-frame TLASes")
 }
 
-/// The fixed camera: 2.5 units in front of the origin, looking at it, 60 degree vertical
-/// field of view. The shader needs the *inverse* matrices to turn pixels into rays.
-fn camera_push_constants(extent: vk::Extent2D, time: f32) -> TracePushConstants {
-    // Right-handed world, Y up, camera looking down -Z (glam's `rh` convention).
-    let view = camera::rh::view::look_at_mat4(Vec3::new(0.0, 0.0, 2.5), Vec3::ZERO, Vec3::Y);
-    let aspect = extent.width as f32 / extent.height as f32;
+/// The camera matrices and lighting constants for one frame.
+///
+/// The shader turns pixels into rays, so it needs the *inverse* matrices: the inverse
+/// view matrix is simply the camera's own transform (camera space -> world space).
+fn frame_push_constants(extent: vk::Extent2D, params: &FrameParams) -> TracePushConstants {
+    let cam = &params.camera_transform;
+    // Rotation + translation only: a scaled camera would distort the rays.
+    let inv_view = Mat4::from_rotation_translation(cam.rotation.normalize(), cam.translation);
+    let aspect = extent.width as f32 / extent.height.max(1) as f32;
     // Projection conventions differ per API. Vulkan's NDC has depth 0..1 and +y pointing
     // *down*; using an OpenGL-style matrix (y up) would render the image upside down.
-    let proj = camera::rh::proj::vulkan::perspective(60f32.to_radians(), aspect, 0.1, 100.0);
+    let proj = camera::rh::proj::vulkan::perspective(params.fov_y, aspect, Z_NEAR, Z_FAR);
     TracePushConstants {
-        inv_view: view.inverse(),
+        inv_view,
         inv_proj: proj.inverse(),
-        time,
+        sun_dir: SUN_DIRECTION.normalize().extend(0.0),
+        sun_color: SUN_COLOR.extend(0.0),
+        time: params.time,
+        exposure: EXPOSURE,
     }
 }
 

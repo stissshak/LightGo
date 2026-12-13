@@ -1,0 +1,18 @@
+[package]
+name = "lg_assets"
+description = "LightGo assets: glTF loading into plain CPU data (no GPU), usable by the headless server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# IMPORTANT: no lg_render / lg_platform / Vulkan here. The dedicated server will load the
+# same level files to derive collision, and must not need a GPU.
+[dependencies]
+lg_math.workspace = true
+gltf.workspace = true
+anyhow.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

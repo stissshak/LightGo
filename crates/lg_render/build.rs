@@ -52,7 +52,7 @@ fn compile(glslc: &str, src: &Path, include_dir: &Path, out_dir: &Path, release:
         .file_name()
         .expect("shader has a file name")
         .to_string_lossy();
-    // `rt_triangle.comp` -> `rt_triangle.comp.spv`
+    // `rt_scene.comp` -> `rt_scene.comp.spv`
     let out = out_dir.join(format!("{file_name}.spv"));
 
     let mut cmd = Command::new(glslc);

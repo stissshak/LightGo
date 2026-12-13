@@ -11,9 +11,8 @@ use std::io::Cursor;
 use anyhow::{Context, Result};
 use ash::vk;
 
-/// SPIR-V of `shaders/rt_triangle.comp`.
-pub const RT_TRIANGLE_COMP: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/rt_triangle.comp.spv"));
+/// SPIR-V of `shaders/rt_scene.comp`.
+pub const RT_SCENE_COMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt_scene.comp.spv"));
 
 /// Create a shader module from SPIR-V bytes. The module can be destroyed as soon as the
 /// pipelines using it are created.
@@ -28,11 +27,11 @@ pub fn create_module(device: &ash::Device, spirv: &[u8], name: &str) -> Result<v
 
 #[cfg(test)]
 mod tests {
-    use super::RT_TRIANGLE_COMP;
+    use super::RT_SCENE_COMP;
 
     #[test]
     fn embedded_shader_is_spirv() {
-        let words = ash::util::read_spv(&mut std::io::Cursor::new(RT_TRIANGLE_COMP)).unwrap();
+        let words = ash::util::read_spv(&mut std::io::Cursor::new(RT_SCENE_COMP)).unwrap();
         assert_eq!(words[0], 0x0723_0203, "SPIR-V magic number");
     }
 }

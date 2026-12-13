@@ -10,6 +10,7 @@ license.workspace = true
 lg_core.workspace = true
 lg_platform.workspace = true
 lg_math.workspace = true
+lg_assets.workspace = true
 ash.workspace = true
 ash-window.workspace = true
 raw-window-handle.workspace = true

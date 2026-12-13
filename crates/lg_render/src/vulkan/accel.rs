@@ -247,7 +247,8 @@ pub fn instance(
         // Mask 0xFF: visible to every ray (a ray's cull mask is ANDed with this).
         instance_custom_index_and_mask: vk::Packed24_8::new(custom_index, 0xFF),
         // SBT offset is for RT pipelines only (we use ray queries). Facing-cull disabled:
-        // the triangle is hit from both sides, so it stays visible while rotating.
+        // triangles are hit from both sides (the shader flips back-face normals). Culling
+        // back faces would also let shadow rays slip out through the back of thin walls.
         instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
             0,
             // The flags field is 8 bits wide; this flag's raw value (0x1) fits.

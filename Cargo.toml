@@ -12,6 +12,7 @@ rust-version = "1.87"
 # Our crates
 lg_core = { path = "crates/lg_core" }
 lg_math = { path = "crates/lg_math" }
+lg_assets = { path = "crates/lg_assets" }
 lg_ecs = { path = "crates/lg_ecs" }
 lg_engine = { path = "crates/lg_engine" }
 lg_platform = { path = "crates/lg_platform" }
@@ -34,6 +35,11 @@ anyhow = "1"
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
 # Only used to write PNG screenshots.
 image = { version = "0.25", default-features = false, features = ["png"] }
+# glTF 2.0 parsing (lg_assets). No default features: we read buffers ourselves and do not
+# need its image decoding; "utils" gives the typed accessor readers.
+gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
+# Only used by apps/levelgen to write the glTF JSON chunk.
+serde_json = "1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
