@@ -12,6 +12,13 @@ winit.workspace = true
 raw-window-handle.workspace = true
 log.workspace = true
 anyhow.workspace = true
+egui = { workspace = true, optional = true }
+egui-winit = { workspace = true, optional = true }
+
+[features]
+# `EguiInput`: feeds window events to an egui context (used by apps/editor). Needs Rust
+# 1.92+ (egui's minimum); the default build (client, server) does not pull egui in.
+egui = ["dep:egui", "dep:egui-winit"]
 
 [lints]
 workspace = true

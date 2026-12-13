@@ -8,11 +8,19 @@
 //! the overlay API; the Vulkan plumbing lives in the private [`vulkan`] module, one file
 //! per concept.
 //!
+//! Feature `egui`: a painter for [egui](https://github.com/emilk/egui) GUIs
+//! ([`Renderer::set_egui`]), drawn last, on top of the frame and the overlay. The editor
+//! (`apps/editor`) uses it; see `docs/learn/11-editor.md`.
+//!
 //! New to Vulkan? Read `docs/learn/01-vulkan-basics.md`, then
 //! `docs/learn/03-ray-tracing-basics.md`, `docs/learn/05-scenes-and-shadows.md` and
 //! `docs/learn/08-overlay-and-hud.md`.
 
 mod dynamic;
+#[cfg(feature = "egui")]
+mod egui_pass;
+#[cfg(feature = "egui")]
+mod egui_textures;
 mod font;
 mod overlay;
 mod overlay_pass;
@@ -26,6 +34,6 @@ pub use dynamic::{DynamicInstance, MaterialDesc, MeshHandle};
 pub use overlay::{Anchor, Color, Overlay, OverlayVertex, srgb_to_linear, text_size};
 pub use renderer::{
     FrameParams, LevelInstance, PresentModePreference, Renderer, RendererOptions, Screenshot,
-    WaitStats,
+    Viewport, WaitStats,
 };
 pub use vulkan::device::NoSuitableGpuError;

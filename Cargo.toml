@@ -55,6 +55,13 @@ serde = { version = "1", features = ["derive"] }
 syn = "2"
 quote = "1"
 proc-macro2 = "1"
+# Immediate-mode GUI for the editor (apps/editor). 0.35 is the newest egui our Rust
+# toolchain (1.93) builds: egui 0.36+ needs a newer rustc. Optional features of lg_render
+# (the Vulkan painter) and lg_platform (input via egui-winit), so the client never builds it.
+egui = "0.35"
+# winit 0.30 <-> egui input translation (keys, text, IME, clipboard, cursor icons). Its
+# `links` feature (open URLs in a browser) is left out: the editor has no links.
+egui-winit = { version = "0.35", default-features = false, features = ["clipboard", "wayland", "x11"] }
 # Ctrl+C / SIGTERM handler for the dedicated server (clean shutdown: send disconnects).
 ctrlc = { version = "3.4", features = ["termination"] }
 

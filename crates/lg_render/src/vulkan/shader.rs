@@ -17,6 +17,12 @@ pub const RT_SCENE_COMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt_sc
 pub const OVERLAY_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay.vert.spv"));
 /// SPIR-V of `shaders/overlay.frag` (2D overlay, fragment stage).
 pub const OVERLAY_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay.frag.spv"));
+/// SPIR-V of `shaders/egui.vert` (editor GUI, vertex stage; feature `egui`).
+#[cfg(feature = "egui")]
+pub const EGUI_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/egui.vert.spv"));
+/// SPIR-V of `shaders/egui.frag` (editor GUI, fragment stage; feature `egui`).
+#[cfg(feature = "egui")]
+pub const EGUI_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/egui.frag.spv"));
 
 /// Create a shader module from SPIR-V bytes. The module can be destroyed as soon as the
 /// pipelines using it are created.

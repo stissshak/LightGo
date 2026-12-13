@@ -71,6 +71,7 @@ layout(push_constant) uniform PushConstants {
     vec4 sun_color;  // rgb: sun intensity (linear, already includes the 1/pi of Lambert)
     float time;      // seconds since start (unused for now; handy for debugging)
     float exposure;  // scene brightness multiplier before tonemapping
+    uvec2 render_size; // pixels to trace, from the image's top-left (the shown viewport)
 } pc;
 
 // How far (meters) shadow rays start off the surface, along the geometric normal. Without
@@ -133,7 +134,10 @@ bool sun_visible(vec3 origin) {
 
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 size = imageSize(u_output);
+    // Not imageSize(): the editor shows the scene in a smaller viewport rectangle, and we
+    // trace only that many pixels (into the image's top-left corner), with the camera's
+    // aspect ratio taken from the viewport. The renderer blits exactly that region.
+    ivec2 size = ivec2(pc.render_size);
     if (pixel.x >= size.x || pixel.y >= size.y) {
         return;
     }

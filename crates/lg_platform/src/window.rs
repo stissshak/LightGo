@@ -105,6 +105,20 @@ impl Window {
             .request_inner_size(winit::dpi::PhysicalSize::new(width, height));
     }
 
+    /// Physical pixels per logical pixel (1.0 on a standard display, 2.0 on a "Retina" /
+    /// 200% display). GUIs lay out in logical units so text has the same physical size
+    /// everywhere.
+    #[must_use]
+    pub fn scale_factor(&self) -> f64 {
+        self.inner.scale_factor()
+    }
+
+    /// The winit window, for in-crate integrations (`EguiInput`).
+    #[cfg(feature = "egui")]
+    pub(crate) fn winit(&self) -> &winit::window::Window {
+        &self.inner
+    }
+
     /// Change the window title.
     pub fn set_title(&self, title: &str) {
         self.inner.set_title(title);
