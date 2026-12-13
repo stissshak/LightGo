@@ -129,8 +129,10 @@ impl RemoteHost for EditorHooks {
             return Ok(json!({"playing": false, "note": "already editing (not in play mode)"}));
         }
         self.sim_requests.push(SimRequest::Stop);
-        Ok(json!({"playing": false, "note": "left play mode: the scene is back to how it \
-            was before play; edits made while playing are discarded"}))
+        Ok(
+            json!({"playing": false, "note": "left play mode: the scene is back to how it \
+            was before play; edits made while playing are discarded"}),
+        )
     }
 
     fn check_command(&mut self, _command: &Command) -> Result<(), RemoteError> {

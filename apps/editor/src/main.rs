@@ -16,8 +16,9 @@
 //!
 //! Files: `ui.rs` (layout and panels), `inspector.rs` (schema-driven widgets),
 //! `hierarchy.rs`, `console.rs`, `camera.rs` (fly camera, rays, projection), `picking.rs`
-//! (CPU raycast), `gizmo.rs` (translate gizmo math), `doc.rs` (world + history + files),
-//! `play.rs` (play mode), `remote.rs` (endpoint hooks).
+//! (CPU raycast), `gizmo.rs` (move/rotate/scale gizmo: math, drawing, drags), `doc.rs`
+//! (world + history + files), `play.rs` (play mode), `remote.rs` (endpoint hooks),
+//! `settings.rs` (snap steps saved in the user's config folder).
 //!
 //! One frame (`Editor::frame`):
 //!
@@ -35,6 +36,9 @@
 //! - `LIGHTGO_SCREENSHOT=out.png`: save one frame, after `LIGHTGO_SCREENSHOT_DELAY_SECS`
 //!   (default 1.5 s; egui needs a few frames to lay out).
 //! - `LIGHTGO_EDITOR_SELECT=crate_a`: select that entity at startup and focus the camera.
+//! - `LIGHTGO_EDITOR_GIZMO=translate|rotate|scale`: start with that gizmo mode;
+//!   `LIGHTGO_EDITOR_SPACE=local|world`: and that space.
+//! - `LIGHTGO_EDITOR_SETTINGS=file.json`: where the editor settings live (see `settings.rs`).
 //! - `LIGHTGO_EDITOR_PLAY=1`: enter play mode right after startup.
 //! - `LIGHTGO_REMOTE=0` disables the endpoint; `LIGHTGO_REMOTE_PORT` / `LIGHTGO_REMOTE_TOKEN`
 //!   as for the client. `LIGHTGO_PROJECT_ROOT`: where `scenes/` and `assets/` are;
@@ -49,6 +53,7 @@ mod inspector;
 mod picking;
 mod play;
 mod remote;
+mod settings;
 mod ui;
 
 use std::collections::{HashMap, HashSet};
@@ -127,7 +132,20 @@ impl Editor {
             egui_ctx: egui::Context::default(),
             egui_input: None,
             doc: None,
-            ui: EditorUi::default(),
+            ui: {
+                let mut ui = EditorUi::default();
+                ui.settings = settings::EditorSettings::load();
+                if let Some(v) = env("LIGHTGO_EDITOR_GIZMO") {
+                    match gizmo::GizmoMode::from_name(&v) {
+                        Some(mode) => ui.gizmo.mode = mode,
+                        None => log::warn!("LIGHTGO_EDITOR_GIZMO: unknown mode {v:?}"),
+                    }
+                }
+                if env("LIGHTGO_EDITOR_SPACE").is_some_and(|v| v.eq_ignore_ascii_case("local")) {
+                    ui.gizmo.space = gizmo::Space::Local;
+                }
+                ui
+            },
             endpoint: None,
             remote_error: None,
             hooks: EditorHooks::default(),
@@ -201,7 +219,7 @@ impl Editor {
             }
         }
         // Selections refer to ids that exist in both worlds; keep it.
-        self.ui.drag = None;
+        self.ui.gizmo.drag = None;
     }
 
     /// Fly camera (editing) or player input (playing), before the UI is built.
