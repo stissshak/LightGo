@@ -2,12 +2,13 @@
 //!
 //! We can't predict other players (we don't have their inputs), and drawing each snapshot
 //! as it arrives would look jerky: snapshots arrive at uneven times and some are lost.
-//! Instead we draw remote players slightly **in the past**: at `render_tick = estimated
-//! server tick - interp_delay`, a moment for which we (usually) already have a snapshot
-//! *before* and *after*. Then we just blend between the two, which is always smooth.
+//! Instead we draw remote players slightly **in the past**: at `render_tick = newest
+//! snapshot tick we expect to have - interp_delay` (see `ClockSync::render_tick`), a moment
+//! for which we (usually) already have a snapshot *before* and *after*. Then we just blend
+//! between the two, which is always smooth.
 //!
-//! The delay is the price: other players are shown ~2-3 snapshot intervals (30-50 ms at
-//! 64 Hz) behind where the server has them. Lag compensation on the server (a later
+//! The delay is the price: other players are shown ~3 ticks (~50 ms at 64 Hz) behind the
+//! newest snapshot, plus the snapshot's one-way trip, behind where the server has them. Lag compensation on the server (a later
 //! milestone) undoes exactly this when checking hits.
 //!
 //! If a snapshot is missing (loss), we interpolate across the gap: still smooth. If we run

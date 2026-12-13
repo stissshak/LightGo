@@ -666,8 +666,8 @@ mod tests {
             tick: Tick(t),
             move_axis: Vec2::new(0.5, -1.0),
             look_delta: Vec2::new(0.01 * t as f32, -0.002),
-            jump: t % 3 == 0,
-            crouch: t % 2 == 0,
+            jump: t.is_multiple_of(3),
+            crouch: t.is_multiple_of(2),
             buttons: Buttons::FIRE,
         }
         .quantized()
@@ -710,7 +710,7 @@ mod tests {
         );
         s.velocity = Vec3::new(1.5, 0.0, -0.25);
         s.yaw = 0.3 * i as f32 - 2.0;
-        s.on_ground = i % 2 == 0;
+        s.on_ground = i.is_multiple_of(2);
         s
     }
 

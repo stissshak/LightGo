@@ -2,9 +2,11 @@
 //!
 //! Two clocks matter on the client:
 //!
-//! - **server time estimate** (for drawing remote players): a snapshot for tick `s`
-//!   left the server about RTT/2 ago, so the server is now near `s + RTT/2`. We keep a
-//!   smoothed running estimate, advanced by real frame time between snapshots.
+//! - **server time estimate**: a snapshot for tick `s` left the server about RTT/2 ago,
+//!   so the server is now near `s + RTT/2`. We keep a smoothed running estimate, advanced
+//!   by real frame time between snapshots. Remote players are drawn at
+//!   `server estimate - RTT/2 - interp delay`, i.e. a little behind the newest snapshot
+//!   we expect to have received ([`ClockSync::render_tick`]).
 //! - **client (prediction) tick**: our input for tick `t` must *arrive* before the server
 //!   simulates `t`. It travels RTT/2, so we must simulate `t` around server time
 //!   `t - RTT/2 - margin`. In other words the client runs **ahead** of the server:
@@ -87,6 +89,9 @@ pub struct ClockSync {
     /// Fractional client tick; `floor` = the last tick that should have been simulated.
     client_time: Option<f64>,
     time_scale: f64,
+    /// Set by [`ClockSync::sync_client_tick`]: the next advance jumps straight to the
+    /// target if behind (start-up, or after the server reset our prediction).
+    jump_pending: bool,
 }
 
 impl ClockSync {
@@ -101,6 +106,7 @@ impl ClockSync {
             jitter: 0.0,
             client_time: None,
             time_scale: 1.0,
+            jump_pending: false,
         }
     }
 
@@ -177,10 +183,19 @@ impl ClockSync {
             + 2.0 * self.jitter
     }
 
-    /// The (fractional) server tick at which remote players should be drawn.
+    /// The (fractional) tick of the newest snapshot we expect to have *received* by now:
+    /// the server estimate minus the one-way trip the snapshot needs to reach us.
+    #[must_use]
+    pub fn arrival_tick(&self) -> Option<f64> {
+        self.server_est.map(|s| s - self.rtt_ticks() * 0.5)
+    }
+
+    /// The (fractional) server tick at which remote players should be drawn: the
+    /// interpolation delay behind the newest snapshot we expect to have, so there is
+    /// (usually) a snapshot on both sides of it.
     #[must_use]
     pub fn render_tick(&self) -> Option<f64> {
-        self.server_est.map(|s| s - self.interp_delay_ticks())
+        self.arrival_tick().map(|a| a - self.interp_delay_ticks())
     }
 
     /// Time scale the client simulation runs at, for a given client tick position.
@@ -206,6 +221,7 @@ impl ClockSync {
         if self.client_time.is_none_or(|c| c < t) {
             self.client_time = Some(t);
         }
+        self.jump_pending = true;
     }
 
     #[must_use]
@@ -225,7 +241,8 @@ impl ClockSync {
         let client = self.client_time?;
         // Compare with where the client would be after this frame at normal speed.
         let diff = target - (client + ticks);
-        let next = if diff > self.cfg.snap_threshold_ticks {
+        let jump = std::mem::take(&mut self.jump_pending);
+        let next = if diff > self.cfg.snap_threshold_ticks || (jump && diff > 0.0) {
             self.time_scale = 1.0;
             target // hopelessly behind: jump
         } else if diff < -self.cfg.snap_threshold_ticks {
