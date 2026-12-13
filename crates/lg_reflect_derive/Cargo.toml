@@ -1,0 +1,21 @@
+[package]
+name = "lg_reflect_derive"
+description = "#[derive(Reflect)] for lg_reflect."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# A proc-macro crate is a compiler plugin: it runs *inside rustc* at build time, reads the
+# tokens of the item it is attached to and returns new tokens (the generated impl). Rust
+# requires such crates to be separate and to export nothing but macros.
+[lib]
+proc-macro = true
+
+[dependencies]
+syn.workspace = true
+quote.workspace = true
+proc-macro2.workspace = true
+
+[lints]
+workspace = true
