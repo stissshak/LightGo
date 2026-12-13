@@ -12,7 +12,8 @@
 //! window input into a `FrameInput`, asks the session for a [`View`] and draws it.
 //!
 //! Controls: click to capture the mouse, WASD to move, Space to jump, Ctrl or C to crouch,
-//! mouse to look. Escape releases the mouse; Escape again (or closing the window) quits.
+//! mouse to look, F3 toggles the HUD's FPS / network line. Escape releases the mouse;
+//! Escape again (or closing the window) quits.
 //!
 //! Environment variables:
 //! - `LIGHTGO_SMOKE_TEST_SECS=4 cargo run -p client` resizes the window halfway through

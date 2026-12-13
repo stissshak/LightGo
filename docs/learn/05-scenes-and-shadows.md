@@ -321,6 +321,8 @@ render_frame(&FrameParams { camera_transform, fov_y, time, instances })
   blit -> swapchain (sRGB encode) -> present
 ```
 
+(Since `08-overlay-and-hud.md`, a 2D overlay is drawn between the blit and present.)
+
 Camera convention (shared with `lg_engine`): +Y up, the camera looks down its local -Z, so
 yaw 0 looks toward -Z. `lg_render` does not depend on `lg_engine`; the client converts the
 engine's `RenderSnapshot.camera` into `FrameParams`.
