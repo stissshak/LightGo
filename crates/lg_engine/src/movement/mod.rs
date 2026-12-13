@@ -177,6 +177,13 @@ pub struct MoveState {
     pub eye_height: f32,
     /// Was jump held last tick? Used to require a fresh press per jump.
     pub jump_held: bool,
+    /// Ticks until gameplay volumes (jump pads, teleporters) may affect this player
+    /// again (see `gameplay::apply_volumes`). Part of the state, not a side table,
+    /// because prediction must rewind and replay it with everything else.
+    pub trigger_cooldown: u16,
+    /// Teleports so far (wrapping). Replicated so other clients can tell "teleported"
+    /// from "moved fast" and snap their interpolation instead of sliding across the map.
+    pub teleport_seq: u8,
 }
 
 impl MoveState {

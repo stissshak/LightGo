@@ -19,7 +19,8 @@ use lg_math::{Transform, Vec3};
 use crate::app::{App, FixedDt, Plugin, Stage};
 use crate::input::PlayerInput;
 use crate::interp::{Camera, PreviousTransform};
-use crate::movement::{AabbWorld, CollisionWorld, MoveConfig, MoveState, step};
+use crate::gameplay::{GameplayVolumes, step_with_volumes};
+use crate::movement::{AabbWorld, CollisionWorld, MoveConfig, MoveState};
 
 /// Marks a player-controlled character. `id` identifies the controlling client (will be
 /// the network connection id).
@@ -102,6 +103,13 @@ pub fn player_movement_system(world: &mut World) {
         .cloned()
         .unwrap_or_default();
     let collision: &dyn CollisionWorld = &*collision.0;
+    // Jump pads / teleporters, if the level has any (cloned for the same borrow reason).
+    // Applied in the same call as `step`, exactly like client prediction and the server
+    // do (`step_with_volumes`), so offline play behaves like online play.
+    let volumes = world
+        .resource::<GameplayVolumes>()
+        .cloned()
+        .unwrap_or_default();
 
     // `&Player` is in the query only as a filter (lg_ecs has no `With<T>` yet).
     for (_player, state, input, transform, camera) in world.query::<(
@@ -111,7 +119,7 @@ pub fn player_movement_system(world: &mut World) {
         &mut Transform,
         Option<&mut Camera>,
     )>() {
-        *state = step(state, &input.0, &cfg, collision, dt);
+        *state = step_with_volumes(state, &input.0, &cfg, collision, &volumes, dt);
         transform.translation = state.position;
         transform.rotation = state.body_rotation();
         if let Some(camera) = camera {
