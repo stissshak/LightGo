@@ -292,6 +292,21 @@ impl World {
         self.archetypes.iter()
     }
 
+    /// The component types `entity` currently has (`None` if it is dead), in archetype
+    /// order (sorted by `TypeId`: arbitrary, but stable within one build).
+    ///
+    /// Why this exists: tools that look at the world *from outside* (the reflection
+    /// registry, scene saving, the editor/LLM command API in `lg_command`) need to ask
+    /// "what is on this entity?" without knowing the types at compile time. The answer
+    /// is simply the component set of the entity's archetype.
+    pub fn component_infos_of(
+        &self,
+        entity: Entity,
+    ) -> Option<impl Iterator<Item = &ComponentInfo>> {
+        let loc = self.entities.location(entity)?;
+        Some(self.archetypes[loc.archetype.index()].component_infos())
+    }
+
     // ---- internals -----------------------------------------------------------
 
     fn component_ptr<T: Component>(&self, entity: Entity) -> Option<*mut T> {

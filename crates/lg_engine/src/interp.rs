@@ -24,7 +24,7 @@ use crate::app::FrameAlpha;
 ///
 /// When you teleport an entity (respawn), set both to the same value, or the renderer will
 /// draw it sliding across the map for one tick.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, lg_reflect::Reflect)]
 pub struct PreviousTransform(pub Transform);
 
 /// Marks the entity the scene is viewed from. The view is placed `eye_height` above the
@@ -33,9 +33,11 @@ pub struct PreviousTransform(pub Transform);
 ///
 /// `eye_height` and `pitch` are not interpolated (they are set once per tick by e.g. the
 /// movement system). Crouching already smooths `eye_height` inside the simulation.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, lg_reflect::Reflect)]
+#[reflect(default)]
 pub struct Camera {
     /// Vertical field of view in radians.
+    #[reflect(range(0.1, 3.0))]
     pub fov_y: f32,
     /// Meters above the Transform origin (for a player: above the feet).
     pub eye_height: f32,

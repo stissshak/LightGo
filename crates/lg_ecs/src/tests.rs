@@ -527,3 +527,23 @@ fn world_is_send_and_sync() {
     // from two threads at once anyway.
     assert_send::<Schedule>();
 }
+
+#[test]
+fn component_infos_of_lists_the_entity_archetype() {
+    let mut world = World::new();
+    let e = world.spawn((Pos(1.0, 2.0), Health(3)));
+    let mut names: Vec<&str> = world
+        .component_infos_of(e)
+        .unwrap()
+        .map(|info| info.name())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names.len(), 2);
+    assert!(names.iter().any(|n| n.ends_with("Pos")));
+    assert!(names.iter().any(|n| n.ends_with("Health")));
+
+    let empty = world.spawn(());
+    assert_eq!(world.component_infos_of(empty).unwrap().count(), 0);
+    world.despawn(e);
+    assert!(world.component_infos_of(e).is_none());
+}
