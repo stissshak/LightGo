@@ -450,15 +450,17 @@ impl SoundBank {
     }
 }
 
-/// The repository's `assets/sounds` folder: `./assets/sounds` if the current directory
-/// has it, else relative to this source tree (so `cargo run` works from anywhere).
+/// The `assets/sounds` folder to load: the first asset root that has one (the game
+/// project's own sounds, else the engine's; see `lg_core::paths`). A game that ships an
+/// `assets/sounds/` folder replaces the whole set (every file the bank expects should be
+/// there; missing ones are skipped with a warning).
 #[must_use]
 pub fn default_sounds_dir() -> PathBuf {
-    let local = PathBuf::from("assets/sounds");
-    if local.is_dir() {
-        return local;
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/sounds")
+    lg_core::paths::asset_roots()
+        .into_iter()
+        .map(|root| root.join("assets/sounds"))
+        .find(|dir| dir.is_dir())
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/sounds"))
 }
 
 #[cfg(test)]

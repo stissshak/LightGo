@@ -21,11 +21,11 @@ Code map:
 | `crates/lg_render/src/scene.rs` | `GpuScene`: uploads meshes, one BLAS per mesh, TLAS instances; `ShadingTables`: mesh-info + material tables |
 | `crates/lg_render/src/dynamic.rs` | dynamic instances: `MeshHandle`, `DynamicInstance`, per-frame TLAS + instance data (section 6) |
 | `crates/lg_assets/src/primitives.rs` | the code-generated stand-in player model (body + visor) |
-| `apps/client/src/bots.rs` | `LIGHTGO_DEMO_BOTS=N`: render-only fake players walking in circles |
+| `crates/lg_client/src/bots.rs` | `LIGHTGO_DEMO_BOTS=N`: render-only fake players walking in circles |
 | `crates/lg_render/src/renderer.rs` | `Renderer::load_scene`, `render_frame(&FrameParams)`, camera matrices (lights: see 12-lights.md) |
 | `crates/lg_render/src/trace_pass.rs` | descriptor bindings 0-5, push constants (camera, viewport size, time) |
 | `shaders/rt_scene.comp` | primary ray, vertex fetch via buffer references, Lambert + shadow ray, sky, tonemap |
-| `apps/client/src/main.rs` | loads the level, slowly orbiting showcase camera |
+| `crates/lg_client/src/lib.rs` | loads the level, slowly orbiting showcase camera |
 
 ## 1. glTF in five minutes
 

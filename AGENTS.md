@@ -32,6 +32,8 @@ or any crate whose `unsafe` code changed.
   `RUSTDOCFLAGS=-D warnings` on Linux. glslc: apt `glslc` (Linux), LunarG Vulkan SDK
   (Windows, via `GLSLC`).
 - `miri`: `cargo +nightly miri test -p lg_ecs`.
+- `check` also runs `cargo clippy -p lightgo --features client,editor` (the facade's
+  windowed launchers, which nothing in the workspace enables; see `crates/lightgo/Cargo.toml`).
 - `release` (pushes to `main` only, after `check`): release `client`, `server`, `editor`,
   `lightgo-mcp` + `assets/`, `scenes/` uploaded as artifacts per OS.
 
@@ -59,12 +61,16 @@ merge gate. Keep `Cargo.lock` committed and current (`--locked`).
 | `crates/lg_audio` | sound effects (kira/cpal): silent fallback without a device, own 3D attenuation/panning, footstep tracker, generator of `assets/sounds/*.wav` (`committed_files_match_the_generator`); client and editor only, never the server | no |
 | `crates/lg_platform` | winit window + input as plain data | yes (is platform) |
 | `crates/lg_render` | Vulkan renderer (ray traced scene, overlay/HUD) | yes (is render) |
-| `apps/client` | game client (offline, `--connect`, `--remote`) | yes |
-| `apps/server` | headless dedicated server; `examples/bot_client.rs` | no |
+| `crates/lg_client` | the game client as a library, `lg_client::run(game, args)` (offline, `--connect`, `--remote`; sessions, HUD, menu, settings, audio) | yes |
+| `crates/lg_editor` | the egui level editor as a library, `lg_editor::run(game, args)` | yes |
+| `crates/lightgo` | facade for game projects: re-exports, `Game`/`GamePlugin`, `run`, `run_server` (the server loop); `run_client`/`run_editor` behind the `client`/`editor` features, which no workspace package may enable (feature unification would make the server link them) | no (features: yes) |
+| `games/arena` | the arena game, `arena::game()` (the engine defaults; content in the root `scenes/`, `assets/`) | no |
+| `apps/client`, `apps/editor`, `apps/server` | thin launchers (`launcher.rs`) running `arena::game()` in `lg_client` / `lg_editor` / `lightgo::run_server` | client/editor yes |
+| `apps/lightgo-cli` | `lightgo new <path>`: generates a standalone game project from `template/` | no |
+| `apps/server` | dedicated server launcher; `examples/bot_client.rs`; `tests/headless_deps.rs` | no |
 | `apps/mcp` | `lightgo-mcp`, MCP server for LLMs (tools, resources, prompts) | no |
 | `apps/levelgen` | writes `assets/levels/test_level.glb` (with procedural PBR textures; `committed_level_is_up_to_date` checks it) | no |
 | `scripts/` | `fetch_sample_assets.{sh,ps1}`: Khronos sample models into git-ignored `assets/external/` (licenses in `assets/external/LICENSES.md`) | |
-| `apps/editor` | egui level editor (in development) | yes |
 | `shaders/` | GLSL compiled to SPIR-V by `crates/lg_render/build.rs` | |
 | `docs/learn/` | explainer per milestone; `docs/llm/`: docs for LLMs operating the engine | |
 
@@ -108,7 +114,8 @@ merge gate. Keep `Cargo.lock` committed and current (`--locked`).
    `#[reflect(skip)]` as needed (see `crates/lg_reflect/src/lib.rs`).
 2. Register it in `crates/lg_engine/src/reflect.rs` (`register_types`, or
    `register_resource` for a resource; `register_scene_resource` if scene files should
-   save it, like `Environment`), or in the app that owns it. Name color fields
+   save it, like `Environment`), or, for a game's own component, in a `GamePlugin`'s
+   `register_types` (`docs/learn/21-game-projects.md`). Name color fields
    `*color*` (`Vec3` RGB or `Vec4` RGBA, linear): the editor shows a color picker for them.
 3. Update the registered-type lists asserted in `crates/lg_command/src/tests.rs` and
    `crates/lg_engine/src/reflect.rs`; it then appears in `list_component_types` and in the
@@ -126,7 +133,7 @@ run it too, it goes into `lg_engine`/`lg_game`, not an app.
 one ammo byte per weapon (`crates/lg_net/src/replication/messages.rs`, `encode_combat`),
 so this is a wire change (bump `PROTOCOL_ID`, see below); `PlayerInput::weapon_slot` has 2
 bits (slots 1..=3, so at most 3 weapons without changing `crates/lg_engine/src/input.rs`);
-map a key in `apps/client/src/main.rs` (`Digit1`/`Digit2`); HUD names come from
+map a key in `crates/lg_client/src/lib.rs` (`Digit1`/`Digit2`); HUD names come from
 `WeaponDef::name`. Tests: `crates/lg_engine/src/combat/`, `crates/lg_game/tests/combat.rs`.
 Background: `docs/learn/07-weapons-and-lag-compensation.md`.
 
@@ -150,7 +157,7 @@ Background: `docs/learn/07-weapons-and-lag-compensation.md`.
   then one row in `COMMAND_TOOLS`. The schema test deserializes a sample built from it.
 - An app-side action (like `screenshot`): add the method to `crates/lg_remote`
   (`protocol.rs` method list, a `RemoteHost` hook with a default in `endpoint.rs`,
-  implement it in `apps/client/src/remote.rs` / `crates/lg_remote/src/demo.rs`), then an
+  implement it in `crates/lg_client/src/remote.rs` / `crates/lg_remote/src/demo.rs`), then an
   `Action` variant and a `Tool` entry in `tools.rs`, handled in `McpServer::run`
   (`apps/mcp/src/lib.rs`).
 - Write descriptions for an LLM (when to use it, what returns), keep `readOnlyHint` honest,
@@ -186,7 +193,7 @@ upscale (non-TAA modes below scale 1), then CAS; the final image is blitted from
 *unjittered* (do not change that without reading section 3 of the doc). SMAA's lookup
 textures are third-party data (`crates/lg_render/data/smaa/README.md`, MIT). Player
 options live in `RenderSettings` (`aa`, `render_scale`, `sharpen`, `QualityPreset`); the
-client saves them (`apps/client/src/settings.rs`).
+client saves them (`crates/lg_client/src/settings.rs`).
 
 **Hybrid renderer** (`docs/learn/18-hybrid-rendering.md`, `RenderSettings.primary` =
 `Raster` (default) | `RayTraced`, client `LIGHTGO_PRIMARY=raster|rt`): a raster pass
@@ -256,6 +263,22 @@ the client's weapon prediction (no corrections). Players spawn with `Loadout::de
 `include_bytes!` (`crates/lg_render/src/vulkan/shader.rs`). Shared code goes in `.glsl`
 include files. `GLSLC=/path/to/glslc` overrides the compiler.
 
+**Game projects** (`docs/learn/21-game-projects.md`, LLM steps in
+`docs/llm/game-projects.md`): `cargo run -p lightgo-cli -- new ../my_game [--name N]
+[--git URL]` writes a standalone project (its own workspace, engine by path/git, the
+engine's `Cargo.lock` and toolchain). A game = `lg_game::project::Game` (data: name, root,
+default level, scene folders, loadout) + `GamePlugin`s (`register_types`, `update`:
+client/editor-Play presentation only). Launchers `install` it once (`OnceLock`); engine
+code reads it via `lg_game::level_path()`, `project::scene_paths()`, `lg_game::loadout()`,
+`project::name()` and the `lg_engine::reflect::set_game_types` hook in
+`register_world_types`. Relative files resolve through asset roots
+(`lg_core::paths`: game root, then engine root; `LIGHTGO_PROJECT_ROOT`,
+`LIGHTGO_ENGINE_ROOT`). Template: `apps/lightgo-cli/template/` (its scene is loaded by
+`tests/new_project.rs`; `generated_project_builds` is `#[ignore]`: run with
+`cargo test -p lightgo-cli -- --ignored` after changing the facade or template).
+Never enable `lightgo/client` or `lightgo/editor` from a workspace package
+(`apps/server/tests/headless_deps.rs` fails).
+
 **Run things:**
 ```sh
 cargo run -p client                                    # offline (server rules in-process)
@@ -267,10 +290,11 @@ cargo run -p client -- --remote                        # client + loopback contr
 cargo run -p lg_remote --example headless_host         # live target for lightgo-mcp, no GPU
 cargo run -q --release -p mcp                          # the MCP server (what .mcp.json runs)
 cargo run -p levelgen                                  # regenerate the test level
+cargo run -p lightgo-cli -- new ../my_game             # a new game project
 LIGHTGO_LEVEL=scenes/x.json cargo run --release -p client   # play a scene file (offline)
 LIGHTGO_NETSIM="latency=40,jitter=5,loss=2" ...       # simulate a bad network
 ```
-Client env vars are listed at the top of `apps/client/src/main.rs`.
+Client env vars are listed at the top of `crates/lg_client/src/lib.rs`.
 Offline play and the editor's Play mode host the real `GameServer` in-process
 (`lg_game::LocalHost` over `MemoryNetwork`, see `docs/learn/16` section 7): same rules,
 HUD, kill feed and sounds as online. `LIGHTGO_SIMPLE_OFFLINE=1` keeps the old

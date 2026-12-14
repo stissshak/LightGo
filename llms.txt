@@ -8,6 +8,7 @@ Two audiences: an LLM operating a world through the MCP tools should read the MC
 
 - [MCP guide](docs/llm/mcp-guide.md): mental model, world conventions, level-building rules, recipes with exact tool-call JSON, troubleshooting, limits (served as `lightgo://guide`)
 - [Level conventions](docs/llm/level-conventions.md): one-page cheat sheet of player size, step/jump/gap limits and level rules (served as `lightgo://level-conventions`)
+- [Game projects](docs/llm/game-projects.md): create a standalone game with `lightgo new`, edit its level and components, run client/server/editor
 - [MCP and remote control](docs/learn/10-mcp-and-remote-control.md): how the MCP server, the live endpoint and the security model work
 - [Reflection and commands](docs/learn/09-reflection-and-commands.md): the Command API every tool maps to, undo, scene files
 
@@ -16,6 +17,7 @@ Two audiences: an LLM operating a world through the MCP tools should read the MC
 - [AGENTS.md](AGENTS.md): build/test/lint commands, merge gate, workspace map, hard rules, how-to recipes, pitfalls
 - [CLAUDE.md](CLAUDE.md): project rules as given to Claude Code
 - [README](README.md): how to play offline and online, run bots and the MCP server
+- [Game projects](docs/learn/21-game-projects.md): the `lightgo` facade, `Game` + `GamePlugin`, launchers, asset roots, `lightgo new`, cargo feature unification and the headless server, limits
 - [ECS](docs/learn/02-ecs.md): the archetype ECS and its storage
 - [Game loop and movement](docs/learn/04-game-loop-and-movement.md): fixed-tick App, interpolation, deterministic movement and the determinism rules
 - [Netcode](docs/learn/06-netcode.md): UDP transport, reliability, packet format

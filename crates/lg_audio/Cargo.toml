@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+# Asset roots (game folder, then engine folder) for `default_sounds_dir`.
+lg_core.workspace = true
 lg_math.workspace = true
 log.workspace = true
 kira.workspace = true

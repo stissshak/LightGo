@@ -1,0 +1,87 @@
+{
+  "format": "lightgo.scene",
+  "version": 1,
+  "entities": [
+    {
+      "id": 1,
+      "name": "floor",
+      "components": {
+        "Transform": {"translation": [0, -0.25, 0], "scale": [24, 0.5, 24]},
+        "StaticMesh": {"mesh": "floor_cube/0"},
+        "BoxCollider": {}
+      }
+    },
+    {
+      "id": 2,
+      "name": "wall_north",
+      "components": {
+        "Transform": {"translation": [0, 1.5, -12.25], "scale": [25, 3, 0.5]},
+        "StaticMesh": {"mesh": "wall_cube/0"},
+        "BoxCollider": {}
+      }
+    },
+    {
+      "id": 3,
+      "name": "wall_south",
+      "components": {
+        "Transform": {"translation": [0, 1.5, 12.25], "scale": [25, 3, 0.5]},
+        "StaticMesh": {"mesh": "wall_cube/0"},
+        "BoxCollider": {}
+      }
+    },
+    {
+      "id": 4,
+      "name": "wall_east",
+      "components": {
+        "Transform": {"translation": [12.25, 1.5, 0], "scale": [0.5, 3, 24]},
+        "StaticMesh": {"mesh": "wall_cube/0"},
+        "BoxCollider": {}
+      }
+    },
+    {
+      "id": 5,
+      "name": "wall_west",
+      "components": {
+        "Transform": {"translation": [-12.25, 1.5, 0], "scale": [0.5, 3, 24]},
+        "StaticMesh": {"mesh": "wall_cube/0"},
+        "BoxCollider": {}
+      }
+    },
+    {
+      "id": 6,
+      "name": "spawn_pad",
+      "components": {
+        "Transform": {"translation": [0, 0.01, 0], "scale": [3, 0.02, 3]},
+        "StaticMesh": {"mesh": "corridor_cube/0"},
+        "MaterialOverride": {"base_color": [0.2, 0.6, 0.3, 1], "emissive": [0.05, 0.25, 0.1]}
+      }
+    },
+    {
+      "id": 7,
+      "name": "pedestal",
+      "components": {
+        "Transform": {"translation": [0, 0.5, -8], "scale": [1.5, 1, 1.5]},
+        "StaticMesh": {"mesh": "pillar_cube/0"},
+        "BoxCollider": {}
+      }
+    },
+    {
+      "id": 8,
+      "name": "beacon",
+      "components": {
+        "Transform": {"translation": [0, 2.2, -8], "scale": [0.8, 0.8, 0.8]},
+        "StaticMesh": {"mesh": "crate_cube/0"},
+        "MaterialOverride": {"base_color": [0.9, 0.6, 0.1, 1], "emissive": [1.5, 0.8, 0.1]},
+        "Spinner": {"degrees_per_second": 90}
+      }
+    },
+    {
+      "id": 9,
+      "name": "Sun",
+      "components": {
+        "Transform": {"translation": [0, 8, 0], "rotation": {"yaw_pitch_roll_deg": [-60, -50, 0]}},
+        "DirectionalLight": {"illuminance": 3.0, "cast_shadows": true}
+      }
+    }
+  ]
+}

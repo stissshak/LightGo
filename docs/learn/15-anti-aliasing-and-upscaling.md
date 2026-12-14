@@ -22,7 +22,7 @@ Code map:
 | `shaders/post_smaa_{edges,weights,blend}.comp` | SMAA 1x, three passes |
 | `shaders/post_upscale.comp`, `post_cas.comp` | bicubic upscale, Contrast Adaptive Sharpening |
 | `crates/lg_engine/src/render_settings.rs` | `RenderSettings.aa / render_scale / sharpen`, `QualityPreset` |
-| `apps/client/src/settings.rs` | the player's saved choice (`client_settings.json`), F4/F5/F6 |
+| `crates/lg_client/src/settings.rs` | the player's saved choice (`client_settings.json`), F4/F5/F6 |
 
 ## 1. Aliasing is a sampling problem
 

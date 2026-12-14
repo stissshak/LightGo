@@ -177,7 +177,9 @@ impl ClientCombat {
             pending_remote_shots: VecDeque::new(),
             stats: ClientCombatStats::default(),
             sounds: Vec::new(),
-            loadout: Loadout::default(),
+            // The installed game's starting weapons (`crate::loadout`), the same value on
+            // the server and every client of this build.
+            loadout: crate::loadout(),
             items: lg_engine::PickupItems::default(),
             pickups_seen: Vec::new(),
         }

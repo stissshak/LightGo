@@ -58,7 +58,7 @@ of them against each other, or play against one).
 
 Server options: `--port N` or `LIGHTGO_PORT`, `LIGHTGO_LEVEL` (client and server must load
 the same level). Client: `LIGHTGO_CONNECT=host:port` instead of `--connect`, plus the
-debugging variables listed at the top of `apps/client/src/main.rs`.
+debugging variables listed at the top of `crates/lg_client/src/lib.rs`.
 
 ## Editor
 
@@ -148,6 +148,25 @@ Settings: `LIGHTGO_REMOTE_PORT`, `LIGHTGO_REMOTE_TOKEN` (shared secret, both sid
 `docs/learn/10-mcp-and-remote-control.md`. The manual written for the LLM itself
 (conventions, level rules, recipes) is `docs/llm/mcp-guide.md`, also served as the MCP
 resource `lightgo://guide`; coding agents start at `AGENTS.md` (index: `llms.txt`).
+
+## Make your own game
+
+A game is its own Cargo project that uses the engine as a library (`lightgo` crate):
+
+```sh
+cargo run -p lightgo-cli -- new ../my_game --name "My Game"   # engine by path (or --git URL)
+cd ../my_game
+cargo run                    # play scenes/main.json (offline; LIGHTGO_DEMO_BOTS=3 for bots)
+cargo run -- editor          # edit it; Ctrl+S saves
+cargo run -- server          # dedicated server; `cargo run -- --connect 127.0.0.1` to join
+```
+
+`src/main.rs` describes the game (`Game::new(name, folder)`, first level, starting
+weapons) and adds plugins: the template's `Spinner` component shows up in the editor and
+MCP tools and spins in game. Files are looked up in the game folder first, then in the
+engine's (default meshes and sounds). The arena in this repository is built the same way
+(`games/arena`). Details, design and limits (the API is a first, unstable version):
+`docs/learn/21-game-projects.md`.
 
 ## Requirements
 

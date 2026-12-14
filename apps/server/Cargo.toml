@@ -1,23 +1,32 @@
 [package]
 name = "server"
-description = "LightGo dedicated server: headless, authoritative, 64 Hz."
+description = "LightGo dedicated server launcher: the arena game (games/arena), headless, authoritative, 64 Hz."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-# IMPORTANT: headless. Never add lg_render / lg_platform (check with `cargo tree -p server`):
-# a dedicated server runs on machines without a GPU or a display.
+# IMPORTANT: headless. Never add lg_render / lg_platform / lg_client (check with
+# `cargo tree -p server`; tests/headless_deps.rs does): a dedicated server runs on
+# machines without a GPU or a display. The server loop itself is `lightgo::run_server`.
+[[bin]]
+name = "server"
+path = "launcher.rs"
+
 [dependencies]
+lightgo.workspace = true
+arena.workspace = true
+anyhow.workspace = true
+
+# The test bot (examples/bot_client.rs) is a headless client written against the engine
+# crates directly.
+[dev-dependencies]
 lg_core.workspace = true
 lg_math.workspace = true
-lg_assets.workspace = true
 lg_engine.workspace = true
 lg_net.workspace = true
 lg_game.workspace = true
 log.workspace = true
-anyhow.workspace = true
-ctrlc.workspace = true
 
 [lints]
 workspace = true

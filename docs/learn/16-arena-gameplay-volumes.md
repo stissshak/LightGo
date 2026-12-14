@@ -22,7 +22,7 @@ Code map:
 | `crates/lg_net/src/replication/interpolation.rs` | remote players snap when `teleport_seq` changes |
 | `scenes/arena_demo.json` | the test level with two jump pads and a teleporter pair |
 | `crates/lg_game/tests/arena.rs` | online test: pad + teleport, zero corrections, remote snap; scene round trip |
-| `apps/editor/src/volumes.rs` | Create menu entries, icons, trigger wireframes, teleporter line |
+| `crates/lg_editor/src/volumes.rs` | Create menu entries, icons, trigger wireframes, teleporter line |
 | `crates/lg_engine/src/pickup.rs` | `Pickup`, `PickupKind`, `PickupItems`; pickup rules, overheal decay (section 6) |
 | `crates/lg_engine/src/combat/{mod,weapon}.rs` | armor (`absorb_damage`), reserve ammo, owned weapons, `Loadout` |
 | `crates/lg_game/src/pickups.rs` | the server's pickup tick: who takes what, ties, respawn timers |
@@ -342,7 +342,7 @@ be hurt. Two ways to fix that:
 
 LightGo does (2): `lg_game::LocalHost`. Offline play is then *by construction* the same
 game as online: same tick order, same lag compensation, same snapshots. The client's
-online code (`apps/client/src/net_game.rs`) is reused as-is for the HUD, kill feed,
+online code (`crates/lg_client/src/net_game.rs`) is reused as-is for the HUD, kill feed,
 effects and sounds; `NetGame::local` only adds "tick the in-process server first".
 
 **Bots for free.** Each demo bot (`LIGHTGO_DEMO_BOTS=N`) is one more `NetSession` driven

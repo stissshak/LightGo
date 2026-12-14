@@ -1,0 +1,29 @@
+[package]
+name = "lg_client"
+description = "LightGo game client as a library: `lg_client::run(game, args)` opens the window and plays a game (offline, online, remote control). Launched by apps/client and by game projects through the `lightgo` facade."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+lg_core.workspace = true
+lg_platform.workspace = true
+lg_render.workspace = true
+lg_assets.workspace = true
+lg_ecs.workspace = true
+lg_engine.workspace = true
+lg_game.workspace = true
+lg_net.workspace = true
+lg_math.workspace = true
+# Remote control (`--remote`): the level as editable entities, driven by lightgo-mcp.
+lg_command.workspace = true
+lg_remote.workspace = true
+# Sound effects (client only: the server never links audio).
+lg_audio.workspace = true
+serde_json.workspace = true
+log.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

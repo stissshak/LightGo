@@ -5,6 +5,8 @@
 //! - [`FixedClock`] / [`Tick`]: the fixed-timestep clock. Gameplay counts ticks and uses
 //!   [`FixedClock::dt`], never wall-clock time, so every machine simulates the same steps.
 //! - [`config`]: where per-user settings files live.
+//! - [`paths`]: the asset roots (game project folder, then engine folder) that relative
+//!   file paths are looked up in.
 //! - [`log_init`]: `env_logger` setup (`RUST_LOG`); [`log_capture`]: the in-memory ring of
 //!   recent log lines that remote tools read.
 //!
@@ -26,6 +28,7 @@
 pub mod config;
 pub mod log_capture;
 pub mod log_init;
+pub mod paths;
 pub mod time;
 
 pub use time::{FixedClock, Tick};
