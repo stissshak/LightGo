@@ -28,5 +28,10 @@ lg_net.workspace = true
 lg_game.workspace = true
 log.workspace = true
 
+[features]
+# `cargo run -p server --features profile`: Tracy zones for every tick (see
+# docs/learn/22-profiling.md). Off by default: no Tracy code in the binary.
+profile = ["lightgo/profile"]
+
 [lints]
 workspace = true

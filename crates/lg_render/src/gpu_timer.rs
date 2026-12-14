@@ -13,7 +13,7 @@
 //! right after its fence wait (so they are certainly available), then the block is reset
 //! and rewritten by the slot's new command buffer.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ash::vk;
@@ -38,6 +38,9 @@ pub(crate) struct GpuTimer {
 struct Slot {
     labels: Vec<&'static str>,
     pending: bool,
+    /// When the CPU recorded the measured commands (for the profiler's GPU timeline, see
+    /// `lg_profile::gpu`).
+    recorded_at: Option<Instant>,
 }
 
 impl GpuTimer {
@@ -65,9 +68,9 @@ impl GpuTimer {
         }))
     }
 
-    /// The GPU time of every pass slot `slot` measured last time, in recording order.
-    /// Call after waiting on the slot's fence.
-    pub fn take(&mut self, slot: usize) -> Option<Vec<(&'static str, Duration)>> {
+    /// The GPU time of every pass slot `slot` measured last time, in recording order, and
+    /// when the CPU recorded those commands. Call after waiting on the slot's fence.
+    pub fn take(&mut self, slot: usize) -> Option<(Instant, Vec<(&'static str, Duration)>)> {
         let s = &mut self.slots[slot];
         if !std::mem::take(&mut s.pending) || s.labels.is_empty() {
             return None;
@@ -85,7 +88,9 @@ impl GpuTimer {
         }
         .ok()?;
         let period = self.period_ns;
-        Some(
+        let recorded_at = s.recorded_at.unwrap_or_else(Instant::now);
+        Some((
+            recorded_at,
             s.labels
                 .iter()
                 .zip(ticks.windows(2))
@@ -94,7 +99,7 @@ impl GpuTimer {
                     (label, Duration::from_nanos(ns as u64))
                 })
                 .collect(),
-        )
+        ))
     }
 
     /// Record "reset the slot's queries, write the start timestamp" (before the first
@@ -102,6 +107,8 @@ impl GpuTimer {
     pub fn record_start(&mut self, cmd: vk::CommandBuffer, slot: usize) {
         let first = QUERIES_PER_SLOT * slot as u32;
         self.slots[slot].labels.clear();
+        // Wall clock: a profiling diagnostic, never gameplay.
+        self.slots[slot].recorded_at = Some(Instant::now());
         // SAFETY: `cmd` is recording; the queries belong to this pool.
         unsafe {
             self.device

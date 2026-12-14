@@ -10,6 +10,8 @@ license.workspace = true
 lg_core.workspace = true
 lg_platform.workspace = true
 lg_math.workspace = true
+# Profiler zones in `render_frame` and the GPU timings it hands out (`last_gpu_frame`).
+lg_profile.workspace = true
 # `decode`: the renderer is where material images get decoded (the server never does).
 lg_assets = { workspace = true, features = ["decode"] }
 ash.workspace = true

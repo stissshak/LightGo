@@ -21,11 +21,11 @@
 //!
 //! Controls: click to capture the mouse, WASD to move, Space to jump, Ctrl or C to crouch,
 //! mouse to look, left mouse fires, R reloads, 1 / 2 select rifle / rocket launcher
-//! (online), F3 toggles the HUD's FPS / network line. Graphics: F4 cycles the quality
+//! (online), F3 cycles the perf overlay (off, FPS line, detailed panel; saved). Graphics: F4 cycles the quality
 //! presets (Competitive, Balanced, Performance), F5 the anti-aliasing (Off, FXAA, SMAA,
 //! TAA), F6 the render scale (100, 83, 67, 50%); the choice is saved (`settings.rs`).
 //! Escape opens the pause menu (`menu.rs`): Resume, Settings (quality preset, AA, render
-//! scale, sharpening, volumes, mouse sensitivity, FOV, FPS line) and Quit. The mouse is
+//! scale, sharpening, volumes, mouse sensitivity, FOV, perf overlay) and Quit. The mouse is
 //! released and game input ignored while it is open; offline the simulation pauses,
 //! online it keeps running (the server does not wait for us).
 //!
@@ -53,6 +53,14 @@
 //!   probes; the `gi` debug view shows the GI alone). The saved choice lives in `client_settings.json`
 //!   in the user config folder (`LIGHTGO_CLIENT_SETTINGS=file.json` moves it).
 //! - `LIGHTGO_WINDOW_SIZE=1920x1080` opens the window at that size (benchmarks).
+//! - `LIGHTGO_BENCH=20` (or `--bench 20`) runs a benchmark: a 3 s warm-up, 20 s of
+//!   recording with a slowly turning camera at the spawn, then a JSON + CSV report in
+//!   `target/bench/` and exit. `LIGHTGO_BENCH_CAMERA=still|spin|spin:<secs>`,
+//!   `LIGHTGO_BENCH_WARMUP`, `LIGHTGO_BENCH_OUT`, `LIGHTGO_BENCH_NAME`; presents uncapped
+//!   (MAILBOX) unless `LIGHTGO_PRESENT_MODE` says otherwise (`perf.rs`, `lg_profile::bench`,
+//!   `docs/learn/22-profiling.md`).
+//! - `LIGHTGO_PERF_OVERLAY=off|fps|detailed` starts with that perf overlay (this run only).
+//! - `--features profile` records Tracy zones (docs/learn/22-profiling.md).
 //! - `LIGHTGO_AUTO_STRAFE=1.5` (offline) holds strafe right/left, switching direction
 //!   every 1.5 s: a scripted moving camera for screenshots of the denoiser's ghosting.
 //! - `LIGHTGO_LEVEL=path/to/level.glb` loads another glTF/GLB file;
@@ -76,7 +84,7 @@
 //! - `LIGHTGO_CONNECT=host:port` is the same as `--connect host:port`.
 //! - `LIGHTGO_HUD_DEMO=1` fills the HUD (`hud.rs`) with demo values (health, ammo, kill
 //!   feed, hit marker) for screenshots; `LIGHTGO_HUD_DEMO=dead` shows the death screen.
-//!   F3 toggles the FPS / network status line.
+//!   F3 cycles the perf overlay.
 //! - `LIGHTGO_MENU_OPEN=1` starts with the pause menu open (`=settings`: on the settings
 //!   page), for screenshots of the menu.
 //! - `LIGHTGO_NETSIM="latency=40,jitter=5,loss=2"` (network mode) simulates a bad network
@@ -97,6 +105,7 @@ mod game;
 mod hud;
 mod menu;
 mod net_game;
+mod perf;
 mod players;
 mod remote;
 mod session;
@@ -195,6 +204,10 @@ struct Client {
     menu: Menu,
     /// Mouse sensitivity and FOV in effect (saved file, or `LIGHTGO_SENSITIVITY`).
     input_settings: settings::Input,
+    /// Perf overlay (F3), frame statistics and the benchmark mode (`perf.rs`).
+    perf: perf::ClientPerf,
+    /// `vsync` or `mailbox`, as requested (benchmark reports).
+    present_mode: &'static str,
 }
 
 struct SmokeTest {
@@ -248,6 +261,8 @@ impl Client {
             audio: None,
             menu: Menu::from_env(),
             input_settings: settings::Input::default(),
+            perf: perf::ClientPerf::new(args.bench),
+            present_mode: "vsync",
         }
     }
 }
@@ -255,7 +270,11 @@ impl Client {
 impl App for Client {
     fn init(&mut self, window: &Window) -> Result<()> {
         let options = RendererOptions {
-            present_mode: present_mode_from_env(),
+            present_mode: present_mode_from_env(self.perf.benchmarking()),
+        };
+        self.present_mode = match options.present_mode {
+            PresentModePreference::Mailbox => "mailbox",
+            PresentModePreference::Vsync => "vsync",
         };
         let mut renderer = Renderer::with_options(window, options)?;
         log::info!("Rendering on {}", renderer.gpu_name());
@@ -319,6 +338,8 @@ impl App for Client {
         self.graphics_saved = init_render_settings(session.world_mut());
         // Until the first once-per-second update, the HUD's status line shows the title.
         self.hud.set_stats(0.0, session.title());
+        // The FPS / status line is the perf overlay's now (`perf.rs`, F3).
+        self.hud.set_status_shown(false);
         self.session = Some(session);
         self.renderer = Some(renderer);
         self.audio = Some(audio::GameAudio::new(settings::audio_volumes()));
@@ -336,6 +357,8 @@ impl App for Client {
     }
 
     fn frame(&mut self, window: &Window, input: &InputState) -> Result<AppControl> {
+        // Frame time, Tracy frame mark, CPU phase "input" (`perf.rs`).
+        self.perf.begin_frame(Instant::now());
         let mut just_captured = false;
         match self.menu_frame(window, input) {
             MenuAction::Quit => return Ok(AppControl::Exit),
@@ -357,7 +380,7 @@ impl App for Client {
         // The capturing click's frame is not gameplay yet (no shot, no mouse jump).
         let captured = window.is_cursor_captured() && !just_captured;
         if input.was_key_pressed(KeyCode::F3) {
-            self.hud.toggle_status();
+            self.perf.cycle_mode();
         }
         // Graphics hotkeys: change the RenderSettings resource (saved below).
         let graphics_keys: [(KeyCode, GraphicsChange); 3] = [
@@ -435,6 +458,7 @@ impl App for Client {
         } else {
             sim
         };
+        self.perf.phase("simulate");
         let mut view = session.frame(&frame_input, frame_time, sim);
         // The game's per-frame presentation code (`GamePlugin::update`), after simulating;
         // frozen while the offline game is paused (menu, remote `pause`).
@@ -446,11 +470,17 @@ impl App for Client {
         lg_game::project::update_plugins(session.world_mut(), plugin_dt);
         // The player's FOV choice (the sessions use the engine's default camera FOV).
         view.fov_y = self.input_settings.fov_deg.to_radians();
+        // Benchmark camera path: a turn on the spot, on top of the (idle) player's view.
+        if let Some(turn) = self.perf.bench_rotation(now) {
+            view.camera.rotation = turn * view.camera.rotation;
+        }
+        self.perf.phase("audio");
         if let Some(audio) = &mut self.audio {
             audio.frame(session.as_mut(), &view, frame_time);
         }
 
         // Tool requests: after simulating, before drawing (see remote.rs for why).
+        self.perf.phase("tools");
         if let Some(remote) = &mut self.remote {
             remote.hooks.tick = session.current_tick();
             remote.pump(session.world_mut());
@@ -464,6 +494,7 @@ impl App for Client {
             }
         }
         // The level as it is *now* in the World (moved, recolored, added, deleted).
+        self.perf.phase("scene");
         gather_level_instances(
             session.world(),
             &self.library,
@@ -489,7 +520,7 @@ impl App for Client {
                 .copied()
                 .unwrap_or_default(),
         );
-        if graphics != self.graphics_saved {
+        if graphics != self.graphics_saved && !self.perf.benchmarking() {
             log::info!("Graphics: {}", graphics.describe());
             graphics.save();
             self.graphics_saved = graphics;
@@ -517,6 +548,7 @@ impl App for Client {
                     status.push_str(" | PAUSED (remote)");
                 }
             }
+            self.perf.per_second(&waits, &status);
             let passes = renderer.take_gpu_pass_times();
             status.push_str(" | ");
             status.push_str(&graphics.describe());
@@ -562,9 +594,11 @@ impl App for Client {
                 effects.push(&mut self.instances, e);
             }
         }
+        self.perf.phase("hud");
         let mut overlay = self
             .hud
             .overlay(time, renderer.surface_size(), |h| session.fill_hud(h));
+        self.perf.draw(&mut overlay);
         // The menu goes on top of the HUD, in the same overlay (drawn in order).
         self.menu.set_screen(renderer.surface_size());
         if self.menu.is_open() {
@@ -572,10 +606,11 @@ impl App for Client {
                 session.as_ref(),
                 self.audio.as_ref(),
                 self.input_settings,
-                &self.hud,
+                self.perf.mode(),
             );
             self.menu.draw(&mut overlay, &values);
         }
+        self.perf.phase("render");
         renderer.render_frame(&FrameParams {
             camera_transform: view.camera,
             fov_y: view.fov_y,
@@ -584,6 +619,27 @@ impl App for Client {
             overlay: Some(&overlay),
             ..FrameParams::new(view.camera, view.fov_y)
         })?;
+        let facts = perf::FrameFacts {
+            level_instances: self.level_instances.len(),
+            dynamic_instances: self.instances.len(),
+            preset: graphics.describe(),
+            preset_name: session
+                .world()
+                .resource::<RenderSettings>()
+                .and_then(RenderSettings::preset)
+                .map_or("Custom", lg_engine::QualityPreset::label)
+                .to_owned(),
+            scene: if self.perf.benchmarking() {
+                lg_game::level_path().display().to_string()
+            } else {
+                String::new()
+            },
+            present_mode: self.present_mode,
+        };
+        if self.perf.after_render(renderer, session.world(), facts) {
+            log::info!("Benchmark finished, exiting");
+            return Ok(AppControl::Exit);
+        }
         Ok(AppControl::Continue)
     }
 }
@@ -607,7 +663,7 @@ impl Client {
             session.as_ref(),
             self.audio.as_ref(),
             self.input_settings,
-            &self.hud,
+            self.perf.mode(),
         );
         let before = values;
         // Keys -> abstract menu inputs (see `MenuInput`). The mouse can't point yet:
@@ -657,7 +713,7 @@ impl Client {
                 session.set_sensitivity(values.input.sensitivity_deg.to_radians());
                 values.input.save();
             }
-            self.hud.set_status_shown(values.show_fps);
+            self.perf.set_mode(values.perf_overlay);
         }
         result
     }
@@ -668,7 +724,7 @@ fn menu_values(
     session: &dyn Session,
     audio: Option<&audio::GameAudio>,
     input: settings::Input,
-    hud: &Hud,
+    perf_overlay: lg_profile::OverlayMode,
 ) -> MenuValues {
     MenuValues {
         render: session
@@ -678,7 +734,7 @@ fn menu_values(
             .unwrap_or_default(),
         volumes: audio.map_or_else(settings::audio_volumes, audio::GameAudio::volumes),
         input,
-        show_fps: hud.status_shown(),
+        perf_overlay,
     }
 }
 
@@ -938,15 +994,17 @@ fn throttle_note(fps: f64, waits: &WaitStats, period: Duration) -> &'static str 
     }
 }
 
-/// `LIGHTGO_PRESENT_MODE`: `mailbox` for uncapped rendering, otherwise vsync.
-fn present_mode_from_env() -> PresentModePreference {
-    match std::env::var("LIGHTGO_PRESENT_MODE")
+/// `LIGHTGO_PRESENT_MODE`: `mailbox` for uncapped rendering, otherwise vsync. Benchmarks
+/// (`bench`) default to mailbox: with vsync every frame takes one refresh interval and the
+/// benchmark would measure the monitor.
+fn present_mode_from_env(bench: bool) -> PresentModePreference {
+    let value = std::env::var("LIGHTGO_PRESENT_MODE")
         .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "" | "vsync" | "fifo" => PresentModePreference::Vsync,
+        .to_ascii_lowercase();
+    match value.as_str() {
         "mailbox" => PresentModePreference::Mailbox,
+        "" if bench => PresentModePreference::Mailbox,
+        "" | "vsync" | "fifo" => PresentModePreference::Vsync,
         other => {
             log::warn!("Unknown LIGHTGO_PRESENT_MODE '{other}', using vsync");
             PresentModePreference::Vsync
@@ -961,6 +1019,8 @@ struct Args {
     connect: Option<SocketAddr>,
     /// `--remote` (or `LIGHTGO_REMOTE=1`): host the remote control endpoint.
     remote: bool,
+    /// `--bench <secs>` (or `LIGHTGO_BENCH`): benchmark mode.
+    bench: Option<f32>,
 }
 
 fn parse_args(args: Vec<String>) -> Result<Args> {
@@ -968,14 +1028,24 @@ fn parse_args(args: Vec<String>) -> Result<Args> {
         .ok()
         .filter(|v| !v.is_empty());
     let mut remote = remote::enabled_by_env();
+    let mut bench = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--connect" | "-c" => target = Some(args.next().context("--connect needs host:port")?),
             "--remote" => remote = true,
+            "--bench" => {
+                let secs = args.next().context("--bench needs a duration in seconds")?;
+                bench = Some(
+                    secs.parse::<f32>()
+                        .ok()
+                        .filter(|s| s.is_finite() && *s > 0.0)
+                        .with_context(|| format!("--bench {secs}: not a duration in seconds"))?,
+                );
+            }
             "--help" | "-h" => {
                 println!(
-                    "usage: client [--connect host:port] [--remote]   (see the docs at the top of main.rs)"
+                    "usage: client [--connect host:port] [--remote] [--bench <secs>]   (see the docs at the top of main.rs)"
                 );
                 std::process::exit(0);
             }
@@ -985,6 +1055,7 @@ fn parse_args(args: Vec<String>) -> Result<Args> {
     Ok(Args {
         connect: target.map(|t| resolve_server(&t)).transpose()?,
         remote,
+        bench,
     })
 }
 
@@ -1163,6 +1234,8 @@ impl LightGather {
 /// Bad arguments, or a failure to start (no Vulkan device, level file missing, ...).
 pub fn run(game: lg_game::Game, args: Vec<String>) -> Result<()> {
     lg_core::log_init::init();
+    // Tracy (only with `--features profile`; a no-op otherwise).
+    lg_profile::init("client");
     let game = lg_game::project::install(game);
     let args = parse_args(args)?;
     let mut config = WindowConfig {

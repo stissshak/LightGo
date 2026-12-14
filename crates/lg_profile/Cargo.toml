@@ -1,0 +1,53 @@
+[package]
+name = "lg_profile"
+description = "LightGo profiling: Tracy zones (feature `profile`), frame-time statistics, the perf overlay's data and the benchmark report."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Headless and tiny by default: the simulation crates (lg_ecs, lg_engine, lg_game) and the
+# dedicated server depend on it for their zones. With no feature on, it has no dependency
+# at all and every zone macro expands to nothing (see `src/lib.rs`).
+[dependencies]
+log.workspace = true
+# The Tracy client (feature `profile` only). Why `tracy-client` directly and not
+# `tracing` + `tracing-tracy`: the engine logs with `log`, not `tracing`, so a `tracing`
+# subscriber would be one more system just to forward zones; `tracy-client` gives zones,
+# frame marks, plots and the GPU-context API (for the GPU pass zones) with no layer in
+# between, and its zones cost a few nanoseconds. `tracing-tracy` itself sits on it.
+#
+# Version 0.19.1 (tracy-client-sys 0.31) speaks the protocol of the **Tracy 0.15.0**
+# viewer: use exactly that viewer version (docs/learn/22-profiling.md). Default features
+# minus `crash-handler` (Tracy would install its own signal handlers over ours) plus
+# `ondemand`: nothing is buffered until a viewer connects, so a long `--features
+# profile` run without a viewer does not grow memory without bound.
+tracy-client = { version = "=0.19.1", optional = true, default-features = false, features = [
+    "enable",
+    "ondemand",
+    "system-tracing",
+    "context-switch-tracing",
+    "sampling",
+    "code-transfer",
+    "broadcast",
+    "callstack-inlines",
+] }
+# Benchmark reports (feature `report`): JSON in and out.
+serde_json = { workspace = true, optional = true }
+
+[features]
+default = ["report"]
+# CPU zones, frame marks, plots and GPU zones in the Tracy profiler. Off by default:
+# without it the macros compile to nothing and no Tracy code is linked.
+profile = ["dep:tracy-client"]
+# The benchmark report (`bench` module): JSON/CSV writing and reading, comparison. On by
+# default; the simulation crates use `default-features = false` (the workspace entry does)
+# so `cargo miri test -p lg_ecs` stays free of serde.
+report = ["dep:serde_json"]
+
+[[example]]
+name = "bench_compare"
+required-features = ["report"]
+
+[lints]
+workspace = true

@@ -230,6 +230,8 @@ pub struct Renderer {
     gpu_timer: Option<GpuTimer>,
     /// Per-pass GPU times since the last [`Renderer::take_gpu_pass_times`].
     pass_times: PassAccumulator,
+    /// The newest frame's GPU pass times, for the profiler ([`Renderer::last_gpu_frame`]).
+    last_gpu_frame: Option<lg_profile::GpuFrame>,
     /// The 2D overlay's raster pipeline, font atlas and per-frame vertex buffers.
     overlay_pass: OverlayPass,
     /// The egui painter: textures, pipeline, per-frame geometry (feature `egui`).
@@ -381,6 +383,7 @@ impl Renderer {
             denoiser,
             gpu_timer,
             pass_times: PassAccumulator::default(),
+            last_gpu_frame: None,
             overlay_pass,
             #[cfg(feature = "egui")]
             egui_pass,
@@ -624,6 +627,23 @@ impl Renderer {
         self.pass_times.take()
     }
 
+    /// The GPU time of each pass of the newest *measured* frame, for the perf overlay and
+    /// Tracy (`lg_profile`). Timestamps are read when a frame slot is reused, so this is
+    /// the frame submitted `FRAMES_IN_FLIGHT` (2) frames ago; `seq` grows by one per
+    /// measured frame. `None` before the first one or without timestamp support.
+    #[must_use]
+    pub fn last_gpu_frame(&self) -> Option<&lg_profile::GpuFrame> {
+        self.last_gpu_frame.as_ref()
+    }
+
+    /// Instances in the last frame's TLAS (level + dynamic: what rays can hit) and raster
+    /// draw calls of the hybrid path (0 with ray traced primary visibility), for the
+    /// perf overlay.
+    #[must_use]
+    pub fn frame_counts(&self) -> (usize, usize) {
+        (self.instance_list.len(), self.raster_draws.len())
+    }
+
     /// Set what the denoiser does from the next frame on (cheap: call it every frame).
     /// Out-of-range numbers are clamped ([`DenoiseSettings::sanitized`]).
     pub fn set_denoise_settings(&mut self, settings: &DenoiseSettings) {
@@ -783,12 +803,16 @@ impl Renderer {
         // Timing uses the wall clock: fine here, it is a render diagnostic, not gameplay.
         let fence_start = Instant::now();
         let in_flight = self.frames[self.frame_index].in_flight;
+        // Profiler zones (`lg_profile`, feature `profile`; nothing in a default build)
+        // split this call into waiting and working.
+        let fence_zone = lg_profile::zone!("render: wait GPU fence");
         // SAFETY: the fence belongs to this device.
         unsafe {
             self.device
                 .device
                 .wait_for_fences(&[in_flight], true, u64::MAX)
         }?;
+        lg_profile::end(fence_zone);
         let acquire_start = Instant::now();
         self.wait_stats.fence += acquire_start - fence_start;
 
@@ -798,12 +822,17 @@ impl Renderer {
         // when its own turn comes. No GPU-wide stall needed.
         self.ensure_instance_capacity()?;
         // ...and to read the GPU times this slot measured last time.
-        if let Some(times) = self
+        if let Some((recorded_at, times)) = self
             .gpu_timer
             .as_mut()
             .and_then(|t| t.take(self.frame_index))
         {
             self.wait_stats.traced += 1;
+            self.last_gpu_frame = Some(lg_profile::GpuFrame {
+                seq: self.last_gpu_frame.as_ref().map_or(0, |f| f.seq + 1),
+                recorded_at,
+                passes: times.clone(),
+            });
             for (label, t) in times {
                 self.pass_times.add(label, t);
                 match label {
@@ -863,6 +892,7 @@ impl Renderer {
         //    the compositor releases an image (see `WaitStats`).
         // SAFETY: valid swapchain and an unsignalled semaphore (its last wait completed,
         // as proven by the fence above).
+        let acquire_zone = lg_profile::zone!("render: acquire image");
         let acquired = unsafe {
             swapchain.loader.acquire_next_image(
                 swapchain.swapchain,
@@ -872,6 +902,7 @@ impl Renderer {
             )
         };
         self.wait_stats.acquire += acquire_start.elapsed();
+        lg_profile::end(acquire_zone);
         let image_index = match acquired {
             Ok((index, suboptimal)) => {
                 // Suboptimal: still usable (and the semaphore *will* be signalled, so we
@@ -932,6 +963,7 @@ impl Renderer {
         unsafe { device.reset_fences(&[frame.in_flight]) }?;
 
         // 3. Record commands.
+        let record_zone = lg_profile::zone!("render: record commands");
         let cmd = frame.command_buffer;
         // SAFETY: the fence wait guarantees the GPU finished with this pool's buffer.
         unsafe {
@@ -1253,8 +1285,10 @@ impl Renderer {
         record_transition(device, cmd, swap_image, swap_state, ImageState::PRESENT);
         // SAFETY: `cmd` is in the recording state.
         unsafe { device.end_command_buffer(cmd) }?;
+        lg_profile::end(record_zone);
 
         // 4. Submit to the graphics queue.
+        let submit_zone = lg_profile::zone!("render: submit");
         let wait = [vk::SemaphoreSubmitInfo::default()
             .semaphore(frame.image_available)
             // Only the blit into the swapchain image must wait for it to be free. The TLAS
@@ -1273,6 +1307,7 @@ impl Renderer {
         // unsignalled.
         unsafe { device.queue_submit2(self.device.graphics_queue, &[submit], frame.in_flight) }
             .context("vkQueueSubmit2 failed")?;
+        lg_profile::end(submit_zone);
         // Submitted: this frame is now "the previous frame" of the next one.
         self.history.commit(frame_state, view_proj);
         self.motion.commit();
@@ -1288,6 +1323,7 @@ impl Renderer {
             .swapchains(&swapchains)
             .image_indices(&indices);
         let present_start = Instant::now();
+        let present_zone = lg_profile::zone!("render: present");
         // SAFETY: the image was acquired this frame and is transitioned to PRESENT_SRC_KHR
         // by the submitted command buffer.
         let presented = unsafe {
@@ -1296,6 +1332,7 @@ impl Renderer {
                 .queue_present(self.device.present_queue, &present)
         };
         self.wait_stats.present += present_start.elapsed();
+        lg_profile::end(present_zone);
         self.wait_stats.frames += 1;
         match presented {
             Ok(suboptimal) => self.needs_recreate |= suboptimal,

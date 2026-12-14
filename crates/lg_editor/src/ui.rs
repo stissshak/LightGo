@@ -129,6 +129,8 @@ pub struct EditorUi {
     pub show_colliders: bool,
     /// The Environment window (sky, ambient light, exposure) is open.
     pub show_environment: bool,
+    /// View > Performance: the perf panel (`perf_panel.rs`).
+    pub show_performance: bool,
     /// The fly camera jumped this frame (focus, reset): the renderer's denoiser must drop
     /// its history (`FrameParams::reset_history`). Cleared by `take_camera_cut`.
     camera_cut: bool,
@@ -162,6 +164,7 @@ impl Default for EditorUi {
             show_bottom: true,
             show_colliders: false,
             show_environment: false,
+            show_performance: false,
             camera_cut: false,
             environment_state: InspectorState::default(),
             asset: None,
@@ -536,6 +539,7 @@ impl EditorUi {
                     ui.checkbox(&mut self.show_inspector, "Inspector");
                     ui.checkbox(&mut self.show_bottom, "Console / Assets");
                     ui.checkbox(&mut self.show_colliders, "Show all colliders");
+                    ui.checkbox(&mut self.show_performance, "Performance");
                     ui.separator();
                     if ui
                         .add_enabled(
