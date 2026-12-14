@@ -21,6 +21,11 @@
 //! and effects inside [`NetSession`], [`CombatHud`] for the HUD, and [`AimBot`] for test
 //! bots. See `docs/learn/07-weapons-and-lag-compensation.md`.
 //!
+//! The game project API lives here too ([`project`]: [`Game`], [`GamePlugin`]): what a
+//! game built on the engine says about itself (level, folders, starting weapons, its own
+//! components), read by the rules above so server and clients agree. Games use it through
+//! the `lightgo` facade crate (`docs/learn/21-game-projects.md`).
+//!
 //! Dependency rule: this crate never depends on `lg_render`/`lg_platform` (the server is
 //! headless). `lg_engine` can't host the level conversion either, because it must not
 //! depend on `lg_assets`; this crate sits above both.
@@ -52,6 +57,7 @@ pub mod lagcomp;
 pub mod level;
 pub mod local;
 pub mod pickups;
+pub mod project;
 pub mod server;
 pub mod spawn;
 
@@ -73,6 +79,7 @@ pub use level::{
 };
 pub use local::LocalHost;
 pub use pickups::{PickupTaken, ServerPickups};
+pub use project::{Game, GamePlugin};
 pub use server::{GameServer, PlayerReport};
 pub use spawn::{respawn_point, spawn_point};
 
@@ -93,4 +100,12 @@ pub const MAX_PLAYERS: usize = 16;
 #[must_use]
 pub fn move_config() -> MoveConfig {
     MoveConfig::default()
+}
+
+/// The weapons players (re)spawn with: the installed game's ([`project::install`]),
+/// else the engine default (rifle only). Like [`move_config`], the server's `Combat` and
+/// every client's `ClientCombat` call this, so they agree by construction.
+#[must_use]
+pub fn loadout() -> lg_engine::combat::Loadout {
+    project::installed().map_or_else(Default::default, |g| g.loadout)
 }

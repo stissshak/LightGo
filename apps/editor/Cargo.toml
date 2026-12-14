@@ -1,29 +1,21 @@
 [package]
 name = "editor"
-description = "LightGo editor: a visual scene editor (egui) on the Command API, with live MCP editing."
+description = "LightGo editor launcher: the arena game's scenes (games/arena) in lg_editor."
 version.workspace = true
 edition.workspace = true
 # egui 0.35 needs Rust 1.92 (the rest of the workspace builds with 1.87).
 rust-version = "1.92"
 license.workspace = true
 
+# A thin launcher: all editor code lives in crates/lg_editor (a library, so game projects
+# can run it too). The source file is `launcher.rs`, not `src/main.rs`: see its docs.
+[[bin]]
+name = "editor"
+path = "launcher.rs"
+
 [dependencies]
-lg_core.workspace = true
-lg_platform = { workspace = true, features = ["egui"] }
-lg_render = { workspace = true, features = ["egui"] }
-lg_assets.workspace = true
-lg_ecs.workspace = true
-lg_engine.workspace = true
-lg_game.workspace = true
-lg_math.workspace = true
-lg_reflect.workspace = true
-lg_command.workspace = true
-lg_remote.workspace = true
-# Play-mode footsteps (opened on the first Play).
-lg_audio.workspace = true
-egui.workspace = true
-serde_json.workspace = true
-log.workspace = true
+lg_editor.workspace = true
+arena.workspace = true
 anyhow.workspace = true
 
 [lints]

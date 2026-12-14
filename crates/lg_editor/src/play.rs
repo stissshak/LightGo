@@ -168,6 +168,9 @@ impl PlaySession {
         // The App keeps the play world's own systems (level collision, volumes) running
         // on the same time; the player's real movement comes from the session below.
         self.app.update(dt);
+        // The game's presentation code (`GamePlugin::update`) on the play world, frozen
+        // while paused like everything else.
+        lg_game::project::update_plugins(self.app.world_mut(), dt.as_secs_f32());
         let now = self.host.advance(dt);
         let mapper = &mut self.mapper;
         self.session

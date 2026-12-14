@@ -1,28 +1,20 @@
 [package]
 name = "client"
-description = "LightGo game client."
+description = "LightGo game client launcher: the arena game (games/arena) in lg_client."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+# A thin launcher: all client code lives in crates/lg_client (a library, so game projects
+# can run it too). The source file is `launcher.rs`, not `src/main.rs`: see its docs.
+[[bin]]
+name = "client"
+path = "launcher.rs"
+
 [dependencies]
-lg_core.workspace = true
-lg_platform.workspace = true
-lg_render.workspace = true
-lg_assets.workspace = true
-lg_ecs.workspace = true
-lg_engine.workspace = true
-lg_game.workspace = true
-lg_net.workspace = true
-lg_math.workspace = true
-# Remote control (`--remote`): the level as editable entities, driven by lightgo-mcp.
-lg_command.workspace = true
-lg_remote.workspace = true
-# Sound effects (client only: the server never links audio).
-lg_audio.workspace = true
-serde_json.workspace = true
-log.workspace = true
+lg_client.workspace = true
+arena.workspace = true
 anyhow.workspace = true
 
 [lints]

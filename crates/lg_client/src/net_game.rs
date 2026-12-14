@@ -314,15 +314,28 @@ impl Session for NetGame {
 
     fn title(&self) -> String {
         if self.local.is_some() {
-            return "LightGo".to_owned();
+            return lg_game::project::name().to_owned();
         }
         match self.session.status() {
-            NetStatus::Connecting => format!("LightGo - connecting to {}...", self.server),
+            NetStatus::Connecting => format!(
+                "{} - connecting to {}...",
+                lg_game::project::name(),
+                self.server
+            ),
             NetStatus::Joining(id) | NetStatus::Playing(id) => {
-                format!("LightGo - connected to {} as player {}", self.server, id.0)
+                format!(
+                    "{} - connected to {} as player {}",
+                    lg_game::project::name(),
+                    self.server,
+                    id.0
+                )
             }
             NetStatus::Disconnected(why) => {
-                format!("LightGo - disconnected from {} ({why:?})", self.server)
+                format!(
+                    "{} - disconnected from {} ({why:?})",
+                    lg_game::project::name(),
+                    self.server
+                )
             }
         }
     }

@@ -24,6 +24,8 @@
 //! Not registered on purpose: `CurrentInput` (per-tick network input, overwritten every
 //! tick; editing it from a tool makes no sense).
 
+use std::sync::OnceLock;
+
 use lg_ecs::World;
 use lg_math::Transform;
 use lg_reflect::{ReflectWorldExt, TypeRegistry};
@@ -62,9 +64,31 @@ pub fn register_types(registry: &mut TypeRegistry) {
         .register_scene_resource::<Environment>();
 }
 
-/// Same, on the world's [`TypeRegistry`] resource (inserted if missing).
+/// The game's own reflected types ([`set_game_types`]), added after the engine's.
+static GAME_TYPES: OnceLock<fn(&mut TypeRegistry)> = OnceLock::new();
+
+/// Make [`register_world_types`] also register a game's components and resources, so
+/// they appear in the editor's inspector and Add Component menu, in MCP tools, and in
+/// scene files, everywhere a world is created. The game launcher calls this once at
+/// startup (`lg_game::project::install`); later calls are ignored (returns `false`).
+///
+/// Why a hook instead of an argument? Worlds are created in many places (the client's
+/// level world, the editor's edit and play worlds, tests); every one of them calls
+/// `register_world_types`. A process runs one game, so one function pointer set at
+/// startup reaches all of them without threading the game through each constructor.
+/// A plain `fn` pointer (not a closure) keeps it `'static` and `Sync` for free.
+pub fn set_game_types(register: fn(&mut TypeRegistry)) -> bool {
+    GAME_TYPES.set(register).is_ok()
+}
+
+/// The engine's types ([`register_types`]) plus the installed game's
+/// ([`set_game_types`]), on the world's [`TypeRegistry`] resource (inserted if missing).
 pub fn register_world_types(world: &mut World) {
-    register_types(world.registry_mut());
+    let registry = world.registry_mut();
+    register_types(registry);
+    if let Some(game_types) = GAME_TYPES.get() {
+        game_types(registry);
+    }
 }
 
 #[cfg(test)]

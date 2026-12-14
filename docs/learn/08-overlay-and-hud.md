@@ -14,7 +14,7 @@ Code map:
 | `crates/lg_render/src/overlay_pass.rs` | Graphics pipeline, atlas upload, sampler, vertex buffers, draw |
 | `shaders/overlay.vert`, `shaders/overlay.frag` | The two shaders |
 | `crates/lg_render/src/renderer.rs` | Where the pass sits in the frame (`ImageState`, `record_transition`) |
-| `apps/client/src/hud.rs` | The game's HUD built with the API (`HudState`, `build_overlay`) |
+| `crates/lg_client/src/hud.rs` | The game's HUD built with the API (`HudState`, `build_overlay`) |
 
 ## 1. Immediate-mode UI
 
@@ -212,7 +212,7 @@ not, the renderer falls back to the storage image (no overlay) and logs a warnin
 swapchain bytes are already 8-bit sRGB, so `screenshot::swapchain_to_rgba8` only swaps
 BGRA to RGBA and forces alpha to 255.
 
-## 8. The HUD (`apps/client/src/hud.rs`)
+## 8. The HUD (`crates/lg_client/src/hud.rs`)
 
 `HudState` is plain data (health, ammo, weapon, alive/respawn, hit marker age, kill feed,
 net status, FPS, F3 toggle); `build_overlay(&HudState, size)` turns it into an

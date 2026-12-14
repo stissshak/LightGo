@@ -159,6 +159,15 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # The game project facade's windowed launchers (`lightgo::run_client`/`run_editor`)
+      # sit behind the `client`/`editor` features, which no workspace package enables (a
+      # workspace build would otherwise link the renderer into the dedicated server, see
+      # crates/lightgo/Cargo.toml). Game projects enable them, so lint them here on their
+      # own. (The full "generate a project and build it" test is `#[ignore]`d: it
+      # compiles the engine a second time; see apps/lightgo-cli/tests/new_project.rs.)
+      - name: cargo clippy (lightgo facade with client + editor)
+        run: cargo clippy -p lightgo --features client,editor --locked -- -D warnings
+
       # The API docs must build without warnings (broken intra-doc links, bad code
       # blocks...). `RUSTDOCFLAGS` passes `-D warnings` to rustdoc only. Docs are the same
       # on every OS, so Linux alone is enough.

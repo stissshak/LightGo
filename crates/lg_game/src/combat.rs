@@ -175,7 +175,9 @@ impl Combat {
             dt: 1.0 / tick_hz.max(1) as f32,
             tick_hz: tick_hz.max(1),
             stats: CombatStats::default(),
-            loadout: Loadout::default(),
+            // The installed game's starting weapons (`crate::loadout`), the same value on
+            // the server and every client of this build.
+            loadout: crate::loadout(),
         }
     }
 

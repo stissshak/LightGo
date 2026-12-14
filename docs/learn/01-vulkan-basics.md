@@ -20,7 +20,7 @@ Code map:
 | `crates/lg_render/src/vulkan/swapchain.rs` | `Swapchain::new`: images we draw into and present |
 | `crates/lg_render/src/vulkan/frame.rs` | `Frame::new`: command pool/buffer, fence, semaphore per frame in flight |
 | `crates/lg_render/src/renderer.rs` | `Renderer::render_frame`, `record_clear`, `recreate_swapchain` |
-| `apps/client/src/main.rs` | main loop: fixed 64 Hz clock + one `render_frame` per frame |
+| `crates/lg_client/src/lib.rs` | main loop: fixed 64 Hz clock + one `render_frame` per frame |
 
 ## Why Vulkan feels so verbose
 
