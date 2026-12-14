@@ -271,6 +271,114 @@ lighting only; reflections are excluded from it (the specular history reuses the
 highlight, but its reflection follows at the speed of the specular history (a few frames
 for glossy surfaces).
 
+### Noise while moving (M7e)
+
+Symptom (owner report): client, Balanced preset, the pillars of the test level are clean
+with the camera standing still (after the fix above) but **grainy while strafing or
+walking**.
+
+**Measuring motion.** A grain metric over 30 frames needs a camera that does the same
+thing in every run, so the client got a debug hook: `LIGHTGO_CAMERA_PATH="strafe
+pos=-3.5,1.65,-1.5 yaw=45 speed=5 amp=1.5"` moves the camera as a pure function of the
+*rendered frame number* (`crates/lg_client/src/camera_path.rs`; kinds `still`, `strafe`,
+`walk`), and `LIGHTGO_CAPTURE=dir LIGHTGO_CAPTURE_FRAMES=128:30` saves those frames
+(without the HUD) and exits. With `LIGHTGO_CAPTURE_HOLD=48` the same run holds each
+captured pose for 48 frames first: a *converged reference* of exactly the poses the
+moving run saw. The moving frame minus its reference is what motion adds. It is split
+into a high-frequency part (the difference minus its 7x7 box blur: **grain**) and the
+low-frequency rest (**lag/bias**: the reflection is late or slightly displaced). Numbers
+are RMS in 8-bit levels over the pillar (pixels with a clearly blue color, eroded by
+3 px), strafing at 5 m/s past the pillar from 3.5 m.
+
+**Finding the cause** (one change at a time, test builds, strafe):
+
+| Change | RMSE | grain | lag |
+|--------|------|-------|-----|
+| before (M7d) | 3.02 | 1.23 | 2.73 |
+| reflections off (the floor of the metric: TAA, shadows) | 0.64 | 0.43 | 0.56 |
+| AA off (TAA averages half of it away) | 3.99 | 2.54 | 3.00 |
+| no short glossy history while sliding | 2.77 | **0.87** | 2.63 |
+| no neighborhood clamp | 2.93 | 1.22 | 2.63 |
+| surface motion only / virtual motion only | 3.27 / 3.24 | 1.28 / 1.32 | 2.98 / 2.90 |
+| wider spatial filter (radius 4) | 2.97 | 0.70 | 2.87 |
+
+So:
+
+1. **The history was cut short while moving** (the main cause). The pillar fix gave
+   glossy surfaces the short history (alpha 0.5, ~2 frames) whenever the reflection slid
+   2 px or more relative to the surface. Strafing at 5 m/s slides it ~5 px per frame,
+   so the pillar fell back to ~2 frames of history, and two frames of one ray per pixel
+   is the grain. But the pillar's reflection is *blurry*: its lobe (roughness 0.25,
+   ~12 degrees wide) smears the far wall over ~60-100 px on screen. Sliding 5 px over a
+   60 px blur changes almost nothing; a fixed 2 px threshold is only right for mirrors.
+2. **The hit distance of one ray is as noisy as its color.** It drives the virtual-motion
+   reprojection and the parallax. Inside a wide lobe neighboring rays hit the sky
+   (1000 m) or the wall (10 m) at random, so neighboring pixels got very different
+   parallaxes, history lengths and reprojection points: noise in the *history* itself.
+   That is why "virtual motion only" was worse than the roughness blend.
+3. **The spatial filter was too small** for how blurry the reflection really is (5x5
+   against a 60 px blur), and **one ray per pixel** is simply a lot of noise to start from.
+4. Not the cause: the neighborhood clamp (removing it changes little) and TAA (it halves
+   the grain; it cannot remove what the denoiser passes on).
+
+**The fix, in three parts.**
+
+*Reflection blur width* (`reflection_blur_px`, `denoise_common.glsl`, CPU copy + tests in
+`denoise/math.rs`). Everything below is sized by one number: how wide (in pixels) the
+lobe blurs the reflection on screen. 75% of a GGX lobe's energy lies within
+`2 atan(sqrt(3) alpha)` of the mirror direction (alpha = roughness^2); the reflected
+point is seen through the mirror at its virtual position `hit_distance` behind the
+surface, so from the camera the blur covers `angle * hit / (distance + hit)` radians.
+Contact reflections (short hit) are sharp, far ones (sky) blurry: the same reasoning
+NVIDIA's ReBLUR uses to size its filters.
+
+*Neighbor ray reuse with a ratio estimator* (new pass `denoise_reflect.comp`, between
+the trace and the temporal pass; Stachowiak 2015 / Frostbite SSSR). Each pixel keeps
+its reflection ray apart (`refl_sample`: radiance; `refl_weight`: the split-sum weight it
+got, its direction octahedral-encoded in the two alphas; the length is
+`lit_specular.a`). The resolve pass then estimates every pixel's reflection from its own
+ray plus K neighbors' rays (K = `reflection_reuse`, default 8) taken from a Vogel
+(golden-angle) disk of radius half the blur width (at most 16 px), rotated per pixel and
+per frame. A neighbor's ray was drawn from *its* lobe, so it gets the weight
+
+    w = f_p(v_p, l) (n_p . l) / pdf_q(l_q)
+
+`l` = from *our* surface point to the neighbor's hit point, `f_p` = our GGX BRDF (D times
+the Smith visibility; Fresnel left out, it cancels), `pdf_q` = the density with which
+the neighbor's VNDF sampling picked its direction (`G1(v) D(h) / (4 n.v)`, recomputed
+from the neighbor's G-buffer). The estimate is the *ratio* `sum(w L) / sum(w)` (Heitz et
+al. 2018): dividing by the weights, not the count, cancels everything both share and
+keeps the result inside the samples' range. For our own ray w = G2/G1 (~1); a neighbor
+whose hit lies outside our lobe gets ~0, so a sharp reflection stays sharp. Neighbors on
+another surface (normal, plane distance, roughness) are skipped; a weight is capped at 4
+(a direction in the tail of the neighbor's lobe has a tiny pdf). The test
+`ratio_estimator_resolves_our_lobe_from_a_neighbors_rays` draws rays from a *tilted*
+neighbor's lobe and checks that, re-weighted, they estimate our lobe's average (a plain
+average of them does not). The same weights average the hit distance, as the fraction
+`t / (d + t)` (so one sky hit cannot swamp a wall at 5 m), which the temporal pass then
+uses for virtual motion and parallax instead of one ray's noisy hit distance.
+
+*History and filter sized by the blur.* The temporal pass applies the short glossy
+history in proportion to `parallax / max(2 px, 0.5 x blur width)` instead of
+`parallax / 2 px` (`specular_parallax_threshold`): a mirror still drops its history the
+moment it slides, the pillar keeps it. The neighborhood clamp keeps using the *raw*
+one-ray specular: the resolved values are smooth in space (neighbors share rays) yet
+still change from frame to frame, so a box built from them is too tight, clamps a good
+history and lets noise through (tried: the still-camera grain doubled, 0.47 -> 0.88).
+The composite's spatial filter takes 12 taps of a Vogel disk (rotated per pixel only: a
+per-frame rotation would flicker on screen, this result is not accumulated) of radius
+0.15 x the blur width with a long history, up to 0.35 x with a 1-frame history (the
+temporal pass writes the effective specular history, 1/alpha, into `lit_diffuse.a`),
+capped at 8 px (`specular_filter_radius`): mirrors and contact reflections are not
+blurred at all, a mid-rough metal reflecting the far wall gets the full 8 px.
+
+New debug view **Reflection history** (`LIGHTGO_DEBUG_VIEW=reflection_history`, editor
+View menu, `debug_view: "ReflectionHistory"`): how many frames the specular history
+averages, red = 1, green = 1/temporal_alpha (10 frames by default).
+HISTORY_VIEW_PLACEHOLDER
+
+RESULTS_PLACEHOLDER
+
 ## 7. Cost
 
 Measured on the RTX 4060 Laptop, 1920x1080 at native render scale (TAA), spawn view,
