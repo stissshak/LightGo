@@ -825,7 +825,7 @@ impl Renderer {
         // ...and the GI parameters (decided now: which probes, reset or not).
         let gi_frame = self.gi.frame(
             self.denoise_settings.debug_view == crate::DebugView::GiIrradiance,
-            self.gi_resources.layout.per_row,
+            self.gi_resources.layout,
         );
         self.gi_resources.params[self.frame_index].write(0, &[gi_frame.params])?;
         // Same moment for the overlay: this slot's vertex buffer is no longer read by the

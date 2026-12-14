@@ -214,10 +214,12 @@ vec3 hemisphere_ambient(vec3 n) {
 // vector toward whoever looks at `p`. `scale`: multiplies the GI part (the volume's
 // intensity on screen; 1 inside the bounce chain, see gi_trace.comp). Returns the GI
 // weight (0 = fallback only), so callers can blend their own fallback for `along_dir2`.
-float indirect_light(vec3 p, vec3 g, vec3 v, vec3 n, vec3 dir2, float scale,
+// `mode`: which lookup (GI_LOOKUP_*, gi_sample.glsl); `along_dir2` is only filled with
+// GI_LOOKUP_DIR2.
+float indirect_light(vec3 p, vec3 g, vec3 v, vec3 n, vec3 dir2, uint mode, float scale,
                      out vec3 diffuse, out vec3 along_dir2) {
     vec3 irr_n, irr_2;
-    float w = gi_lookup(p, g, v, n, dir2, irr_n, irr_2);
+    float w = gi_lookup(p, g, v, n, dir2, mode, irr_n, irr_2);
     diffuse = mix(hemisphere_ambient(n), irr_n * scale, w);
     along_dir2 = irr_2 * scale;
     return w;
@@ -949,7 +951,7 @@ vec3 trace_reflection(vec3 origin, vec3 rdir, float cone_width, float cone_sprea
     // a reflection indoors would leak blue): GI probes where the volume covers the hit
     // (no sky indoors at all), else the hemisphere ambient.
     vec3 indirect, unused;
-    indirect_light(hit, g, v, s.n, s.n, gi_params.w, indirect, unused);
+    indirect_light(hit, g, v, s.n, s.n, GI_LOOKUP_CHEAP, gi_params.w, indirect, unused);
     vec3 ambient = indirect * (albedo * (1.0 - spec_weight) + spec_weight);
     return diffuse * albedo + specular + ambient + emissive;
 }
@@ -1193,19 +1195,23 @@ void main() {
         float n_dot_v = max(dot(s.n, v), 1e-4);
         vec3 f0 = mix(vec3(DIELECTRIC_F0), s.base_color, s.metallic);
         vec3 spec_weight = env_brdf_approx(f0, s.roughness, n_dot_v);
-        vec3 r = reflect(dir, s.n);
-        vec3 env = mix(sky_background(r) * env_horizon.w, hemisphere_ambient(r), s.roughness);
-        vec3 indirect, gi_along_r;
-        float gi_weight = indirect_light(hit, g, v, s.n, r, gi_params.w, indirect, gi_along_r);
-        env = mix(env, gi_along_r, gi_weight);
-        vec3 diffuse_ambient = indirect * s.base_color * (1.0 - s.metallic)
-                             * (1.0 - spec_weight);
-
         // Ray traced reflection (docs/learn/19) for smooth surfaces, blended with the sky
         // approximation near the cutoff. The traced part is *noisy* (one ray per pixel),
         // so it goes into lit_specular, which the denoiser accumulates over frames; the
         // noise-free sky part stays in lit_base.
         float blend = reflection_blend(s.roughness, pc.reflection_cutoff);
+        vec3 r = reflect(dir, s.n);
+        vec3 env = mix(sky_background(r) * env_horizon.w, hemisphere_ambient(r), s.roughness);
+        vec3 indirect, gi_along_r;
+        // The GI along r is only needed where the approximation is used (blend < 1).
+        float gi_weight = indirect_light(hit, g, v, s.n, r,
+                                         blend < 1.0 ? GI_LOOKUP_DIR2 : GI_LOOKUP_DIFFUSE,
+                                         gi_params.w,
+                                         indirect, gi_along_r);
+        env = mix(env, gi_along_r, gi_weight);
+        vec3 diffuse_ambient = indirect * s.base_color * (1.0 - s.metallic)
+                             * (1.0 - spec_weight);
+
         vec3 reflection = vec3(0.0);
         // 0 = "no traced reflection here": the denoiser then uses the surface's motion.
         float reflection_distance = 0.0;

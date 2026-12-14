@@ -13,7 +13,7 @@
 //   image (the update pass writes it). RGBA16F. One tile of (8 + 2) x (8 + 2) texels per
 //   probe: an octahedral map of the light arriving from every direction, plus a 1-texel
 //   border copied from the opposite edge so bilinear filtering wraps correctly;
-// - binding 8/12: the distance atlas, (16 + 2)^2 texels per probe, RG16F: mean distance
+// - binding 8/12: the distance atlas, (8 + 2)^2 texels per probe, RG16F: mean distance
 //   to the nearest surface and mean squared distance, per direction (Chebyshev test);
 // - binding 9: per-probe data, vec4(relocation offset xyz, state w);
 // - binding 10: this frame's ray results, vec4(radiance rgb, hit distance a) per ray.
@@ -23,7 +23,14 @@
 
 // Interior texels per side of a probe's tile (CPU copy: gi/math.rs).
 const uint GI_IRRADIANCE_TEXELS = 8u;
-const uint GI_DISTANCE_TEXELS = 16u;
+// The DDGI paper uses 16 x 16 for distances. Measured here (RTX 4060 Laptop, 1080p,
+// gi_demo): 16 x 16 cost ~0.55 ms more in the shading pass (each pixel reads 8 distance
+// tiles in directions that vary per pixel: a 4x bigger footprint misses the texture cache
+// far more) and 0.08 ms more in the update, with no visible difference in the test scenes
+// at 1 to 2 m probe spacing. docs/learn/20, "Cost".
+const uint GI_DISTANCE_TEXELS = 8u;
+// Exponent of the distance update's cosine lobe (see gi_update.glsl).
+const float GI_DISTANCE_SHARPNESS = 12.0;
 
 // Probe states (probe data .w; CPU copy: gi/math.rs `ProbeState`).
 const float GI_PROBE_FRESH = 0.0;     // never updated since the last reset: not used yet
@@ -43,7 +50,7 @@ layout(set = 0, binding = 6, std140) uniform GiParams {
     vec4 gi_params2;     // x: debug view (1 = irradiance only), y: probe sphere radius
                          // (0 = hidden), z: relocate probes (1/0), w: edge fade (meters)
     vec4 gi_rotation[3]; // this frame's random rotation of the ray directions (columns)
-    uvec4 gi_atlas;      // x: probes per atlas row
+    uvec4 gi_atlas;      // x: probes per atlas row, y: rows (atlas sizes without textureSize)
 };
 
 layout(set = 0, binding = 7) uniform texture2D gi_irradiance_tex;

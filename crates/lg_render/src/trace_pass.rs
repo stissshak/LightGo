@@ -169,7 +169,7 @@ pub enum GiPass {
     Trace,
     /// `gi_update_irradiance.comp`: one 8 x 8 group per probe.
     UpdateIrradiance,
-    /// `gi_update_distance.comp`: one 16 x 16 group per probe.
+    /// `gi_update_distance.comp`: one 8 x 8 group per probe.
     UpdateDistance,
     /// `gi_probe_state.comp`: one invocation per probe (64 per group).
     ProbeState,

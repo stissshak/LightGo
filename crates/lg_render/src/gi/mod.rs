@@ -8,7 +8,7 @@
 //!   gi_trace.comp           rays from this frame's batch of probes -> ray buffer
 //!                           (hits shaded with direct light + last frame's probes)
 //!   gi_update_irradiance    rays -> irradiance atlas (8x8 octahedral texels + border)
-//!   gi_update_distance      rays -> distance atlas (16x16: mean, mean^2 + border)
+//!   gi_update_distance      rays -> distance atlas (8x8: mean, mean^2 + border)
 //!   gi_probe_state.comp     backface counts -> relocation offset + active/inactive
 //! then scene_shading.glsl   8 probes per pixel (gi_sample.glsl) instead of the flat
 //!                           ambient; rough reflections and reflection hits too

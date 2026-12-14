@@ -7,8 +7,9 @@ use lg_math::{Mat3, Quat, Vec2, Vec3};
 
 /// Interior texels per side of a probe's irradiance tile (`GI_IRRADIANCE_TEXELS`).
 pub const IRRADIANCE_TEXELS: u32 = 8;
-/// Interior texels per side of a probe's distance tile (`GI_DISTANCE_TEXELS`).
-pub const DISTANCE_TEXELS: u32 = 16;
+/// Interior texels per side of a probe's distance tile (`GI_DISTANCE_TEXELS`; 8, not
+/// the paper's 16: measured cheaper with no visible loss, see gi_common.glsl).
+pub const DISTANCE_TEXELS: u32 = 8;
 /// Most rays a probe traces per frame (`GI_MAX_RAYS` in gi_update.glsl: shared memory).
 pub const MAX_RAYS_PER_PROBE: u32 = 256;
 /// Fewest rays per probe (below that a frame's estimate is too noisy to blend).
@@ -316,14 +317,15 @@ mod tests {
         assert_eq!(l.per_row, 91);
         assert!(l.per_row * l.rows >= 8192);
         assert_eq!(l.irradiance, (91 * 10, 91 * 10));
-        assert_eq!(l.distance, (91 * 18, 91 * 18));
+        assert_eq!(l.distance, (91 * 10, 91 * 10));
         assert_eq!(atlas_layout(1).per_row, 1);
         assert_eq!(tile_origin(0, 8, 91), (0, 0));
         assert_eq!(tile_origin(92, 8, 91), (10, 10));
-        assert_eq!(tile_origin(92, 16, 91), (18, 18));
+        assert_eq!(tile_origin(92, 16, 91), (18, 18)); // any tile size
         // The last probe's tile fits.
-        let (x, y) = tile_origin(8191, 16, l.per_row);
-        assert!(x + 18 <= l.distance.0 && y + 18 <= l.distance.1);
+        let (x, y) = tile_origin(8191, DISTANCE_TEXELS, l.per_row);
+        let tile = DISTANCE_TEXELS + 2;
+        assert!(x + tile <= l.distance.0 && y + tile <= l.distance.1);
     }
 
     #[test]

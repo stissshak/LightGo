@@ -3,15 +3,18 @@
 // define GI_DISTANCE (or not) before including it.
 //
 // One workgroup per probe of the batch, one invocation per *interior texel* of its tile
-// (8 x 8 irradiance, 16 x 16 distance). Every texel stands for a direction (octahedral
+// (8 x 8 each; the paper's distance maps are 16 x 16, see GI_DISTANCE_TEXELS). Every texel stands for a direction (octahedral
 // decode of its center) and averages all of the probe's rays, weighted by how close each
 // ray's direction is to it:
 // - irradiance: weight max(0, cos): the cosine-weighted mean of the incoming radiance
 //   over the hemisphere around the texel's direction = irradiance / pi ("what a white
 //   wall facing that way would reflect"). Backface rays are skipped (no light there).
-// - distance: weight max(0, cos)^50 (a narrow lobe: distances must stay sharp around
-//   edges, or the visibility test would blur walls away): mean hit distance and mean
-//   squared distance, clamped to the probe's useful range.
+// - distance: weight max(0, cos)^GI_DISTANCE_SHARPNESS (a narrow lobe: distances must
+//   stay sharp around edges, or the visibility test would blur walls away): mean hit
+//   distance and mean squared distance, clamped to the probe's useful range. The paper
+//   uses 16 x 16 texels with exponent 50 (lobe half-width ~10 degrees); our 8 x 8 texels
+//   are ~2x farther apart, so the lobe is ~2x wider (exponent 12, ~20 degrees), or a
+//   texel between rays would get almost no weight (noise).
 //
 // Then the temporal blend: new = lerp(this frame, last value, hysteresis). Each frame
 // adds only a few percent of new information: with 128 rays a single frame's estimate is
@@ -28,7 +31,7 @@
 #include "gi_common.glsl"
 
 #ifdef GI_DISTANCE
-#define GI_TEXELS 16u
+#define GI_TEXELS 8u
 #else
 #define GI_TEXELS 8u
 #endif
@@ -69,7 +72,7 @@ void main() {
     for (uint r = 0u; r < rays; ++r) {
         float c = max(dot(texel_dir, s_dir[r]), 0.0);
 #ifdef GI_DISTANCE
-        float w = pow(c, 50.0);
+        float w = pow(c, GI_DISTANCE_SHARPNESS);
         float d = min(abs(s_ray[r].a), max_distance);
         sum += vec4(d * w, d * d * w, 0.0, w);
 #else

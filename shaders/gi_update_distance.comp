@@ -1,4 +1,4 @@
-// DDGI pass 2b: blend the probe rays into the distance atlas (16 x 16 texels per probe:
+// DDGI pass 2b: blend the probe rays into the distance atlas (8 x 8 texels per probe:
 // mean distance and mean squared distance, for the Chebyshev visibility test; plus its
 // border). The code is shared with the irradiance update: see gi_update.glsl.
 #version 460

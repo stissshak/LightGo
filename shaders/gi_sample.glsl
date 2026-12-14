@@ -15,14 +15,19 @@ vec2 gi_atlas_uv(uint i, vec3 dir, uint interior, vec2 atlas_size) {
     return texel / atlas_size;
 }
 
+// The atlas sizes in texels, from the layout (cheaper than a textureSize query per fetch).
+vec2 gi_atlas_size(uint interior) {
+    return vec2(gi_atlas.xy * (interior + 2u));
+}
+
 vec3 gi_probe_irradiance(uint i, vec3 dir) {
-    vec2 size = vec2(textureSize(sampler2D(gi_irradiance_tex, u_sampler), 0));
+    vec2 size = gi_atlas_size(GI_IRRADIANCE_TEXELS);
     return textureLod(sampler2D(gi_irradiance_tex, u_sampler),
                       gi_atlas_uv(i, dir, GI_IRRADIANCE_TEXELS, size), 0.0).rgb;
 }
 
 vec2 gi_probe_distance(uint i, vec3 dir) {
-    vec2 size = vec2(textureSize(sampler2D(gi_distance_tex, u_sampler), 0));
+    vec2 size = gi_atlas_size(GI_DISTANCE_TEXELS);
     return textureLod(sampler2D(gi_distance_tex, u_sampler),
                       gi_atlas_uv(i, dir, GI_DISTANCE_TEXELS, size), 0.0).rg;
 }
@@ -62,12 +67,23 @@ float gi_edge_weight(vec3 p) {
 // vector toward the viewer (camera, or the probe whose ray hit `p`), `n`: shading normal
 // (looked up: the light arriving around n). `dir2`: a second lookup direction sharing all
 // the weights (the reflection direction for rough specular, docs/learn/20), result in
-// `irr_dir2`.
+// `irr_dir2`. `mode` (texture fetches per probe are what the lookup costs, see
+// docs/learn/20 "Cost"):
+//   GI_LOOKUP_DIFFUSE  irradiance around n with the visibility test (2 fetches);
+//   GI_LOOKUP_DIR2     ...plus irradiance along dir2 (3 fetches);
+//   GI_LOOKUP_CHEAP    irradiance around n, *no* visibility test (1 fetch): for surfaces
+//                      seen in reflections, where a little leaking is hard to notice
+//                      (blurred, small, behind a Fresnel weight) but the cost is paid for
+//                      every reflection ray.
+const uint GI_LOOKUP_DIFFUSE = 0u;
+const uint GI_LOOKUP_DIR2 = 1u;
+const uint GI_LOOKUP_CHEAP = 2u;
 //
 // Returns "radiance-like" irradiance E / pi: what a white Lambertian surface reflects
 // (multiply by the albedo; same units as hemisphere_ambient). The return value is the
 // volume weight: 0 = no GI here (off, outside, or no usable probe), use the fallback.
-float gi_lookup(vec3 p, vec3 g, vec3 v, vec3 n, vec3 dir2, out vec3 irr_n, out vec3 irr_dir2) {
+float gi_lookup(vec3 p, vec3 g, vec3 v, vec3 n, vec3 dir2, uint mode, out vec3 irr_n,
+                out vec3 irr_dir2) {
     irr_n = vec3(0.0);
     irr_dir2 = vec3(0.0);
     if (!gi_enabled()) {
@@ -112,10 +128,12 @@ float gi_lookup(vec3 p, vec3 g, vec3 v, vec3 n, vec3 dir2, out vec3 irr_n, out v
         // Visibility: does the probe see the (biased) point?
         vec3 probe_to_point = biased - probe;
         float dist = length(probe_to_point);
-        vec2 moments = gi_probe_distance(i, probe_to_point / max(dist, 1e-4));
-        // Never quite 0: if every probe is "occluded" (e.g. a point inside a closed
-        // crate), the normalization below still yields a sensible average.
-        weight *= max(gi_chebyshev(moments, dist), 0.05);
+        if (mode != GI_LOOKUP_CHEAP) {
+            vec2 moments = gi_probe_distance(i, probe_to_point / max(dist, 1e-4));
+            // Never quite 0: if every probe is "occluded" (e.g. a point inside a closed
+            // crate), the normalization below still yields a sensible average.
+            weight *= max(gi_chebyshev(moments, dist), 0.05);
+        }
 
         // Crush tiny weights (DDGI): a probe that barely counts should not count at all,
         // otherwise its light can still bleed in after the normalization below.
@@ -126,7 +144,9 @@ float gi_lookup(vec3 p, vec3 g, vec3 v, vec3 n, vec3 dir2, out vec3 irr_n, out v
         weight *= trilinear;
 
         sum_n += weight * gi_probe_irradiance(i, n);
-        sum_2 += weight * gi_probe_irradiance(i, dir2);
+        if (mode == GI_LOOKUP_DIR2) {
+            sum_2 += weight * gi_probe_irradiance(i, dir2);
+        }
         sum_w += weight;
     }
     if (sum_w <= 1e-6) {

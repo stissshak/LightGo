@@ -72,7 +72,7 @@ void main() {
     // volume's `intensity` is an artistic multiplier on screen, not in the bounce chain
     // (above 1 the bounces could gain energy and diverge).
     vec3 indirect, unused;
-    indirect_light(hit, g, v, s.n, s.n, 1.0, indirect, unused);
+    indirect_light(hit, g, v, s.n, s.n, GI_LOOKUP_DIFFUSE, 1.0, indirect, unused);
     vec3 radiance = (diffuse + indirect) * albedo + emissive;
     gi_rays[out_index] = vec4(radiance, h.t);
 }

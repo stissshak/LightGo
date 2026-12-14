@@ -8,7 +8,7 @@
 //! the same layout means one set per frame binds everything. The probe resources are
 //! bindings 6-12 of set 0 (`gi_common.glsl`).
 //!
-//! **Sizes.** The atlases are allocated once for [`MAX_PROBES`] probes (about 17 MB for
+//! **Sizes.** The atlases are allocated once for [`MAX_PROBES`] probes (about 10 MB for
 //! both), so changing the volume never reallocates them or rewrites descriptor sets: a
 //! new grid only clears them. The ray buffer holds one frame's [`math::RAY_BUDGET`] rays.
 //!
@@ -50,7 +50,7 @@ pub struct GpuGiParams {
     pub params2: [f32; 4],
     /// Columns of this frame's random ray rotation (w unused).
     pub rotation: [[f32; 4]; 3],
-    /// x: probes per atlas row.
+    /// x: probes per atlas row, y: rows of probes (the atlas sizes follow).
     pub atlas: [u32; 4],
 }
 
@@ -264,11 +264,11 @@ impl GiState {
 
     /// Decide this frame: parameters, batch, reset. `debug_irradiance`: the "GI
     /// irradiance" debug view is on.
-    pub fn frame(&mut self, debug_irradiance: bool, per_row: u32) -> GiFrame {
+    pub fn frame(&mut self, debug_irradiance: bool, layout: AtlasLayout) -> GiFrame {
         let s = self.settings;
         let mut params = GpuGiParams {
             params2: [f32::from(u8::from(debug_irradiance)), 0.0, 0.0, 1.0],
-            atlas: [per_row, 0, 0, 0],
+            atlas: [layout.per_row, layout.rows, 0, 0],
             ..GpuGiParams::default()
         };
         let v = s.volume;
@@ -350,11 +350,23 @@ mod tests {
         assert_eq!(std::mem::offset_of!(GpuGiParams, atlas), 144);
     }
 
+    const LAYOUT: AtlasLayout = AtlasLayout {
+        per_row: 91,
+        rows: 91,
+        irradiance: (910, 910),
+        distance: (910, 910),
+    };
+
+    #[test]
+    fn layout_constant_matches() {
+        assert_eq!(LAYOUT, math::atlas_layout(MAX_PROBES));
+    }
+
     #[test]
     fn state_resets_on_new_grids_and_rotates_batches() {
         let mut state = GiState::default();
         // Off: lookups off, no passes.
-        let f = state.frame(false, 91);
+        let f = state.frame(false, LAYOUT);
         assert_eq!((f.params.origin[3], f.batch, f.reset), (0.0, None, false));
         let volume = GiVolumeDesc {
             counts: [40, 8, 30], // 9600 > MAX_PROBES: unusable
@@ -365,7 +377,7 @@ mod tests {
             volume,
             ..GiSettings::default()
         });
-        assert_eq!(state.frame(false, 91).batch, None);
+        assert_eq!(state.frame(false, LAYOUT).batch, None);
         // 4096 probes x 128 rays = 2 frames for a full update.
         let volume = GiVolumeDesc {
             counts: [32, 4, 32],
@@ -377,7 +389,7 @@ mod tests {
             rays_per_probe: 256,
             show_probes: true,
         });
-        let f = state.frame(true, 91);
+        let f = state.frame(true, LAYOUT);
         assert!(f.reset);
         assert_eq!(f.batch, Some((0, 2048, 128)));
         assert_eq!(f.params.origin[3], 1.0);
@@ -385,11 +397,11 @@ mod tests {
         assert_eq!(f.params.params2[0], 1.0, "debug view");
         assert!(f.params.params2[1] > 0.0, "probe spheres");
         assert_eq!(f.params.params2[2], 1.0, "relocating after a reset");
-        let f2 = state.frame(false, 91);
+        let f2 = state.frame(false, LAYOUT);
         assert!(!f2.reset);
         assert_eq!(f2.batch, Some((2048, 2048, 128)));
         assert_ne!(f.params.rotation, f2.params.rotation);
-        assert_eq!(state.frame(false, 91).batch, Some((0, 2048, 128)));
+        assert_eq!(state.frame(false, LAYOUT).batch, Some((0, 2048, 128)));
         // Tuning keeps the probes; moving the grid resets them.
         state.set(&GiSettings {
             enabled: true,
@@ -399,13 +411,13 @@ mod tests {
             },
             ..GiSettings::default()
         });
-        assert!(!state.frame(false, 91).reset);
+        assert!(!state.frame(false, LAYOUT).reset);
         state.invalidate();
-        assert!(state.frame(false, 91).reset);
+        assert!(state.frame(false, LAYOUT).reset);
         // Relocation stops after enough updates per probe.
         for _ in 0..(2 * math::RELOCATION_UPDATES) {
-            state.frame(false, 91);
+            state.frame(false, LAYOUT);
         }
-        assert_eq!(state.frame(false, 91).params.params2[2], 0.0);
+        assert_eq!(state.frame(false, LAYOUT).params.params2[2], 0.0);
     }
 }
