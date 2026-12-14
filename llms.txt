@@ -35,3 +35,4 @@ Two audiences: an LLM operating a world through the MCP tools should read the MC
 - [Anti-aliasing and upscaling](docs/learn/15-anti-aliasing-and-upscaling.md): FXAA, SMAA, TAA/TAAU (Halton jitter, variance clipping in YCoCg), render scale, CAS, where DLSS/FSR plug in
 - [Audio](docs/learn/17-audio.md): the audio thread and callback, mixing, decibels, distance attenuation and constant-power panning, latency, why audio stays out of the deterministic simulation
 - [Overlay and HUD](docs/learn/08-overlay-and-hud.md): the rasterized overlay
+- [Roadmap](docs/ROADMAP.md): agreed plan, optimization track, reflections research
