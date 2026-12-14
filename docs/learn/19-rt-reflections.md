@@ -216,7 +216,7 @@ already ran before):
 | lights_demo | 1.94 | 2.51 | +0.57 |
 | pbr_demo (with the sample models) | 1.42 | 2.41 | +0.99 |
 
-At the Balanced preset's render scale 0.83 (1594x896): default +0.17 ms (0.49 -> 0.66),
+At render scale 0.83 (1594x896): default +0.17 ms (0.49 -> 0.66),
 pbr_demo +0.69 ms (0.85 -> 1.54). Within the 1.5 ms budget; pbr_demo is the worst case
 (dozens of smooth spheres and the glossy floor all in view).
 
