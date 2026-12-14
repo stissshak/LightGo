@@ -7,8 +7,17 @@
 //! - [`MenuValues`] is the data the settings page edits (a copy of the graphics options,
 //!   volumes, mouse/FOV, the F3 perf overlay mode). The menu changes the copy; the client applies it
 //!   (renderer, audio, session) and saves it, so this file never touches the world.
-//! - [`layout`] places the panel and rows in screen pixels. Drawing ([`Menu::draw`]) and
-//!   mouse hit-testing ([`Menu::row_at`]) both use it, so what you see is what you click.
+//! - [`layout`] places the panel, the rows and each value's `<` / `>` arrows and slider
+//!   track in screen pixels. Drawing ([`Menu::draw`]) and mouse hit-testing
+//!   ([`Menu::hit_at`]) both read the same [`MenuLayout`]: there is exactly one copy of
+//!   every rectangle, so what you see is what you click, at every UI scale.
+//!
+//! Mouse and keyboard share one selection (the highlighted row): moving the mouse over a
+//! row selects it, the arrow keys move it from there. A *click* is press + release over the
+//! same thing (like any desktop button: press, slide off, release = cancelled); the `<` /
+//! `>` arrows act on press; a slider's track is dragged while the button is held; the wheel
+//! over a value row steps it. See `docs/learn/08-overlay-and-hud.md`, "The pause menu and
+//! the mouse".
 //!
 //! Immediate mode like the HUD (`hud.rs`, `docs/learn/08-overlay-and-hud.md`): the menu
 //! is drawn from scratch every frame into the same `Overlay`, on top of the HUD.
@@ -91,6 +100,58 @@ impl SettingRow {
             Self::Back => "Back",
         }
     }
+
+    /// The number range of a *slider* row (drawn with a track you can drag), `None` for
+    /// lists (preset, AA, render scale steps, perf overlay mode) and Back. One table for
+    /// the keyboard steps, the wheel and dragging.
+    #[must_use]
+    pub fn slider(self) -> Option<Slider> {
+        let s = |lo, hi, step| Some(Slider { lo, hi, step });
+        match self {
+            Self::Sharpen => s(0.0, 1.0, 0.1),
+            Self::MasterVolume | Self::SfxVolume => s(0.0, 1.0, 0.1),
+            Self::Sensitivity => s(Input::SENSITIVITY_MIN, Input::SENSITIVITY_MAX, 0.002),
+            Self::Fov => s(Input::FOV_MIN, Input::FOV_MAX, 5.0),
+            Self::Preset | Self::Aa | Self::RenderScale | Self::ShowFps | Self::Back => None,
+        }
+    }
+
+    /// Does this row have a value (arrows, wheel)? Everything except Back.
+    #[must_use]
+    pub fn has_value(self) -> bool {
+        self != Self::Back
+    }
+}
+
+/// A number setting's range: `lo..=hi`, changed in whole `step`s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Slider {
+    pub lo: f32,
+    pub hi: f32,
+    pub step: f32,
+}
+
+impl Slider {
+    /// The value at fraction `t` (0 = left end of the track, 1 = right end), snapped to
+    /// whole steps. The ends are exact, so dragging fully left always reaches `lo` even
+    /// when `lo` is not a multiple of `step`.
+    #[must_use]
+    pub fn at(self, t: f32) -> f32 {
+        if t <= 0.0 {
+            return self.lo;
+        }
+        if t >= 1.0 {
+            return self.hi;
+        }
+        let v = self.lo + t * (self.hi - self.lo);
+        ((v / self.step).round() * self.step).clamp(self.lo, self.hi)
+    }
+
+    /// Where `v` sits on the track, 0..=1 (the filled part of the bar).
+    #[must_use]
+    pub fn fraction(self, v: f32) -> f32 {
+        ((v - self.lo) / (self.hi - self.lo)).clamp(0.0, 1.0)
+    }
 }
 
 /// Everything the settings page edits.
@@ -128,12 +189,54 @@ impl MenuValues {
         }
     }
 
+    /// The number behind a slider row (see [`SettingRow::slider`]).
+    fn number_mut(&mut self, row: SettingRow) -> Option<&mut f32> {
+        match row {
+            SettingRow::Sharpen => Some(&mut self.render.sharpen),
+            SettingRow::MasterVolume => Some(&mut self.volumes.master),
+            SettingRow::SfxVolume => Some(&mut self.volumes.sfx),
+            SettingRow::Sensitivity => Some(&mut self.input.sensitivity_deg),
+            SettingRow::Fov => Some(&mut self.input.fov_deg),
+            _ => None,
+        }
+    }
+
+    /// A slider row's position on its track, 0..=1 (`None` for other rows).
+    #[must_use]
+    pub fn fraction(&self, row: SettingRow) -> Option<f32> {
+        let v = match row {
+            SettingRow::Sharpen => self.render.sharpen,
+            SettingRow::MasterVolume => self.volumes.master,
+            SettingRow::SfxVolume => self.volumes.sfx,
+            SettingRow::Sensitivity => self.input.sensitivity_deg,
+            SettingRow::Fov => self.input.fov_deg,
+            _ => return None,
+        };
+        Some(row.slider()?.fraction(v))
+    }
+
+    /// Set a slider row from a track position `t` (0..=1, mouse drag). Returns whether
+    /// anything changed; does nothing for rows that are not sliders.
+    pub fn set_fraction(&mut self, row: SettingRow, t: f32) -> bool {
+        let (Some(slider), Some(v)) = (row.slider(), self.number_mut(row)) else {
+            return false;
+        };
+        let new = slider.at(t);
+        let changed = new != *v;
+        *v = new;
+        changed
+    }
+
     /// Change `row` one step: `dir` +1 (Right) or -1 (Left). Lists (preset, AA) wrap
     /// around; numbers stop at their ends (clamping: 100% volume + Right stays 100%).
     /// Returns whether anything changed.
     pub fn step(&mut self, row: SettingRow, dir: i32) -> bool {
         let before = *self;
         let up = dir > 0;
+        if let (Some(sl), Some(v)) = (row.slider(), self.number_mut(row)) {
+            *v = add(*v, dir, sl.step, sl.lo, sl.hi);
+            return *self != before;
+        }
         match row {
             SettingRow::Preset => {
                 let next = match self.render.preset() {
@@ -154,26 +257,6 @@ impl MenuValues {
             SettingRow::RenderScale => {
                 self.render.render_scale = scale_step(self.render.render_scale, up);
             }
-            SettingRow::Sharpen => {
-                self.render.sharpen = add(self.render.sharpen, dir, 0.1, 0.0, 1.0)
-            }
-            SettingRow::MasterVolume => {
-                self.volumes.master = add(self.volumes.master, dir, 0.1, 0.0, 1.0);
-            }
-            SettingRow::SfxVolume => self.volumes.sfx = add(self.volumes.sfx, dir, 0.1, 0.0, 1.0),
-            SettingRow::Sensitivity => {
-                self.input.sensitivity_deg = add(
-                    self.input.sensitivity_deg,
-                    dir,
-                    0.002,
-                    Input::SENSITIVITY_MIN,
-                    Input::SENSITIVITY_MAX,
-                );
-            }
-            SettingRow::Fov => {
-                self.input.fov_deg =
-                    add(self.input.fov_deg, dir, 5.0, Input::FOV_MIN, Input::FOV_MAX);
-            }
             SettingRow::ShowFps => {
                 self.perf_overlay = if up {
                     self.perf_overlay.next()
@@ -181,7 +264,8 @@ impl MenuValues {
                     self.perf_overlay.prev()
                 };
             }
-            SettingRow::Back => {}
+            // Sliders were handled above.
+            _ => {}
         }
         *self != before
     }
@@ -208,10 +292,8 @@ fn scale_step(current: f32, up: bool) -> f32 {
     .unwrap_or(current)
 }
 
-/// One abstract input event for the menu (keys and mouse are turned into these by the
-/// client, so tests can drive the menu without a window).
-// `Hover`/`Click` are only built by tests until `lg_platform` reports the cursor position.
-#[cfg_attr(not(test), allow(dead_code))]
+/// One abstract input event for the menu. The client turns keys and the mouse into these
+/// (`Client::menu_frame`, [`mouse_events`]), so tests can drive the menu without a window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MenuInput {
     Up,
@@ -221,10 +303,18 @@ pub enum MenuInput {
     Enter,
     /// Escape: back one page, or close from the main page.
     Back,
-    /// The mouse is over this pixel: select the row under it.
-    Hover(Vec2),
-    /// A left click at this pixel (on the left half of a value: decrease).
-    Click(Vec2),
+    /// Where the cursor is this frame, in physical pixels (`None`: outside the window).
+    /// Only a *change* counts: a mouse resting on a row must not steal the selection back
+    /// from the arrow keys every frame. While a slider is being dragged it sets the value.
+    Hover(Option<Vec2>),
+    /// The left button went down at this pixel.
+    Press(Vec2),
+    /// The left button came up (at the last [`MenuInput::Hover`] / [`MenuInput::Press`]
+    /// position).
+    Release,
+    /// The wheel turned by this many lines (+ = away from the user = increase) with the
+    /// cursor at this pixel.
+    Scroll(Vec2, f32),
 }
 
 /// What the client must do after [`Menu::handle`].
@@ -239,14 +329,48 @@ pub enum MenuAction {
     Changed,
 }
 
-/// The menu's state: open or not, which page, which row is highlighted.
+/// The part of the menu under a pixel ([`Menu::hit_at`]). Each carries its row index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// The row itself (a button, a label, or Back).
+    Row(usize),
+    /// The `<` arrow of a value: one step down.
+    Dec(usize),
+    /// The `>` arrow of a value: one step up.
+    Inc(usize),
+    /// Between the arrows: a slider's track (drag it) or a list's value (click = next).
+    Value(usize),
+}
+
+impl Hit {
+    #[must_use]
+    pub fn row(self) -> usize {
+        match self {
+            Self::Row(i) | Self::Dec(i) | Self::Inc(i) | Self::Value(i) => i,
+        }
+    }
+}
+
+/// The menu's state: open or not, which page, which row is highlighted, and the mouse.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Menu {
     open: bool,
     page: Page,
+    /// The highlighted row, shared by keyboard and mouse.
     selected: usize,
     /// Screen size of the last frame, for mouse hit-testing.
     screen: (u32, u32),
+    /// The last cursor position the menu saw (`None`: outside the window).
+    cursor: Option<Vec2>,
+    /// False right after opening: the first position we hear of is only remembered, not
+    /// hovered, so the menu always opens with Resume selected wherever the (just
+    /// released) cursor happens to sit.
+    cursor_known: bool,
+    /// What the left button went down on, while it is held. A button row activates when
+    /// released over the same row; a slider track is being dragged.
+    pressed: Option<Hit>,
+    /// Wheel lines not yet turned into whole steps (touchpads scroll in small fractions).
+    scroll_rest: f32,
 }
 
 impl Default for Menu {
@@ -256,6 +380,10 @@ impl Default for Menu {
             page: Page::Main,
             selected: 0,
             screen: (1280, 720),
+            cursor: None,
+            cursor_known: false,
+            pressed: None,
+            scroll_rest: 0.0,
         }
     }
 }
@@ -297,12 +425,21 @@ impl Menu {
     /// Open on the main page with Resume selected.
     pub fn open(&mut self) {
         self.open = true;
-        self.page = Page::Main;
-        self.selected = 0;
+        self.cursor_known = false;
+        self.set_page(Page::Main, 0);
     }
 
     pub fn close(&mut self) {
         self.open = false;
+        self.pressed = None;
+    }
+
+    fn set_page(&mut self, page: Page, selected: usize) {
+        self.page = page;
+        self.selected = selected;
+        // A press on the old page means nothing on the new one.
+        self.pressed = None;
+        self.scroll_rest = 0.0;
     }
 
     /// Remember the screen size (call every frame before mouse input).
@@ -317,15 +454,18 @@ impl Menu {
         }
     }
 
-    /// The row index under pixel `p`, if any.
+    /// The settings row at index `i` with a value (arrows, wheel), if it is one.
+    fn value_row(&self, i: usize) -> Option<SettingRow> {
+        (self.page == Page::Settings)
+            .then(|| SettingRow::ALL[i])
+            .filter(|r| r.has_value())
+    }
+
+    /// What is under pixel `p` (physical pixels, like the cursor and the overlay), if
+    /// anything. Reads the same [`MenuLayout`] that [`Menu::draw`] draws.
     #[must_use]
-    pub fn row_at(&self, p: Vec2) -> Option<usize> {
-        layout(self.page, self.screen)
-            .rows
-            .iter()
-            .position(|&(min, size)| {
-                p.x >= min.x && p.y >= min.y && p.x < min.x + size.x && p.y < min.y + size.y
-            })
+    pub fn hit_at(&self, p: Vec2) -> Option<Hit> {
+        layout(self.page, self.screen).hit(p)
     }
 
     /// Run one input event; `values` is edited in place on the settings page.
@@ -342,26 +482,114 @@ impl Menu {
             MenuInput::Right => return self.adjust(values, 1),
             MenuInput::Enter => return self.activate(values),
             MenuInput::Back => return self.back(),
-            MenuInput::Hover(p) => {
-                if let Some(i) = self.row_at(p) {
-                    self.selected = i;
-                }
-            }
-            MenuInput::Click(p) => {
-                let Some(i) = self.row_at(p) else {
-                    return MenuAction::None;
-                };
-                self.selected = i;
-                if self.page == Page::Settings && SettingRow::ALL[i] != SettingRow::Back {
-                    // Left half of the value column = "<", right half = ">".
-                    let l = layout(self.page, self.screen);
-                    let mid = l.value_x + l.value_w / 2.0;
-                    return self.adjust(values, if p.x < mid { -1 } else { 1 });
-                }
-                return self.activate(values);
-            }
+            MenuInput::Hover(p) => return self.hover(p, values),
+            MenuInput::Press(p) => return self.press(p, values),
+            MenuInput::Release => return self.release(values),
+            MenuInput::Scroll(p, lines) => return self.scroll(p, lines, values),
         }
         MenuAction::None
+    }
+
+    fn hover(&mut self, p: Option<Vec2>, values: &mut MenuValues) -> MenuAction {
+        let first = !self.cursor_known;
+        self.cursor_known = true;
+        if p == self.cursor || first {
+            self.cursor = p;
+            return MenuAction::None;
+        }
+        self.cursor = p;
+        let Some(p) = p else {
+            return MenuAction::None;
+        };
+        if let Some(Hit::Value(i)) = self.pressed
+            && self.value_row(i).and_then(SettingRow::slider).is_some()
+        {
+            // Dragging: the slider follows the cursor even off the row (like any
+            // slider, only the x position matters once you hold it).
+            return self.drag(i, p, values);
+        }
+        if let Some(hit) = self.hit_at(p) {
+            self.selected = hit.row();
+        }
+        MenuAction::None
+    }
+
+    fn press(&mut self, p: Vec2, values: &mut MenuValues) -> MenuAction {
+        self.cursor = Some(p);
+        self.cursor_known = true;
+        let hit = self.hit_at(p);
+        self.pressed = hit;
+        let Some(hit) = hit else {
+            return MenuAction::None;
+        };
+        self.selected = hit.row();
+        match hit {
+            // Arrows act at once (and again on every click: fast stepping).
+            Hit::Dec(_) => self.adjust(values, -1),
+            Hit::Inc(_) => self.adjust(values, 1),
+            Hit::Value(i) if self.value_row(i).and_then(SettingRow::slider).is_some() => {
+                self.drag(i, p, values)
+            }
+            // Buttons and list values act on release, over the same thing.
+            Hit::Value(_) | Hit::Row(_) => MenuAction::None,
+        }
+    }
+
+    fn release(&mut self, values: &mut MenuValues) -> MenuAction {
+        let Some(pressed) = self.pressed.take() else {
+            return MenuAction::None;
+        };
+        // Released over something else (or outside the window): cancelled.
+        if self.cursor.and_then(|p| self.hit_at(p)) != Some(pressed) {
+            return MenuAction::None;
+        }
+        self.selected = pressed.row();
+        match (pressed, self.value_row(pressed.row())) {
+            // A list's value or label: next entry (like Enter). A slider's label only
+            // selects the row: a click on "FOV" should not change the FOV.
+            (Hit::Row(_) | Hit::Value(_), Some(row)) if row.slider().is_none() => {
+                self.adjust(values, 1)
+            }
+            (Hit::Row(_), None) => self.activate(values),
+            _ => MenuAction::None,
+        }
+    }
+
+    fn scroll(&mut self, p: Vec2, lines: f32, values: &mut MenuValues) -> MenuAction {
+        let Some(i) = self.hit_at(p).map(Hit::row) else {
+            return MenuAction::None;
+        };
+        if self.value_row(i).is_none() {
+            return MenuAction::None;
+        }
+        if i != self.selected {
+            self.selected = i;
+            self.scroll_rest = 0.0;
+        }
+        self.scroll_rest += lines;
+        // Whole lines become steps; the fraction waits for more scrolling.
+        let steps = self.scroll_rest.trunc();
+        self.scroll_rest -= steps;
+        let mut result = MenuAction::None;
+        for _ in 0..steps.abs() as i32 {
+            if self.adjust(values, steps.signum() as i32) == MenuAction::Changed {
+                result = MenuAction::Changed;
+            }
+        }
+        result
+    }
+
+    fn drag(&mut self, i: usize, p: Vec2, values: &mut MenuValues) -> MenuAction {
+        let l = layout(self.page, self.screen);
+        let (Some(row), Some(v)) = (self.value_row(i), l.rows[i].value) else {
+            return MenuAction::None;
+        };
+        self.selected = i;
+        if values.set_fraction(row, v.track_fraction(p.x)) {
+            MenuAction::Changed
+        } else {
+            MenuAction::None
+        }
     }
 
     fn adjust(&mut self, values: &mut MenuValues, dir: i32) -> MenuAction {
@@ -383,8 +611,7 @@ impl Menu {
                     MenuAction::Resume
                 }
                 MainItem::Settings => {
-                    self.page = Page::Settings;
-                    self.selected = 0;
+                    self.set_page(Page::Settings, 0);
                     MenuAction::None
                 }
                 MainItem::Quit => MenuAction::Quit,
@@ -400,8 +627,8 @@ impl Menu {
     fn back(&mut self) -> MenuAction {
         match self.page {
             Page::Settings => {
-                self.page = Page::Main;
-                self.selected = 1; // back onto "Settings", where we came from
+                // Back onto "Settings", where we came from.
+                self.set_page(Page::Main, 1);
                 MenuAction::None
             }
             Page::Main => {
@@ -419,30 +646,33 @@ impl Menu {
         let size = (o.size().x as u32, o.size().y as u32);
         let l = layout(self.page, size);
         let px = l.ui as f32;
+        // What the mouse is over (for the arrows' hover color).
+        let hovered = self.cursor.and_then(|p| l.hit(p));
         // Dim the game so the panel reads as "paused" and the text has contrast. The
         // overlay blends in *linear* light (see `Color::to_linear`), where black at alpha
         // 0.45 only darkens by about a quarter on screen; 0.7 looks like "half as bright".
         o.rect(Vec2::ZERO, o.size(), Color::BLACK.with_alpha(0.7));
         // Nearly opaque, for the same reason: at 0.9 the brick texture still shows.
         o.rect(
-            l.panel_min,
-            l.panel_size,
+            l.panel.min,
+            l.panel.size,
             Color::rgba(0.07, 0.08, 0.1, 0.97),
         );
-        o.rect_outline(l.panel_min, l.panel_size, px, Color::rgb(0.35, 0.4, 0.5));
+        o.rect_outline(l.panel.min, l.panel.size, px, Color::rgb(0.35, 0.4, 0.5));
         let title = match self.page {
             Page::Main => "PAUSED",
             Page::Settings => "SETTINGS",
         };
         let ts = text_size(title, l.ui * 2);
         let title_pos = Vec2::new(
-            l.panel_min.x + (l.panel_size.x - ts.x) / 2.0,
-            l.panel_min.y + 12.0 * px,
+            l.panel.min.x + (l.panel.size.x - ts.x) / 2.0,
+            l.panel.min.y + 12.0 * px,
         );
         o.text_shadowed(title_pos, title, l.ui * 2, Color::WHITE);
 
         let text_h = text_size("A", l.ui).y;
-        for (i, &(min, size)) in l.rows.iter().enumerate() {
+        for (i, row_l) in l.rows.iter().enumerate() {
+            let Rect { min, size } = row_l.rect;
             let selected = i == self.selected;
             if selected {
                 o.rect(min, size, Color::rgba(0.25, 0.45, 0.8, 0.55));
@@ -463,23 +693,24 @@ impl Menu {
                 Page::Settings => {
                     let row = SettingRow::ALL[i];
                     o.text_shadowed(Vec2::new(min.x + 10.0 * px, y), row.label(), l.ui, color);
-                    if row != SettingRow::Back {
-                        let value = format!("<  {}  >", values.text(row));
-                        let w = text_size(&value, l.ui).x;
-                        let x = l.value_x + (l.value_w - w) / 2.0;
+                    if let Some(v) = row_l.value {
                         let vc = if selected {
                             Color::rgb(1.0, 0.9, 0.5)
                         } else {
                             color
                         };
-                        o.text_shadowed(Vec2::new(x, y), &value, l.ui, vc);
+                        draw_value(o, &l, v, i, hovered, values.fraction(row));
+                        let text = values.text(row);
+                        let w = text_size(&text, l.ui).x;
+                        let x = (v.value.min.x + (v.value.size.x - w) / 2.0).floor();
+                        o.text_shadowed(Vec2::new(x, y), &text, l.ui, vc);
                     }
                 }
             }
         }
         let hint = match self.page {
-            Page::Main => "Up/Down + Enter   Esc: resume",
-            Page::Settings => "Up/Down: row   Left/Right: change   Esc: back",
+            Page::Main => "Click, or Up/Down + Enter   Esc: resume",
+            Page::Settings => "Click < >, drag or scroll a value (or arrow keys)   Esc: back",
         };
         let hs = text_size(hint, l.ui);
         let pos = o.anchored(Anchor::Bottom, hs, Vec2::splat(24.0 * px));
@@ -487,18 +718,124 @@ impl Menu {
     }
 }
 
-/// Where everything goes on a `size` screen, in pixels.
+/// The `<` / `>` arrows of row `i` and, for a slider, its track with the filled part
+/// (`fraction`, 0..=1). The value text goes on top (drawn by the caller).
+fn draw_value(
+    o: &mut Overlay,
+    l: &MenuLayout,
+    v: ValueLayout,
+    i: usize,
+    hovered: Option<Hit>,
+    fraction: Option<f32>,
+) {
+    let px = l.ui as f32;
+    let text_h = text_size("A", l.ui).y;
+    for (rect, glyph, hit) in [(v.dec, "<", Hit::Dec(i)), (v.inc, ">", Hit::Inc(i))] {
+        let over = hovered == Some(hit);
+        if over {
+            o.rect(rect.min, rect.size, Color::rgba(1.0, 1.0, 1.0, 0.15));
+        }
+        let gs = text_size(glyph, l.ui);
+        let pos = (rect.min + (rect.size - Vec2::new(gs.x, text_h)) / 2.0).floor();
+        let color = if over {
+            Color::rgb(1.0, 0.9, 0.5)
+        } else {
+            Color::rgb(0.6, 0.65, 0.72)
+        };
+        o.text_shadowed(pos, glyph, l.ui, color);
+    }
+    if let Some(t) = fraction {
+        let track = v.value;
+        o.rect(track.min, track.size, Color::rgba(0.0, 0.0, 0.0, 0.45));
+        let fill = Vec2::new((track.size.x * t).round(), track.size.y);
+        let color = if hovered == Some(Hit::Value(i)) {
+            Color::rgba(0.4, 0.62, 0.95, 0.75)
+        } else {
+            Color::rgba(0.3, 0.5, 0.85, 0.6)
+        };
+        o.rect(track.min, fill, color);
+        o.rect_outline(track.min, track.size, px, Color::rgba(0.5, 0.55, 0.65, 0.6));
+    }
+}
+
+/// An axis-aligned rectangle in screen pixels: top-left `min`, `size`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub min: Vec2,
+    pub size: Vec2,
+}
+
+impl Rect {
+    /// Is `p` inside? Half-open (`min <= p < min + size`), so two rectangles that touch
+    /// never both claim the pixel on their shared edge.
+    #[must_use]
+    pub fn contains(self, p: Vec2) -> bool {
+        p.x >= self.min.x
+            && p.y >= self.min.y
+            && p.x < self.min.x + self.size.x
+            && p.y < self.min.y + self.size.y
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub fn center(self) -> Vec2 {
+        self.min + self.size / 2.0
+    }
+}
+
+/// A settings row's value column: `<`, the value (or slider track), `>`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ValueLayout {
+    pub dec: Rect,
+    pub inc: Rect,
+    /// Between the arrows: where the value text is drawn, and a slider's track.
+    pub value: Rect,
+}
+
+impl ValueLayout {
+    /// Track position (0..=1) of screen x `x`, clamped: dragging past an end holds the
+    /// slider at that end.
+    #[must_use]
+    pub fn track_fraction(&self, x: f32) -> f32 {
+        ((x - self.value.min.x) / self.value.size.x).clamp(0.0, 1.0)
+    }
+}
+
+/// One row: its full rectangle, plus the value column on value rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowLayout {
+    pub rect: Rect,
+    pub value: Option<ValueLayout>,
+}
+
+/// Where everything goes on a `size` screen, in physical pixels. The only source of
+/// rectangles for both drawing and hit-testing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MenuLayout {
-    /// Integer UI scale (same rule as the HUD: crisp bitmap font).
+    /// Integer UI scale (same rule as the HUD: crisp bitmap font). Every size below is a
+    /// multiple of it, so the menu grows with the screen and the hit areas grow with it.
     pub ui: u32,
-    pub panel_min: Vec2,
-    pub panel_size: Vec2,
-    /// Each row's clickable rectangle (min, size).
-    pub rows: Vec<(Vec2, Vec2)>,
-    /// The value column (settings page): left edge and width.
-    pub value_x: f32,
-    pub value_w: f32,
+    pub panel: Rect,
+    pub rows: Vec<RowLayout>,
+}
+
+impl MenuLayout {
+    /// What is under `p`: an arrow or value area first (they lie inside their row), then
+    /// the row.
+    #[must_use]
+    pub fn hit(&self, p: Vec2) -> Option<Hit> {
+        self.rows.iter().enumerate().find_map(|(i, row)| {
+            if !row.rect.contains(p) {
+                return None;
+            }
+            Some(match row.value {
+                Some(v) if v.dec.contains(p) => Hit::Dec(i),
+                Some(v) if v.inc.contains(p) => Hit::Inc(i),
+                Some(v) if v.value.contains(p) => Hit::Value(i),
+                _ => Hit::Row(i),
+            })
+        })
+    }
 }
 
 /// Lay out `page` centered on a `size` (width, height) screen.
@@ -521,22 +858,79 @@ pub fn layout(page: Page, size: (u32, u32)) -> MenuLayout {
     let screen = Vec2::new(size.0 as f32, size.1 as f32);
     // Whole pixels, so 1-px outlines don't blur across two pixel rows.
     let panel_min = ((screen - panel_size) / 2.0).max(Vec2::ZERO).floor();
+    // The value column: the right half of the panel, minus the padding.
+    let value_x = panel_min.x + width * 0.5;
+    let value_w = width * 0.5 - pad;
+    // Square arrow buttons, as tall as the row: a comfortable click target.
+    let arrow = row_h;
     let rows = (0..n)
         .map(|i| {
-            (
-                Vec2::new(panel_min.x + pad, panel_min.y + header + i as f32 * row_h),
-                Vec2::new(width - 2.0 * pad, row_h),
-            )
+            let rect = Rect {
+                min: Vec2::new(panel_min.x + pad, panel_min.y + header + i as f32 * row_h),
+                size: Vec2::new(width - 2.0 * pad, row_h),
+            };
+            let has_value = page == Page::Settings && SettingRow::ALL[i].has_value();
+            let value = has_value.then(|| {
+                let y = rect.min.y;
+                let inset = 3.0 * px;
+                ValueLayout {
+                    dec: Rect {
+                        min: Vec2::new(value_x, y),
+                        size: Vec2::new(arrow, row_h),
+                    },
+                    inc: Rect {
+                        min: Vec2::new(value_x + value_w - arrow, y),
+                        size: Vec2::new(arrow, row_h),
+                    },
+                    value: Rect {
+                        min: Vec2::new(value_x + arrow, y + inset),
+                        size: Vec2::new(value_w - 2.0 * arrow, row_h - 2.0 * inset),
+                    },
+                }
+            });
+            RowLayout { rect, value }
         })
         .collect();
     MenuLayout {
         ui,
-        panel_min,
-        panel_size,
+        panel: Rect {
+            min: panel_min,
+            size: panel_size,
+        },
         rows,
-        value_x: panel_min.x + width * 0.5,
-        value_w: width * 0.5 - pad,
     }
+}
+
+/// One frame of the mouse as the menu needs it (plain data, built from
+/// `lg_platform::InputState` by the client).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MouseFrame {
+    /// Cursor position in physical pixels, `None` outside the window.
+    pub cursor: Option<Vec2>,
+    pub left_pressed: bool,
+    pub left_released: bool,
+    /// Wheel lines, + = away from the user.
+    pub scroll: f32,
+}
+
+/// This frame's mouse as menu events, in the order they must run: move first (so a press
+/// lands where the cursor is now), then press before release (a click faster than one
+/// frame shows both edges), then the wheel.
+#[must_use]
+pub fn mouse_events(m: MouseFrame) -> Vec<MenuInput> {
+    let mut events = vec![MenuInput::Hover(m.cursor)];
+    if let Some(p) = m.cursor {
+        if m.left_pressed {
+            events.push(MenuInput::Press(p));
+        }
+        if m.scroll != 0.0 {
+            events.push(MenuInput::Scroll(p, m.scroll));
+        }
+    }
+    if m.left_released {
+        events.push(MenuInput::Release);
+    }
+    events
 }
 
 #[cfg(test)]
