@@ -4,7 +4,7 @@
 //!
 //! The audio output is opened on the first Play, not at editor start: editing is silent,
 //! and an editor session that never plays never touches the sound device. Same glue as
-//! the game client (`apps/client/src/audio.rs`), see `docs/learn/17-audio.md`.
+//! the game client (`crates/lg_client/src/audio.rs`), see `docs/learn/17-audio.md`.
 //! `LIGHTGO_MUTE=1` keeps it silent; volumes come from the client's settings file
 //! (`audio` section), so the editor sounds like the game.
 

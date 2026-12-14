@@ -15,9 +15,9 @@ Code map:
 | `crates/lg_audio/src/synth.rs` | deterministic placeholder sound recipes + WAV writer |
 | `crates/lg_audio/examples/gen_sounds.rs` | writes `assets/sounds/*.wav` |
 | `crates/lg_game/src/client_combat.rs` | `GameSound` events (own/remote shots, explosions, hits, hurt, respawn) |
-| `apps/client/src/audio.rs` | events -> sounds, footsteps from predicted movement |
-| `apps/client/src/settings.rs` | `audio` section of `client_settings.json` |
-| `apps/editor/src/play_audio.rs` | footsteps in the editor's Play mode |
+| `crates/lg_client/src/audio.rs` | events -> sounds, footsteps from predicted movement |
+| `crates/lg_client/src/settings.rs` | `audio` section of `client_settings.json` |
+| `crates/lg_editor/src/play_audio.rs` | footsteps in the editor's Play mode |
 
 ## 1. How a computer makes sound: the audio thread and its callback
 

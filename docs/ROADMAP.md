@@ -21,8 +21,13 @@ Next:
 - DLSS / FSR upscaler plugins; multi-scattering energy compensation for rough metals.
 
 ## Stage 3: engine for other people
-Game project API + `lightgo new` template, Rust hot patching, packaging (exe/AppImage) from
-the editor, "first game in 30 minutes" tutorial. CI is done (Linux + Windows).
+Done: CI (Linux + Windows); game project API v0 (`lightgo` facade, `Game` data +
+`GamePlugin` hooks, `run`/`run_client`/`run_server`/`run_editor`, asset roots), the arena
+as the first game crate (`games/arena`), client and editor as libraries, `lightgo new`
+template + generator (`apps/lightgo-cli`); `docs/learn/21-game-projects.md`.
+Next: hot reload (scene files, then Rust hot patching at `GamePlugin` boundaries),
+server-side game hooks (rules, modes), weapons/HUD/movement per game, packaging
+(exe/AppImage) from the editor, "first game in 30 minutes" tutorial.
 
 ## Stage 4: arena building blocks
 Done: jump pads, teleporters, trigger volumes, pickups, local play with bots.

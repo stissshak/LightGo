@@ -231,7 +231,7 @@ what it is. The components live in `lg_engine::level` (shared by client and serv
 Limitation: the collision world only knows axis-aligned boxes. A rotated `BoxCollider`
 becomes the box *around* it (exact for 90° turns, too fat otherwise).
 
-**One frame of the client with `--remote`** (`apps/client/src/remote.rs`):
+**One frame of the client with `--remote`** (`crates/lg_client/src/remote.rs`):
 
 ```text
 session.frame()        simulate 0..N ticks (none while paused)

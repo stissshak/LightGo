@@ -19,8 +19,8 @@ Code map:
 | `crates/lg_render/src/lights.rs` | `Light`, `Environment`, the GPU buffer layout (binding 5) |
 | `crates/lg_render/src/gpu_timer.rs` | timestamp queries: GPU time of the trace dispatch |
 | `shaders/rt_scene.comp` | `direct_light`: range/cone culling, falloff, soft shadow rays |
-| `apps/client/src/main.rs`, `apps/editor/src/main.rs` | `LightGather`: World -> `Renderer::set_lighting` every frame |
-| `apps/editor/src/lights.rs` | Create menu, light icons, icon picking, range/cone wireframes |
+| `crates/lg_client/src/lib.rs`, `crates/lg_editor/src/lib.rs` | `LightGather`: World -> `Renderer::set_lighting` every frame |
+| `crates/lg_editor/src/lights.rs` | Create menu, light icons, icon picking, range/cone wireframes |
 | `scenes/lights_demo.json` | the test level at dusk with 16 point lights and 4 spot lights |
 
 ## 1. Lights are entities
