@@ -893,13 +893,19 @@ mod tests {
         let surface = mirror_hit(camera);
         let hit_distance = (object - surface).length();
         let virtual_point = reflection_virtual_point(camera, surface, hit_distance);
-        assert!((virtual_point - image).length() < 1e-4, "{virtual_point} vs {image}");
+        assert!(
+            (virtual_point - image).length() < 1e-4,
+            "{virtual_point} vs {image}"
+        );
 
         // Last frame the reflection was seen at the old mirror hit's pixel.
         let (expected, _) = project_to_pixel(prev_vp, mirror_hit(prev_camera), size).unwrap();
         let (virtual_px, _) = project_to_pixel(prev_vp, virtual_point, size).unwrap();
         let (surface_px, _) = project_to_pixel(prev_vp, surface, size).unwrap();
-        assert!((virtual_px - expected).length() < 0.01, "{virtual_px} vs {expected}");
+        assert!(
+            (virtual_px - expected).length() < 0.01,
+            "{virtual_px} vs {expected}"
+        );
         // The surface motion vector would fetch history from somewhere else entirely.
         assert!((surface_px - expected).length() > 20.0);
         // No reflection distance: the virtual point is the surface itself.
