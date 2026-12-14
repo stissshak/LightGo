@@ -1,0 +1,27 @@
+[package]
+name = "lightgo-cli"
+description = "The `lightgo` command line tool: `lightgo new <path>` creates a standalone game project that uses the engine as a library."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lightgo"
+path = "src/main.rs"
+
+# Only std + anyhow: the generator writes text files, it needs no engine crate. (The
+# template files are embedded with `include_str!`, so the binary works from anywhere.)
+[dependencies]
+anyhow.workspace = true
+
+# The tests load the template's scene with the engine's real loader.
+[dev-dependencies]
+lg_ecs.workspace = true
+lg_engine.workspace = true
+lg_command.workspace = true
+lg_reflect.workspace = true
+lg_math.workspace = true
+
+[lints]
+workspace = true

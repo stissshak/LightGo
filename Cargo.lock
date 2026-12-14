@@ -1552,6 +1552,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightgo-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "lg_command",
+ "lg_ecs",
+ "lg_engine",
+ "lg_math",
+ "lg_reflect",
+]
+
+[[package]]
 name = "linebender_resource_handle"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

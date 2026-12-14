@@ -1,0 +1,30 @@
+[package]
+name = "{{CRATE}}"
+description = "{{NAME}}: a game made with the LightGo engine."
+version = "0.1.0"
+edition = "2024"
+# The engine's minimum Rust (the editor's egui needs 1.92). Cargo also uses it to pick
+# dependency versions this compiler can build.
+rust-version = "1.92"
+publish = false
+
+# An empty [workspace] table: this folder is its own Cargo workspace, even if it sits
+# inside another one (e.g. next to the engine's checkout).
+[workspace]
+
+[dependencies]
+# The engine. `client` and `editor` add the window and the level editor to this binary
+# (`cargo run`, `cargo run -- editor`); the server works without them.
+{{LIGHTGO_DEP}}
+# `#[derive(Reflect)]` (see `Spinner` in src/main.rs) generates code that names the
+# `lg_reflect` crate, so the game depends on it directly too.
+{{REFLECT_DEP}}
+anyhow = "1"
+
+# Dependencies (the engine included) are optimized even in debug builds: a debug build of
+# the renderer and math would be too slow to play, and your own code still builds fast.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
