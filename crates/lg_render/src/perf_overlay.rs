@@ -45,14 +45,25 @@ pub fn draw_perf_overlay(
     match mode {
         OverlayMode::Off => Vec2::ZERO,
         OverlayMode::Fps => {
-            let mut line = snap.fps_line();
-            if !extra.is_empty() {
-                line.push_str(" | ");
-                line.push_str(extra);
+            // `fps | a | b | c`, wrapped at the ` | ` separators to fit the screen.
+            let max_w = (o.size().x - 2.0 * at.x).max(1.0);
+            let mut text = snap.fps_line();
+            let mut line_w = text_size(&text, scale).x;
+            for part in extra.split(" | ").filter(|p| !p.trim().is_empty()) {
+                let w = text_size(&format!(" | {part}"), scale).x;
+                if line_w + w > max_w {
+                    text.push('\n');
+                    text.push_str(part);
+                    line_w = text_size(part, scale).x;
+                } else {
+                    text.push_str(" | ");
+                    text.push_str(part);
+                    line_w += w;
+                }
             }
-            let size = text_size(&line, scale);
+            let size = text_size(&text, scale);
             panel(o, at, size, px);
-            o.text_shadowed(at, &line, scale, TEXT);
+            o.text_shadowed(at, &text, scale, TEXT);
             size
         }
         OverlayMode::Detailed => detailed(o, snap, at, scale),
@@ -206,6 +217,12 @@ mod tests {
         let mut d = Overlay::new(1920, 1080);
         let det = draw_perf_overlay(&mut d, &snap, OverlayMode::Detailed, at, 2, "");
         assert!(det.y > 8.0 * fps.y && det.x >= 480.0, "{det:?}");
+        // A long status line wraps at its separators instead of leaving the screen.
+        let long = ["part of a long status"; 12].join(" | ");
+        let mut w = Overlay::new(640, 360);
+        let wrapped = draw_perf_overlay(&mut w, &snap, OverlayMode::Fps, at, 1, &long);
+        assert!(wrapped.x <= 640.0 - 32.0, "{wrapped:?}");
+        assert!(wrapped.y > text_size("X", 1).y, "several lines");
         // Everything stays on a 1080p screen.
         for v in d.vertices() {
             assert!(v.pos[0] >= 0.0 && v.pos[0] <= 1920.0, "{:?}", v.pos);
