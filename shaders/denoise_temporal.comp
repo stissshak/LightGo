@@ -29,6 +29,11 @@ const float HISTORY_DEPTH_RELATIVE = 0.02;
 const float HISTORY_DEPTH_GRADIENT = 2.0;
 const float HISTORY_NORMAL_COS = 0.8;
 const float SPECULAR_GLOSSY_ALPHA = 0.5;
+// Reflection parallax (pixels per frame) at which a glossy surface gets its full short
+// history, and the hit distance a sky miss / an untraced pixel stands for. CPU copies:
+// denoise/math.rs `SPECULAR_PARALLAX_PX`, `specular_alpha`, `reflection_parallax`.
+const float SPECULAR_PARALLAX_PX = 2.0;
+const float SPECULAR_FAR_HIT = 1000.0;
 // Must match denoise/math.rs and the composite's VIEW_GRADIENT.
 const float GRADIENT_MIN_LUMINANCE = 1e-3;
 const uint VIEW_GRADIENT = 8u;
@@ -221,9 +226,24 @@ void main() {
     // blurry reflection mostly sticks to the surface) the surface motion.
     // CPU copy: `specular_virtual_weight`.
     float w_virtual = 1.0 - smoothstep(0.1, 0.6, roughness);
+    // Reflection parallax: how many pixels the reflection slid *relative to the surface*
+    // since last frame (virtual position - surface position). It is 0 for a still camera
+    // and for a camera that only turns (both points then move alike), and grows when the
+    // camera moves sideways. Only that sliding makes a glossy history stale, so it, not
+    // roughness alone, decides how short the history must be (see alpha_s below).
+    // Pixels without a traced reflection (direct highlights only) use a far virtual
+    // point: a highlight of a distant light slides like a reflection of the sky.
+    float parallax = 0.0;
     vec2 vpos;
-    if (valid && hit_distance > 0.0 && w_virtual > 0.0 &&
-        virtual_position(p, z, hit_distance, vpos)) {
+    bool have_vpos = false;
+    if (valid && (t < 1.0 || (hit_distance > 0.0 && w_virtual > 0.0))) {
+        have_vpos = virtual_position(
+            p, z, hit_distance > 0.0 ? hit_distance : SPECULAR_FAR_HIT, vpos);
+        // CPU copy: `reflection_parallax`. Behind last frame's camera: count as fast.
+        parallax = have_vpos ? length(vpos - (vec2(p) + 0.5 + motion.xy))
+                             : SPECULAR_PARALLAX_PX;
+    }
+    if (have_vpos && hit_distance > 0.0 && w_virtual > 0.0) {
         vec2 b = vpos - 0.5;
         ivec2 base = ivec2(floor(b));
         vec2 f = b - vec2(base);
@@ -255,7 +275,18 @@ void main() {
     vec3 sigma = sqrt(max(mean_sq / count - mean * mean, vec3(0.0)));
     float k = 1.0 + 2.0 * t;  // CPU copy: `specular_clamp_sigma`
     vec3 clamped = clamp(h_specular, mean - k * sigma, mean + k * sigma);
-    float alpha_s = SPECULAR_GLOSSY_ALPHA + (pc.temporal_alpha - SPECULAR_GLOSSY_ALPHA) * t;
+    // How much history to keep (CPU copy + tests: `specular_alpha`). A rough surface keeps
+    // as much as diffuse light. A glossy one used to always keep only ~2 frames (alpha
+    // 0.5), because its reflection slides over the surface when the camera moves and the
+    // history goes stale. But that also threw away most of the averaging when nothing
+    // moved: a metal at roughness ~0.25 (the test level's pillars) is in the band where
+    // one reflection ray per pixel is very noisy (docs/learn/19, section 3), and with
+    // ~2 frames of history the noise stayed on screen and flickered (TAA then CAS made
+    // it a visible crawl). So the short history now applies only in proportion to the
+    // parallax: still (or only turning) camera -> the long history every surface gets;
+    // sliding by SPECULAR_PARALLAX_PX or more per frame -> the old glossy rule.
+    float glossy = (1.0 - t) * clamp(parallax / SPECULAR_PARALLAX_PX, 0.0, 1.0);
+    float alpha_s = mix(pc.temporal_alpha, SPECULAR_GLOSSY_ALPHA, glossy);
     alpha_s = valid ? max(max(alpha_s, pc.temporal_alpha), 1.0 / len) : 1.0;
     alpha_s = mix(alpha_s, 1.0, lambda);
     vec3 out_specular = mix(clamped, specular, alpha_s);
