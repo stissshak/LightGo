@@ -21,7 +21,7 @@ use ash::vk;
 use crate::vulkan::device::Device;
 
 /// Most passes one frame can measure.
-pub const MAX_SCOPES: usize = 15;
+pub const MAX_SCOPES: usize = 20;
 const QUERIES_PER_SLOT: u32 = MAX_SCOPES as u32 + 1;
 
 pub(crate) struct GpuTimer {

@@ -96,6 +96,10 @@ layout(set = 0, binding = 5, std430) readonly buffer Lighting {
 layout(set = 1, binding = 0) uniform sampler u_sampler;
 layout(set = 1, binding = 1) uniform texture2D u_textures[];
 
+// --- Set 0, bindings 6-12: the DDGI probe volume (docs/learn/20, gi/pass.rs) ---
+#include "gi_common.glsl"
+#include "gi_sample.glsl"
+
 // --- Set 2: the G-buffer and split lighting outputs (denoise/pass.rs) ---
 #define DENOISE_SET 2
 #include "gbuffer.glsl"
@@ -196,9 +200,29 @@ vec3 sky(vec3 dir) {
 
 // Light arriving from the sky dome onto a surface with world normal n, approximated as a
 // blend between "sky color" (normal points up) and "bounce from the ground" (points down).
-// This is the classic hemisphere light: two colors and a lerp, no rays.
+// This is the classic hemisphere light: two colors and a lerp, no rays. With GI on it is
+// only the fallback outside the probe volume (see diffuse_indirect).
 vec3 hemisphere_ambient(vec3 n) {
     return mix(env_ambient_ground.rgb, env_ambient_sky.rgb, n.y * 0.5 + 0.5) * env_horizon.w;
+}
+
+// Indirect light (radiance-like irradiance E / pi: multiply by the albedo) arriving at
+// surface point `p` around shading normal `n` (`diffuse`), and the GI along a second
+// direction `dir2` (`along_dir2`, the reflection direction for rough specular): the DDGI
+// probes where the volume covers `p`, blended into the flat hemisphere ambient at its
+// edges and outside it (docs/learn/20). `g`: geometric normal facing `v`; `v`: unit
+// vector toward whoever looks at `p`. `scale`: multiplies the GI part (the volume's
+// intensity on screen; 1 inside the bounce chain, see gi_trace.comp). Returns the GI
+// weight (0 = fallback only), so callers can blend their own fallback for `along_dir2`.
+// `mode`: which lookup (GI_LOOKUP_*, gi_sample.glsl); `along_dir2` is only filled with
+// GI_LOOKUP_DIR2.
+float indirect_light(vec3 p, vec3 g, vec3 v, vec3 n, vec3 dir2, uint mode, float scale,
+                     out vec3 diffuse, out vec3 along_dir2) {
+    vec3 irr_n, irr_2;
+    float w = gi_lookup(p, g, v, n, dir2, mode, irr_n, irr_2);
+    diffuse = mix(hemisphere_ambient(n), irr_n * scale, w);
+    along_dir2 = irr_2 * scale;
+    return w;
 }
 
 // --- Sampling for soft shadows ---
@@ -784,19 +808,31 @@ vec3 sample_ggx_vndf(vec3 ve, float alpha, vec2 u) {
     return normalize(vec3(alpha * nh.x, alpha * nh.y, max(nh.z, 1e-6)));
 }
 
-// The radiance a reflection ray brings back: the sky if it misses, else its hit shaded
-// with a simplified material (base color/emissive textures at a coarse LOD, interpolated
-// normal without normal map, metallic/roughness factors without their texture), direct
-// light with one shadow ray per light, and the hemisphere ambient. No second bounce: a
-// mirror seen in a mirror shows the sky approximation.
-// `cone_width`: the footprint (meters) of the ray cone where the reflection starts;
-// `cone_spread`: how fast it widens along the reflected ray (radians).
-// `hit_t`: how far the reflected ray went (meters; REFLECTION_MISS_DISTANCE for the sky).
-// The denoiser needs it to find where the *reflected* point was last frame (virtual
-// motion, docs/learn/19).
-vec3 trace_reflection(vec3 origin, vec3 rdir, float cone_width, float cone_spread,
-                      ivec2 pixel, out float hit_t) {
-    hit_t = REFLECTION_MISS_DISTANCE;
+// --- Secondary rays (reflections, GI probe rays): closest hit + a simplified material ---
+
+// What a secondary ray hit: enough to rebuild the surface (secondary_surface).
+struct SecondaryHit {
+    int mesh;
+    int instance;
+    int prim;
+    vec2 bary;
+    float t;
+    mat4x3 o2w;
+    mat3 w2o;
+};
+
+// Closest hit along `rdir` from `origin` (alpha-tested geometry is tested like the primary
+// ray). `cone_width` / `cone_spread`: the ray cone (meters at the start, radians), for the
+// alpha test's texture LOD. False = miss (the sky).
+bool trace_secondary(vec3 origin, vec3 rdir, float cone_width, float cone_spread,
+                     out SecondaryHit h) {
+    h.mesh = 0;
+    h.instance = 0;
+    h.prim = 0;
+    h.bary = vec2(0.0);
+    h.t = 0.0;
+    h.o2w = mat4x3(1.0);
+    h.w2o = mat3(1.0);
     rayQueryEXT q;
     rayQueryInitializeEXT(q, u_tlas, gl_RayFlagsNoneEXT, 0xFF, origin, 0.0, rdir, FAR);
     while (rayQueryProceedEXT(q)) {
@@ -811,79 +847,133 @@ vec3 trace_reflection(vec3 origin, vec3 rdir, float cone_width, float cone_sprea
         }
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
-        // Miss: the sky (the same blurred-by-nothing sky a mirror shows). This is also the
-        // fallback outside the cutoff, so the two agree where they blend.
-        return sky_background(rdir) * env_horizon.w;
+        return false;
     }
-    int mesh = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
-    int instance = rayQueryGetIntersectionInstanceIdEXT(q, true);
-    int prim = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
-    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
-    float t = rayQueryGetIntersectionTEXT(q, true);
-    hit_t = t;
-    mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(q, true);
-    mat3 w2o = mat3(rayQueryGetIntersectionWorldToObjectEXT(q, true));
+    h.mesh = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+    h.instance = rayQueryGetIntersectionInstanceIdEXT(q, true);
+    h.prim = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+    h.bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    h.t = rayQueryGetIntersectionTEXT(q, true);
+    h.o2w = rayQueryGetIntersectionObjectToWorldEXT(q, true);
+    h.w2o = mat3(rayQueryGetIntersectionWorldToObjectEXT(q, true));
+    return true;
+}
 
-    MeshInfo info = mesh_infos[mesh];
+// The surface a secondary ray hit, with a simplified material: base color/emissive
+// textures at a coarse LOD, interpolated normal without normal map, metallic/roughness
+// factors without their texture (roughness at least 0.3: a hit point is seen through a
+// blurry lobe, and a sharp highlight there would only add fireflies). `g`: the geometric
+// normal flipped to face the ray's origin; `front`: false if the ray hit the triangle's
+// back side (its unflipped normal points along the ray: GI probes inside walls see those).
+void secondary_surface(SecondaryHit h, vec3 rdir, float cone_width, float cone_spread,
+                       out Surface s, out vec3 emissive, out vec3 g, out bool front) {
+    MeshInfo info = mesh_infos[h.mesh];
     Material mat = MaterialRef(info.material_address).m;
-    InstanceData idata = instance_data[instance];
-    uvec3 idx = load_indices(info, prim);
+    InstanceData idata = instance_data[h.instance];
+    uvec3 idx = load_indices(info, h.prim);
     vec3 p0 = load_position(info, idx.x);
     vec3 p1 = load_position(info, idx.y);
     vec3 p2 = load_position(info, idx.z);
     Attributes ab = Attributes(info.attribute_address);
-    vec3 w = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+    vec3 w = vec3(1.0 - h.bary.x - h.bary.y, h.bary.x, h.bary.y);
     vec3 n_obj = load_normal(ab, idx.x) * w.x + load_normal(ab, idx.y) * w.y
                + load_normal(ab, idx.z) * w.z;
     vec2 uv0, uv1, uv2;
-    corner_uvs(info, mat, idx, p0, p1, p2, o2w, uv0, uv1, uv2);
+    corner_uvs(info, mat, idx, p0, p1, p2, h.o2w, uv0, uv1, uv2);
     vec2 uv = uv0 * w.x + uv1 * w.y + uv2 * w.z;
-    mat3 m = mat3(o2w);
-    vec3 n = normalize(n_obj * w2o);
+    mat3 m = mat3(h.o2w);
+    vec3 n = normalize(n_obj * h.w2o);
     vec3 e1 = m * (p1 - p0);
     vec3 e2 = m * (p2 - p0);
-    vec3 g = normalize(cross(e1, e2));
+    g = normalize(cross(e1, e2));
+    // The interpolated vertex normal says which side is "outside" (glTF winding is not
+    // reliable for that after a mirroring transform; the normals are).
+    front = dot(n, rdir) < 0.0;
     if (dot(g, rdir) > 0.0) {
         g = -g;
     }
     if (dot(n, g) < 0.0) {
         n = -n;
     }
-    // Coarse texture LOD: the cone has widened over the reflected path, and a reflection
-    // is blurred anyway (and denoised): a small mip is cheaper to fetch and less noisy.
-    float lod = cone_lod_base(uv0, uv1, uv2, e1, e2, cone_width + cone_spread * t,
+    // Coarse texture LOD: the cone has widened over the path, and the result is blurred
+    // anyway (denoiser, probe averaging): a small mip is cheaper and less noisy.
+    float lod = cone_lod_base(uv0, uv1, uv2, e1, e2, cone_width + cone_spread * h.t,
                               dot(g, rdir)) + 1.0;
     vec3 factor = mix(mat.base_color.rgb, idata.color_override.rgb, idata.color_override.a);
     vec3 base_color = factor * sample_texture(mat.textures.x, uv, lod).rgb * idata.tint.rgb;
     float metallic = idata.surface_override.y >= 0.0 ? idata.surface_override.y : mat.params.x;
     float roughness = idata.surface_override.x >= 0.0 ? idata.surface_override.x : mat.params.y;
-    vec3 emissive = mat.emissive.rgb * sample_texture(mat.textures2.x, uv, lod).rgb;
+    emissive = mat.emissive.rgb * sample_texture(mat.textures2.x, uv, lod).rgb;
     if (idata.emissive_override.w > 0.5) {
         emissive = idata.emissive_override.rgb;
     }
-    Surface s;
     s.n = n;
     s.base_color = base_color;
     s.metallic = clamp(metallic, 0.0, 1.0);
-    // At least 0.3: a hit point is seen through a blurry lobe, and a sharp highlight
-    // there would only add fireflies the denoiser has to fight.
     s.roughness = clamp(roughness, 0.3, 1.0);
+}
 
-    vec3 hit = origin + t * rdir;
+// The radiance a reflection ray brings back: the sky if it misses, else its hit shaded
+// with the simplified material of secondary_surface, direct light with one shadow ray per
+// light, and the indirect light there (GI probes, or the hemisphere ambient). No second
+// reflection bounce: a mirror seen in a mirror shows the rough approximation.
+// `cone_width`: the footprint (meters) of the ray cone where the reflection starts;
+// `cone_spread`: how fast it widens along the reflected ray (radians).
+// `hit_t`: how far the reflected ray went (meters; REFLECTION_MISS_DISTANCE for the sky).
+// The denoiser needs it to find where the *reflected* point was last frame (virtual
+// motion, docs/learn/19).
+vec3 trace_reflection(vec3 origin, vec3 rdir, float cone_width, float cone_spread,
+                      ivec2 pixel, out float hit_t) {
+    hit_t = REFLECTION_MISS_DISTANCE;
+    SecondaryHit h;
+    if (!trace_secondary(origin, rdir, cone_width, cone_spread, h)) {
+        // Miss: the sky (the same blurred-by-nothing sky a mirror shows). This is also the
+        // fallback outside the cutoff, so the two agree where they blend.
+        return sky_background(rdir) * env_horizon.w;
+    }
+    hit_t = h.t;
+    Surface s;
+    vec3 emissive, g;
+    bool front;
+    secondary_surface(h, rdir, cone_width, cone_spread, s, emissive, g, front);
+
+    vec3 hit = origin + h.t * rdir;
     vec3 v = -rdir;
     vec3 diffuse, specular;
     g_reflection_hit = true;
-    direct_light(hit, g, v, s, cone_width + cone_spread * t, pixel, diffuse, specular);
+    direct_light(hit, g, v, s, cone_width + cone_spread * h.t, pixel, diffuse, specular);
     g_reflection_hit = false;
     vec3 albedo = s.base_color * (1.0 - s.metallic);
-    float n_dot_v = max(dot(n, v), 1e-4);
+    float n_dot_v = max(dot(s.n, v), 1e-4);
     vec3 f0 = mix(vec3(DIELECTRIC_F0), s.base_color, s.metallic);
     vec3 spec_weight = env_brdf_approx(f0, s.roughness, n_dot_v);
-    // The same cheap ambient as the primary shading, minus the sky term for metals seen
-    // in reflections (a sky-reflecting metal indoors would leak blue): the hemisphere
-    // ambient for both lobes.
-    vec3 ambient = hemisphere_ambient(n) * (albedo * (1.0 - spec_weight) + spec_weight);
+    // The indirect light around the normal for both lobes (a sky-reflecting metal seen in
+    // a reflection indoors would leak blue): GI probes where the volume covers the hit
+    // (no sky indoors at all), else the hemisphere ambient.
+    vec3 indirect, unused;
+    indirect_light(hit, g, v, s.n, s.n, GI_LOOKUP_CHEAP, gi_params.w, indirect, unused);
+    vec3 ambient = indirect * (albedo * (1.0 - spec_weight) + spec_weight);
     return diffuse * albedo + specular + ambient + emissive;
+}
+
+#ifndef SCENE_SHADING_NO_MAIN
+// A probe sphere (debug view) covers this pixel: write it like an emissive surface of its
+// own (object id 0xFFFFFFFF, never the same as a mesh's), static (its motion vector is the
+// camera's alone), so the denoiser and TAA treat it as an ordinary opaque object.
+void write_probe_sphere(ivec2 pixel, vec3 p, float view_depth, vec3 n, vec3 color) {
+    imageStore(lit_diffuse, pixel, vec4(0.0));
+    imageStore(lit_specular, pixel, vec4(0.0));
+    imageStore(lit_base, pixel, vec4(color, 1.0));
+    imageStore(gb_albedo, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+    imageStore(gb_depth_normal[pc.parity], pixel, uvec4(encode_depth_normal(view_depth, n), 0u, 0u));
+    imageStore(gb_object[pc.parity], pixel, uvec4(0xFFFFFFFFu, 0u, 0u, 0u));
+    vec4 clip = pc.prev_view_proj * vec4(p, 1.0);
+    vec4 motion = vec4(1e4, 1e4, 0.0, 0.0);
+    if (clip.w > 1e-6) {
+        vec2 prev_pixel = (clip.xy / clip.w * 0.5 + 0.5) * vec2(pc.render_size);
+        motion = vec4(prev_pixel - (vec2(pixel) + 0.5 + pc.jitter), clip.w, 0.0);
+    }
+    imageStore(gb_motion, pixel, motion);
 }
 
 void main() {
@@ -961,6 +1051,17 @@ void main() {
         world_to_object = mat3(rayQueryGetIntersectionWorldToObjectEXT(query, true));
     }
 #endif
+
+    // Debug: the GI probes as spheres in front of whatever the pixel sees (docs/learn/20).
+    if (pc.gradient_mode == 0u && gi_params2.y > 0.0) {
+        vec3 sphere_color, sphere_n;
+        float ts = gi_probe_spheres(origin, dir, found ? t : FAR, sphere_color, sphere_n);
+        if (ts > 0.0) {
+            write_probe_sphere(pixel, origin + ts * dir, ts * dot(dir, -pc.inv_view[2].xyz),
+                               sphere_n, sphere_color);
+            return;
+        }
+    }
 
     if (found) {
         // --- Which triangle, of which mesh? (found above) ---
@@ -1080,24 +1181,37 @@ void main() {
         vec3 direct_diffuse, direct_specular;
         direct_light(hit, g, v, s, cone_width, pixel, direct_diffuse, direct_specular);
 
-        // Ambient (no rays, a rough approximation; docs/learn/13): diffuse from the
-        // hemisphere light; specular = the sky gradient in the mirror direction, blurred
-        // toward the hemisphere average as roughness grows, weighted by the split-sum
-        // environment BRDF. Both darkened by the occlusion texture. Reflections of
-        // *geometry* (and occlusion of the sky by it) need reflection rays: milestone 7.
+        // Indirect ("ambient") light, weighted by the split-sum environment BRDF and
+        // darkened by the occlusion texture (docs/learn/13):
+        // - diffuse: the DDGI probes' irradiance around the normal (docs/learn/20), or,
+        //   with GI off / outside the volume, the flat hemisphere light;
+        // - specular, where no reflection ray is traced (rough surfaces above the cutoff,
+        //   or reflections off): the sky gradient in the mirror direction blurred toward
+        //   the hemisphere average as roughness grows, *replaced by the probes'
+        //   irradiance along the mirror direction* inside the GI volume. That is a very
+        //   blurry reflection of the real surroundings (Lumen reuses its GI cache for
+        //   rough reflections the same way), instead of a sky that may not be there
+        //   (indoors). Mirrors and glossy surfaces get traced rays (docs/learn/19).
         float n_dot_v = max(dot(s.n, v), 1e-4);
         vec3 f0 = mix(vec3(DIELECTRIC_F0), s.base_color, s.metallic);
         vec3 spec_weight = env_brdf_approx(f0, s.roughness, n_dot_v);
-        vec3 r = reflect(dir, s.n);
-        vec3 env = mix(sky_background(r) * env_horizon.w, hemisphere_ambient(r), s.roughness);
-        vec3 diffuse_ambient = hemisphere_ambient(s.n) * s.base_color * (1.0 - s.metallic)
-                             * (1.0 - spec_weight);
-
         // Ray traced reflection (docs/learn/19) for smooth surfaces, blended with the sky
         // approximation near the cutoff. The traced part is *noisy* (one ray per pixel),
         // so it goes into lit_specular, which the denoiser accumulates over frames; the
         // noise-free sky part stays in lit_base.
         float blend = reflection_blend(s.roughness, pc.reflection_cutoff);
+        vec3 r = reflect(dir, s.n);
+        vec3 env = mix(sky_background(r) * env_horizon.w, hemisphere_ambient(r), s.roughness);
+        vec3 indirect, gi_along_r;
+        // The GI along r is only needed where the approximation is used (blend < 1).
+        float gi_weight = indirect_light(hit, g, v, s.n, r,
+                                         blend < 1.0 ? GI_LOOKUP_DIR2 : GI_LOOKUP_DIFFUSE,
+                                         gi_params.w,
+                                         indirect, gi_along_r);
+        env = mix(env, gi_along_r, gi_weight);
+        vec3 diffuse_ambient = indirect * s.base_color * (1.0 - s.metallic)
+                             * (1.0 - spec_weight);
+
         vec3 reflection = vec3(0.0);
         // 0 = "no traced reflection here": the denoiser then uses the surface's motion.
         float reflection_distance = 0.0;
@@ -1131,7 +1245,24 @@ void main() {
             // the lobe): the ray only replaces *what* is reflected, not how much.
             reflection = incoming * spec_weight * occlusion * blend;
         }
+        // Where does GI enter the denoiser? Into lit_base, the *unfiltered* part (with
+        // the albedo already multiplied in). The probes are smooth in space (8 probes,
+        // bilinear atlases) and in time (hysteresis): no per-pixel noise to remove. Fed
+        // to lit_diffuse it would be blurred again by the a-trous filter (losing
+        // normal-map and contact detail) and accumulated again over frames (extra lag on
+        // top of the hysteresis), for nothing. docs/learn/20, "Where GI meets the denoiser".
         vec3 ambient = (diffuse_ambient + env * spec_weight * (1.0 - blend)) * occlusion;
+
+        if (gi_params2.x == 1.0) {
+            // Debug view "GI irradiance": the indirect diffuse light alone, as a white
+            // surface would show it (no textures, no direct light, no specular).
+            direct_diffuse = vec3(0.0);
+            direct_specular = vec3(0.0);
+            reflection = vec3(0.0);
+            reflection_distance = 0.0;
+            ambient = indirect;
+            emissive = vec3(0.0);
+        }
 
         // --- Outputs: split lighting + G-buffer (gbuffer.glsl) ---
         imageStore(lit_diffuse, pixel, vec4(direct_diffuse, 1.0));
@@ -1186,3 +1317,4 @@ void main() {
         imageStore(gb_motion, pixel, motion);
     }
 }
+#endif  // SCENE_SHADING_NO_MAIN

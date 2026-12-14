@@ -19,6 +19,9 @@
 //! the tonemap ([`post`], `docs/learn/15-anti-aliasing-and-upscaling.md`), chosen with
 //! [`Renderer::set_post_settings`].
 //!
+//! Milestone 7d: dynamic diffuse global illumination ([`gi`], DDGI probes ray traced every
+//! frame; `docs/learn/20-global-illumination.md`), chosen with [`Renderer::set_gi`].
+//!
 //! Feature `egui`: a painter for [egui](https://github.com/emilk/egui) GUIs
 //! ([`Renderer::set_egui`]), drawn last, on top of the frame and the overlay. The editor
 //! (`apps/editor`) uses it; see `docs/learn/11-editor.md`.
@@ -34,6 +37,7 @@ mod egui_pass;
 #[cfg(feature = "egui")]
 mod egui_textures;
 mod font;
+pub mod gi;
 mod gpu_timer;
 mod lights;
 mod overlay;
@@ -50,6 +54,7 @@ mod vulkan;
 
 pub use denoise::{DebugView, DenoiseSettings};
 pub use dynamic::{DynamicInstance, MaterialDesc, MeshHandle};
+pub use gi::{GiSettings, GiVolumeDesc};
 pub use gpu_timer::GpuPassTime;
 pub use lights::{Environment, Light, LightType, MAX_LIGHTS};
 pub use overlay::{Anchor, Color, Overlay, OverlayVertex, srgb_to_linear, text_size};

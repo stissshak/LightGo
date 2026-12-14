@@ -1,0 +1,78 @@
+// DDGI pass 1: trace the probe rays (docs/learn/20, "One frame of DDGI").
+//
+// One invocation per (ray, probe of this frame's batch): x = ray index, y = batch slot.
+// Each ray leaves its probe in a direction of the rotated spherical Fibonacci pattern
+// (gi_ray_direction), finds the closest surface, and shades it with the *same* code the
+// screen uses (scene_shading.glsl: materials, lights, ray traced shadows), simplified like
+// a reflection hit (one shadow ray per light, no normal maps):
+//
+//   radiance = direct light * albedo + emission + albedo * GI(hit)
+//
+// GI(hit) is the probe volume itself, as the previous update left it. That one term is
+// the whole trick behind "infinite bounces": light that bounced once last frame is in the
+// probes now, so this frame's rays carry it one bounce further, and so on. Each bounce is
+// weaker (albedo < 1), so the series converges over a few frames.
+//
+// A miss sees the sky (sky light enters the probes here: with GI on it replaces the flat
+// hemisphere ambient). A hit on the *back* of a triangle means the probe is inside a
+// closed mesh (a wall): we store no light and a negative, shortened distance, which the
+// update passes and gi_probe_state.comp use to hide and disable such probes.
+//
+// Output: gi_rays[slot * rays + ray] = (radiance rgb, hit distance; < 0 = backface).
+#version 460
+#define SCENE_SHADING_NO_MAIN 1
+#include "scene_shading.glsl"
+
+// Distance stored for a miss: "very far". The update passes clamp distances to the
+// probe's useful range (gi_spacing.w) anyway.
+const float GI_MISS_DISTANCE = 1.0e4;
+
+void main() {
+    uint ray = gl_GlobalInvocationID.x;
+    uint slot = gl_GlobalInvocationID.y;
+    uint rays = gi_update.x;
+    if (ray >= rays || slot >= gi_update.z) {
+        return;
+    }
+    uint probe = (gi_update.y + slot) % gi_counts.w;
+    vec3 origin = gi_probe_position(probe);
+    vec3 dir = gi_ray_direction(ray);
+    uint out_index = slot * rays + ray;
+
+    // A probe ray has no pixel footprint to start with; 1 cm, widening ~2 degrees: a
+    // coarse texture mip at the hit is plenty (the result is averaged over many rays).
+    const float CONE_WIDTH = 0.01;
+    const float CONE_SPREAD = 0.035;
+    SecondaryHit h;
+    if (!trace_secondary(origin, dir, CONE_WIDTH, CONE_SPREAD, h)) {
+        gi_rays[out_index] = vec4(sky_background(dir) * env_horizon.w, GI_MISS_DISTANCE);
+        return;
+    }
+    Surface s;
+    vec3 emissive, g;
+    bool front;
+    secondary_surface(h, dir, CONE_WIDTH, CONE_SPREAD, s, emissive, g, front);
+    if (!front) {
+        gi_rays[out_index] = vec4(0.0, 0.0, 0.0, -h.t * GI_BACKFACE_SCALE);
+        return;
+    }
+    vec3 hit = origin + h.t * dir;
+    vec3 v = -dir;
+    vec3 diffuse, specular;
+    // One shadow ray per light (as for reflection hits): the probe averages hundreds of
+    // rays over many frames, more shadow rays per hit would buy nothing visible. The ray
+    // and probe numbers stand in for the pixel in the shadow-sampling noise.
+    g_reflection_hit = true;
+    direct_light(hit, g, v, s, CONE_WIDTH + CONE_SPREAD * h.t, ivec2(ray, probe), diffuse,
+                 specular);
+    g_reflection_hit = false;
+    vec3 albedo = s.base_color * (1.0 - s.metallic);
+    // Diffuse only: the probes store diffuse irradiance, and a glossy highlight seen from
+    // a probe is not what a surface next to it would see (view dependent). Scale 1: the
+    // volume's `intensity` is an artistic multiplier on screen, not in the bounce chain
+    // (above 1 the bounces could gain energy and diverge).
+    vec3 indirect, unused;
+    indirect_light(hit, g, v, s.n, s.n, GI_LOOKUP_DIFFUSE, 1.0, indirect, unused);
+    vec3 radiance = (diffuse + indirect) * albedo + emissive;
+    gi_rays[out_index] = vec4(radiance, h.t);
+}

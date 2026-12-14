@@ -109,11 +109,15 @@ pub enum DebugView {
     /// The specular signal alone (temporally accumulated when denoising): direct
     /// highlights plus the ray traced reflections (docs/learn/19).
     Reflections,
+    /// The diffuse global illumination alone (docs/learn/20): the probes' irradiance as
+    /// a white surface would show it. Not a composite view: the shading pass writes it
+    /// (`gi_params2.x`), the composite shows it as `Final` (index 10 falls through).
+    GiIrradiance,
 }
 
 impl DebugView {
     /// Every view, in menu order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Final,
         Self::Noisy,
         Self::Lighting,
@@ -124,6 +128,7 @@ impl DebugView {
         Self::Depth,
         Self::Gradient,
         Self::Reflections,
+        Self::GiIrradiance,
     ];
 
     /// The number the composite shader switches on (`VIEW_*` there).
@@ -146,6 +151,7 @@ impl DebugView {
             Self::Depth => "depth",
             Self::Gradient => "gradient",
             Self::Reflections => "reflections",
+            Self::GiIrradiance => "gi",
         }
     }
 
@@ -178,6 +184,8 @@ mod tests {
         assert_eq!(DebugView::Depth.index(), 7);
         assert_eq!(DebugView::Gradient.index(), 8);
         assert_eq!(DebugView::Reflections.index(), 9); // VIEW_REFLECTIONS
+        // Written by the shading pass; the composite's `default:` (= Final) shows it.
+        assert_eq!(DebugView::GiIrradiance.index(), 10);
     }
 
     #[test]

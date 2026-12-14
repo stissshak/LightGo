@@ -64,15 +64,19 @@ impl Graphics {
         }
     }
 
-    /// Write these options into `settings` (the rest stays). Reflections are not saved:
-    /// they follow the preset the options match (on for Balanced), so a player who picked
-    /// Competitive or Performance does not get them back at the next start.
+    /// Write these options into `settings` (the rest stays). Reflections and global
+    /// illumination are not saved: they follow the preset the options match (reflections
+    /// on for Balanced; GI on everywhere, 64 rays per probe for Performance), so a player
+    /// who picked Competitive or Performance does not get Balanced's costs back at the
+    /// next start.
     pub fn apply(self, settings: &mut RenderSettings) {
         settings.aa = self.aa;
         settings.render_scale = self.render_scale;
         settings.sharpen = self.sharpen;
         if let Some(preset) = settings.preset() {
             settings.reflections = preset.reflections();
+            settings.gi = preset.gi();
+            settings.gi_rays_per_probe = preset.gi_rays_per_probe();
         }
     }
 

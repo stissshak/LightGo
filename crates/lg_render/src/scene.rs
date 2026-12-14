@@ -163,6 +163,8 @@ pub struct GpuMesh {
     indices: Buffer,
     /// Indices (3 per triangle): the raster pass draws this many vertices.
     pub index_count: u32,
+    /// Object-space bounds (for `Renderer::level_bounds`: the auto-fitted GI volume).
+    pub local_aabb: lg_assets::Aabb,
 }
 
 impl GpuMesh {
@@ -222,6 +224,7 @@ impl GpuMesh {
             attributes: attribute_buffer,
             indices: index_buffer,
             index_count: u32::try_from(mesh.indices.len())?,
+            local_aabb: mesh.local_aabb,
         })
     }
 

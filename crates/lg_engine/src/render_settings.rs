@@ -57,6 +57,65 @@ pub struct RenderSettings {
     /// sky approximation over the last 0.1 below it). Lower = cheaper, fewer surfaces.
     #[reflect(range(0.05, 1.0))]
     pub reflection_cutoff: f32,
+    /// Dynamic diffuse global illumination (bounce light, docs/learn/20): Off = the flat
+    /// hemisphere ambient of `Environment`; Ddgi = a grid of ray traced light probes (the
+    /// level's `GiVolume`, or one fitted around the level). Set by the quality preset.
+    pub gi: GiMode,
+    /// Rays each GI probe traces per frame, at most (16..256; a `GiVolume` can ask for
+    /// fewer). More = less flicker in the bounce light, more GPU time.
+    #[reflect(range(16, 256))]
+    pub gi_rays_per_probe: u32,
+    /// Draw the GI probes as small spheres showing the light each one stores (a debug
+    /// view on top of the image; dark red = a probe disabled because it is inside a wall).
+    pub gi_probes: bool,
+}
+
+/// The default [`RenderSettings::gi_rays_per_probe`].
+pub const DEFAULT_GI_RAYS_PER_PROBE: u32 = 128;
+
+/// How diffuse indirect light (light bouncing off surfaces) is computed. See
+/// `docs/learn/20-global-illumination.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, lg_reflect::Reflect)]
+pub enum GiMode {
+    /// No bounce light: the flat sky/ground hemisphere ambient of `Environment`.
+    Off,
+    /// Dynamic Diffuse Global Illumination: ray traced irradiance probes, updated every
+    /// frame, with infinite bounces and leak prevention.
+    #[default]
+    Ddgi,
+}
+
+impl GiMode {
+    /// Every mode, in menu order.
+    pub const ALL: [Self; 2] = [Self::Off, Self::Ddgi];
+
+    /// Menu label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off (flat ambient)",
+            Self::Ddgi => "DDGI probes",
+        }
+    }
+
+    /// Short lower-case name (the client's `LIGHTGO_GI` values).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Ddgi => "ddgi",
+        }
+    }
+
+    /// Inverse of [`GiMode::name`] (case-insensitive; also accepts `on`, `1`, `0`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "none" => Some(Self::Off),
+            "ddgi" | "on" | "1" | "true" => Some(Self::Ddgi),
+            _ => None,
+        }
+    }
 }
 
 /// The default [`RenderSettings::reflection_cutoff`] (same as
@@ -139,6 +198,9 @@ impl RenderSettings {
             primary: PrimaryVisibility::Raster,
             reflections: preset.reflections(),
             reflection_cutoff: DEFAULT_REFLECTION_CUTOFF,
+            gi: preset.gi(),
+            gi_rays_per_probe: preset.gi_rays_per_probe(),
+            gi_probes: false,
         }
     }
 
@@ -147,11 +209,13 @@ impl RenderSettings {
     pub fn apply_preset(&mut self, preset: QualityPreset) {
         (self.aa, self.render_scale, self.sharpen) = preset.values();
         self.reflections = preset.reflections();
+        self.gi = preset.gi();
+        self.gi_rays_per_probe = preset.gi_rays_per_probe();
     }
 
     /// The preset these settings match, if any (menus show it as selected). Only the
-    /// anti-aliasing, render scale and sharpening are compared: reflections are a separate
-    /// toggle on top of a preset (turning them off keeps "Balanced" selected).
+    /// anti-aliasing, render scale and sharpening are compared: reflections and GI are
+    /// separate toggles on top of a preset (turning them off keeps "Balanced" selected).
     #[must_use]
     pub fn preset(&self) -> Option<QualityPreset> {
         QualityPreset::ALL
@@ -253,6 +317,29 @@ impl QualityPreset {
         matches!(self, Self::Balanced)
     }
 
+    /// Whether the preset turns on DDGI global illumination (docs/learn/20): all of them.
+    /// Measured at 1080p on an RTX 4060 Laptop (same-process A/B, docs/learn/20 "Cost"):
+    /// about 1.35 ms at Balanced on the test level (0.35 ms probe update, ~1 ms for the
+    /// per-pixel lookup, which grows with the pixel count), 1.6 ms in the worst scene
+    /// (pbr_demo), about 0.6 ms at Competitive (no reflection rays shading GI) and at
+    /// Performance (67% scale, 64 rays). Unlike reflections, GI does not lag a fast
+    /// camera (the probes are world-space; only light *changes* take ~0.3 s to settle),
+    /// and it is what makes indoor shadows readable instead of flat, so Competitive keeps
+    /// it too.
+    #[must_use]
+    pub fn gi(self) -> GiMode {
+        GiMode::Ddgi
+    }
+
+    /// The preset's [`RenderSettings::gi_rays_per_probe`].
+    #[must_use]
+    pub fn gi_rays_per_probe(self) -> u32 {
+        match self {
+            Self::Performance => 64,
+            _ => DEFAULT_GI_RAYS_PER_PROBE,
+        }
+    }
+
     /// Menu label.
     #[must_use]
     pub fn label(self) -> &'static str {
@@ -307,11 +394,14 @@ pub enum DebugView {
     /// The (temporally accumulated) specular signal alone: direct highlights plus the ray
     /// traced reflections.
     Reflections,
+    /// The diffuse global illumination alone: the irradiance the probes give each pixel,
+    /// without textures (white surfaces). Black where GI is off.
+    GiIrradiance,
 }
 
 impl DebugView {
     /// Every view, in menu order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Final,
         Self::Noisy,
         Self::Lighting,
@@ -322,6 +412,7 @@ impl DebugView {
         Self::Depth,
         Self::Gradient,
         Self::Reflections,
+        Self::GiIrradiance,
     ];
 
     /// Menu label.
@@ -338,6 +429,7 @@ impl DebugView {
             Self::Depth => "Depth",
             Self::Gradient => "Temporal gradient",
             Self::Reflections => "Reflections",
+            Self::GiIrradiance => "GI irradiance",
         }
     }
 
@@ -356,6 +448,7 @@ impl DebugView {
             Self::Depth => "depth",
             Self::Gradient => "gradient",
             Self::Reflections => "reflections",
+            Self::GiIrradiance => "gi",
         }
     }
 
@@ -534,6 +627,64 @@ mod tests {
         for aa in AntiAliasing::ALL {
             assert_eq!(AntiAliasing::from_name(aa.name()), Some(aa));
         }
+    }
+
+    #[test]
+    fn gi_settings_are_reflected_and_set_by_presets() {
+        let mut world = World::new();
+        crate::reflect::register_world_types(&mut world);
+        world.insert_resource(RenderSettings::default());
+        let registry = world.registry().unwrap().clone();
+        let r = registry.resource("RenderSettings").unwrap();
+        // DDGI on by default (Balanced), 128 rays, probes hidden.
+        let d = RenderSettings::default();
+        assert_eq!(
+            (d.gi, d.gi_rays_per_probe, d.gi_probes),
+            (GiMode::Ddgi, 128, false)
+        );
+        r.set_path(&mut world, "gi", Value::from("Off")).unwrap();
+        r.set_path(&mut world, "gi_rays_per_probe", Value::Int(64))
+            .unwrap();
+        r.set_path(&mut world, "gi_probes", Value::Bool(true))
+            .unwrap();
+        r.set_path(&mut world, "debug_view", Value::from("GiIrradiance"))
+            .unwrap();
+        let s = *world.resource::<RenderSettings>().unwrap();
+        assert_eq!(
+            (s.gi, s.gi_rays_per_probe, s.gi_probes, s.debug_view),
+            (GiMode::Off, 64, true, DebugView::GiIrradiance)
+        );
+        assert!(r.set_path(&mut world, "gi", Value::from("Lumen")).is_err());
+        assert!(
+            r.set_path(&mut world, "gi_rays_per_probe", Value::Int(8))
+                .is_err()
+        );
+        assert!(
+            r.set_path(&mut world, "gi_rays_per_probe", Value::Int(512))
+                .is_err()
+        );
+        // Presets set the mode and the ray count; the preset is still recognized after
+        // GI is toggled by hand.
+        for p in QualityPreset::ALL {
+            let mut s = RenderSettings::from_preset(p);
+            assert_eq!((s.gi, s.gi_rays_per_probe), (p.gi(), p.gi_rays_per_probe()));
+            assert!((16..=256).contains(&s.gi_rays_per_probe));
+            s.gi = GiMode::Off;
+            assert_eq!(s.preset(), Some(p));
+            s.apply_preset(p);
+            assert_eq!(s.gi, p.gi());
+        }
+        assert!(
+            QualityPreset::Performance.gi_rays_per_probe()
+                < QualityPreset::Balanced.gi_rays_per_probe()
+        );
+        for m in GiMode::ALL {
+            assert_eq!(GiMode::from_name(m.name()), Some(m));
+            assert!(!m.label().is_empty());
+        }
+        assert_eq!(GiMode::from_name(" ON "), Some(GiMode::Ddgi));
+        assert_eq!(GiMode::from_name("ssgi"), None);
+        assert_eq!(DebugView::from_name("gi"), Some(DebugView::GiIrradiance));
     }
 
     #[test]

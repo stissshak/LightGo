@@ -20,6 +20,8 @@
 //!   `Environment` resource (sky, ambient, exposure) and [`gather_lights`] for renderers.
 //! - [`reflect`]: registers the engine's components for reflection (editor / LLM API).
 //! - [`demo`]: the scripted scene shared by the `sim_demo` example and the golden test.
+//! - [`gi`]: the [`GiVolume`] component (dynamic diffuse global illumination probes,
+//!   docs/learn/20), its probe grid, and the volume fitted around levels that have none.
 //! - [`gameplay`]: arena volumes (trigger boxes, jump pads, teleporters) applied after
 //!   each movement step on client and server alike.
 //!
@@ -49,6 +51,7 @@ pub mod app;
 pub mod combat;
 pub mod demo;
 pub mod gameplay;
+pub mod gi;
 pub mod input;
 pub mod input_mapping;
 pub mod interp;
@@ -66,6 +69,7 @@ pub use gameplay::{
     GameplayVolumes, JumpPad, Teleporter, TriggerVolume, VolumeEffect, VolumeHit, apply_volumes,
     step_with_volumes,
 };
+pub use gi::{GiSource, GiVolume, ProbeGrid, gi_source};
 pub use input::{Buttons, InputDecodeError, PlayerInput};
 pub use input_mapping::{FrameInput, InputMapper};
 pub use interp::{Camera, CameraSnapshot, PreviousTransform, RenderObject, RenderSnapshot};
@@ -86,5 +90,5 @@ pub use player::{
     spawn_player,
 };
 pub use render_settings::{
-    AntiAliasing, DebugView, PrimaryVisibility, QualityPreset, RenderSettings,
+    AntiAliasing, DebugView, GiMode, PrimaryVisibility, QualityPreset, RenderSettings,
 };

@@ -688,6 +688,7 @@ impl App for Editor {
         }
         renderer.set_denoise_settings(&denoise_settings(doc.world()));
         renderer.set_post_settings(&post_settings(doc.world()));
+        renderer.set_gi(&gi_settings(doc.world(), renderer.level_bounds()));
         let ppp = self.egui_ctx.pixels_per_point();
         // Camera cuts requested *during* this frame (Play/Stop, Focus, Reset camera: UI
         // and remote requests run after `view` was computed above) change what the
@@ -984,6 +985,39 @@ fn post_settings(world: &World) -> lg_render::PostSettings {
         },
         reflections: s.reflections,
         reflection_cutoff: s.reflection_cutoff,
+    }
+}
+
+/// The world's GI for the renderer (docs/learn/20): off with `RenderSettings.gi = Off`;
+/// else the level's first enabled `GiVolume`, or a volume fitted around the renderer's
+/// level bounds (`lg_engine::gi_source`), as a probe grid plus its tuning. Same mapping
+/// in the client and the editor.
+fn gi_settings(world: &World, level_bounds: Option<(Vec3, Vec3)>) -> lg_render::GiSettings {
+    let s = world
+        .resource::<RenderSettings>()
+        .copied()
+        .unwrap_or_default();
+    let off = lg_render::GiSettings::default();
+    if s.gi == lg_engine::GiMode::Off {
+        return off;
+    }
+    let Some((grid, v)) = lg_engine::gi_source(world, level_bounds).grid() else {
+        return off;
+    };
+    lg_render::GiSettings {
+        enabled: true,
+        volume: lg_render::GiVolumeDesc {
+            origin: grid.origin,
+            spacing: grid.spacing,
+            counts: grid.counts,
+            rays_per_probe: v.rays_per_probe,
+            hysteresis: v.hysteresis,
+            normal_bias: v.normal_bias,
+            view_bias: v.view_bias,
+            intensity: v.intensity,
+        },
+        rays_per_probe: s.gi_rays_per_probe,
+        show_probes: s.gi_probes,
     }
 }
 

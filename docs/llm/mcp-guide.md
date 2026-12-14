@@ -313,6 +313,17 @@ client saves these three when they change (its `client_settings.json`). `primary
 a raster pass or a primary ray. The image is the same (shadows are ray traced in both);
 only the GPU cost differs.
 
+Global illumination (bounce light, docs/learn/20): `RenderSettings.gi` (`Ddgi`, the
+default, or `Off`), `gi_rays_per_probe` (16..256) and `gi_probes` (true draws the probes
+as spheres). `debug_view` `"GiIrradiance"` shows the bounce light alone. Where the probes
+go is a `GiVolume` component on an entity (its `Transform` is the center; `half_extents`
+in meters, `probe_spacing` 0.25..50 m, at most 8192 probes; `intensity` scales the bounce
+on screen). Without any `GiVolume` the renderer fits one around the whole level (2 m
+spacing). Add one for a small or indoor level with a denser spacing (1 m), e.g.
+`spawn` `{"name": "GI Volume", "components": {"Transform": {"translation": [0, 2, -1.5]},
+"GiVolume": {"half_extents": [4, 2, 6.5], "probe_spacing": 1.0}}}`; to check light
+leaks, take a screenshot with `debug_view` `"GiIrradiance"`.
+
 ### 4.10 Jump pads and teleporters
 
 A gameplay volume is an entity with a `TriggerVolume` (`center`, `half_extents`: a box in

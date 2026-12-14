@@ -14,6 +14,7 @@
 //!
 //! Arena gameplay volumes (`TriggerVolume`, `JumpPad`, `Teleporter`, see `gameplay`) are
 //! registered so the editor and tools can place and tune them; scene files save them.
+//! So is `GiVolume` (the box of global illumination probes, see `gi`).
 //!
 //! Resources: `MoveConfig` (movement tuning), so a tool can try "gravity 15" live with
 //! `set_resource` (and undo it); `RenderSettings` (denoiser, debug views, anti-aliasing, render scale: rendering
@@ -28,6 +29,7 @@ use lg_math::Transform;
 use lg_reflect::{ReflectWorldExt, TypeRegistry};
 
 use crate::gameplay::{JumpPad, Teleporter, TriggerVolume};
+use crate::gi::GiVolume;
 use crate::interp::{Camera, PreviousTransform};
 use crate::level::{BoxCollider, MaterialOverride, StaticMesh};
 use crate::lights::{DirectionalLight, Environment, PointLight, SpotLight};
@@ -54,6 +56,7 @@ pub fn register_types(registry: &mut TypeRegistry) {
         .register::<JumpPad>()
         .register::<Teleporter>()
         .register::<Pickup>()
+        .register::<GiVolume>()
         .register_resource::<MoveConfig>()
         .register_resource::<RenderSettings>()
         .register_scene_resource::<Environment>();

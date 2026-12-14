@@ -14,6 +14,9 @@
 //!
 //! - an icon for every [`Pickup`] item spawner (no mesh in the scene either: the game
 //!   client draws items itself, spinning, and hides taken ones), colored by kind.
+//! - an icon for every [`GiVolume`] (the global illumination probe grid, docs/learn/20),
+//!   and its box when selected (always-on boxes the size of the level would clutter the
+//!   view). The probes themselves show with View > Global illumination > Show probes.
 //!
 //! Everything is drawn with the egui painter on top of the 3D view (no renderer changes).
 
@@ -23,7 +26,8 @@ use egui::{Color32, Pos2, Stroke};
 use lg_command::{Command, EntityId};
 use lg_ecs::World;
 use lg_engine::{
-    Aabb, BoxCollider, JumpPad, MaterialOverride, Pickup, PickupKind, Teleporter, TriggerVolume,
+    Aabb, BoxCollider, GiVolume, JumpPad, MaterialOverride, Pickup, PickupKind, Teleporter,
+    TriggerVolume,
 };
 use lg_math::{Transform, Vec2, Vec3, Vec4};
 use lg_reflect::{Map, Reflect, Value};
@@ -51,11 +55,18 @@ pub enum Kind {
     /// Not a volume either: an item spawner ([`Pickup`]). Created from the Create >
     /// Pickup submenu ([`PICKUP_PRESETS`]), not from [`Kind::CREATABLE`].
     Pickup,
+    /// Not a trigger: the global illumination probe volume ([`GiVolume`]).
+    GiVolume,
 }
 
 impl Kind {
     /// The kinds the Create menu offers (an exit is created with its teleporter).
-    pub const CREATABLE: [Kind; 3] = [Kind::JumpPad, Kind::Teleporter, Kind::Trigger];
+    pub const CREATABLE: [Kind; 4] = [
+        Kind::JumpPad,
+        Kind::Teleporter,
+        Kind::Trigger,
+        Kind::GiVolume,
+    ];
 
     #[must_use]
     pub fn label(self) -> &'static str {
@@ -65,6 +76,7 @@ impl Kind {
             Kind::Trigger => "Trigger Volume",
             Kind::Exit => "Teleporter Exit",
             Kind::Pickup => "Pickup",
+            Kind::GiVolume => "GI Volume",
         }
     }
 
@@ -74,6 +86,10 @@ impl Kind {
             Kind::JumpPad => "A flat pad that launches players (JumpPad + TriggerVolume)",
             Kind::Teleporter => "A pad that teleports players, plus its exit marker",
             Kind::Trigger => "A bare trigger box (TriggerVolume), for future rules",
+            Kind::GiVolume => {
+                "Where global illumination probes go (GiVolume); without one the level \
+                 gets an automatic volume around everything"
+            }
             Kind::Exit | Kind::Pickup => "",
         }
     }
@@ -84,9 +100,13 @@ impl Kind {
             Kind::Teleporter | Kind::Exit => TELEPORT_COLOR,
             Kind::Trigger => TRIGGER_COLOR,
             Kind::Pickup => PICKUP_COLOR,
+            Kind::GiVolume => GI_COLOR,
         }
     }
 }
+
+/// GI volume icon and box color (cyan: "light", distinct from the trigger colors).
+const GI_COLOR: Color32 = Color32::from_rgb(90, 220, 235);
 
 /// Icon color of pickups (the icon's marker shows the kind's own color).
 const PICKUP_COLOR: Color32 = Color32::from_rgb(235, 235, 235);
@@ -212,6 +232,22 @@ pub fn icons(world: &World, view: &ViewCamera, to_screen: impl Fn(Vec2) -> Vec2)
         .filter(|d| !d.is_empty())
         .collect();
     let mut out = Vec::new();
+    let mut push = |id: u64, kind: Kind, p: Vec3, pickup_color: [f32; 3]| {
+        let depth = -view.camera_space(p).z;
+        // A zero-length segment projects the point itself (None behind the near plane).
+        if let Some((ndc, _)) = view.project_segment(p, p) {
+            out.push(Icon {
+                id,
+                kind,
+                screen: to_screen(ndc),
+                depth,
+                pickup_color,
+            });
+        }
+    };
+    for (id, t, _) in world.query_ref::<(&EntityId, &Transform, &GiVolume)>() {
+        push(id.0, Kind::GiVolume, t.translation, [1.0; 3]);
+    }
     for (e, id, t, trigger, pad, tele, pickup) in world.query_ref::<(
         lg_ecs::Entity,
         &EntityId,
@@ -236,18 +272,12 @@ pub fn icons(world: &World, view: &ViewCamera, to_screen: impl Fn(Vec2) -> Vec2)
                 Kind::Exit
             }
         };
-        let p = anchor(t, trigger);
-        let depth = -view.camera_space(p).z;
-        // A zero-length segment projects the point itself (None behind the near plane).
-        if let Some((ndc, _)) = view.project_segment(p, p) {
-            out.push(Icon {
-                id: id.0,
-                kind,
-                screen: to_screen(ndc),
-                depth,
-                pickup_color: pickup.map_or([1.0; 3], |p| p.kind.color()),
-            });
-        }
+        push(
+            id.0,
+            kind,
+            anchor(t, trigger),
+            pickup.map_or([1.0; 3], |p| p.kind.color()),
+        );
     }
     out
 }
@@ -302,6 +332,11 @@ pub fn draw_icons(painter: &egui::Painter, icons: &[Icon], selected: Option<u64>
                 painter.line_segment([c + egui::vec2(-3.0, 3.0), c + egui::vec2(3.0, -3.0)], ink);
             }
             Kind::Trigger => {}
+            Kind::GiVolume => {
+                // A small "sun": a dot with a ring (light bouncing around).
+                painter.circle_filled(c, 1.5, Color32::BLACK);
+                painter.circle_stroke(c, 4.0, ink);
+            }
             Kind::Pickup => {
                 // A "+" in the item's own color (green health, blue armor, ...).
                 let [r, g, b] = icon.pickup_color;
@@ -403,6 +438,20 @@ pub fn draw_overlays(
     let Some(sel) = selected else {
         return;
     };
+    if let (Some(gi), Some(t)) = (world.get::<GiVolume>(sel), world.get::<Transform>(sel)) {
+        // The probe box: probes sit on its corners and in a grid inside it.
+        let b = Aabb::new(
+            t.translation - gi.half_extents,
+            t.translation + gi.half_extents,
+        );
+        draw_lines(
+            painter,
+            view,
+            &box_edges(&b),
+            Stroke::new(1.5, GI_COLOR),
+            &to_screen,
+        );
+    }
     let (Some(tele), Some(t)) = (world.get::<Teleporter>(sel), world.get::<Transform>(sel)) else {
         return;
     };
@@ -472,6 +521,10 @@ pub fn local_bounds(kind: Kind) -> Aabb {
     match kind {
         Kind::JumpPad | Kind::Teleporter => Aabb::new(PAD_SCALE * -0.5, PAD_SCALE * 0.5),
         Kind::Trigger | Kind::Exit | Kind::Pickup => Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5)),
+        Kind::GiVolume => {
+            let half = GiVolume::default().half_extents;
+            Aabb::new(-half, half)
+        }
     }
 }
 
@@ -561,6 +614,21 @@ pub fn create_command(
                 ],
             }
         }
+        Kind::GiVolume => {
+            // Resting on the ground like the other volumes (`position` is the center);
+            // default size 20 x 8 x 20 m, 2 m probe spacing: resize it in the inspector.
+            let mut c = Map::new();
+            c.insert(
+                "Transform",
+                Transform::from_translation(position).to_value(),
+            );
+            c.insert("GiVolume", GiVolume::default().to_value());
+            Command::Spawn {
+                name: Some(name),
+                id: None,
+                components: c,
+            }
+        }
         Kind::Trigger | Kind::Exit | Kind::Pickup => {
             let mut c = Map::new();
             c.insert(
@@ -587,6 +655,35 @@ mod tests {
         let mut w = World::new();
         register_world_types(&mut w);
         w
+    }
+
+    #[test]
+    fn create_gi_volume_spawns_a_default_probe_volume() {
+        let mut w = world();
+        let mut h = History::new();
+        let cmd = create_command(
+            Kind::GiVolume,
+            Vec3::new(1.0, 4.0, 2.0),
+            None,
+            &HashSet::new(),
+        );
+        h.execute(&mut w, &cmd).unwrap();
+        let e = lg_command::identity::find_by_name(&w, "GI Volume")[0];
+        assert_eq!(*w.get::<GiVolume>(e).unwrap(), GiVolume::default());
+        assert_eq!(
+            w.get::<Transform>(e).unwrap().translation,
+            Vec3::new(1.0, 4.0, 2.0)
+        );
+        // It is the volume GI uses now (not the automatic one).
+        assert!(matches!(
+            lg_engine::gi_source(&w, None),
+            lg_engine::GiSource::Volume(..)
+        ));
+        // Resting on the ground: its local box reaches half its height down.
+        assert_eq!(
+            local_bounds(Kind::GiVolume).min.y,
+            -GiVolume::default().half_extents.y
+        );
     }
 
     #[test]
