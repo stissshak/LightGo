@@ -1475,6 +1475,7 @@ dependencies = [
  "lg_core",
  "lg_math",
  "lg_platform",
+ "lg_profile",
  "log",
  "raw-window-handle",
  "thiserror 2.0.21",

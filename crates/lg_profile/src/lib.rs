@@ -62,7 +62,7 @@ pub const ENABLED: bool = cfg!(feature = "profile");
 
 /// What [`zone!`] returns without the `profile` feature: nothing. Zero-sized and without
 /// `Drop`, so creating and dropping it compiles to no instructions at all.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Default)]
 #[must_use = "bind the zone to a variable (`let _zone = ...`), or it ends immediately"]
 pub struct NoZone;
 
@@ -134,6 +134,13 @@ pub fn zone_named(name: &str) -> Zone {
 #[inline(always)]
 pub fn zone_named(_name: &str) -> Zone {
     NoZone
+}
+
+/// End a zone before its scope ends: `lg_profile::end(zone)`. (Plain `drop(zone)` works
+/// too, but clippy flags dropping the zero-sized [`NoZone`] of default builds.)
+#[inline(always)]
+pub fn end(zone: Zone) {
+    let _ = zone;
 }
 
 /// Start the Tracy client (no-op without `profile`). Call once at the top of `main`, before
@@ -236,6 +243,6 @@ mod tests {
     fn default_zones_are_zero_sized() {
         assert_eq!(std::mem::size_of_val(&crate::zone!("x")), 0);
         assert!(!std::mem::needs_drop::<crate::Zone>());
-        assert!(!crate::ENABLED);
+        const { assert!(!crate::ENABLED) };
     }
 }

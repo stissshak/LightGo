@@ -166,8 +166,8 @@ impl PerfMonitor {
     }
 
     fn close_phase(&mut self, now: Instant) {
-        if let Some((label, start, zone)) = self.phase.take() {
-            drop(zone);
+        // The phase's Tracy zone (`_zone`) ends at the end of this block.
+        if let Some((label, start, _zone)) = self.phase.take() {
             let ms = (now.saturating_duration_since(start).as_secs_f64() * 1e3) as f32;
             match self.frame_phases.iter_mut().find(|(l, _)| *l == label) {
                 Some(e) => e.1 += ms,
@@ -261,55 +261,83 @@ impl PerfSnapshot {
         )
     }
 
-    /// The detailed panel's text lines (without the graph). Plain text, so the client's
-    /// bitmap-font overlay and the editor's egui panel show the same thing.
+    /// The detailed panel's two headline lines (drawn above the graph):
+    /// `6.91 ms  144 FPS  1% low 98` and `p50 6.80  p95 7.90  p99 9.10  max 12.3`.
+    #[must_use]
+    pub fn stat_lines(&self) -> [String; 2] {
+        let s = &self.summary;
+        [
+            format!(
+                "{:.2} ms  {:.0} FPS  1% low {:.0}",
+                s.avg_ms, s.fps, s.low_1_fps
+            ),
+            format!(
+                "p50 {:.2}  p95 {:.2}  p99 {:.2}  max {:.1}",
+                s.p50_ms, s.p95_ms, s.p99_ms, s.max_ms
+            ),
+        ]
+    }
+
+    /// The detailed panel's lines below the graph: CPU phases, waits, GPU passes, counts,
+    /// resolution, preset, network. Plain text at most ~45 characters wide (lists wrap),
+    /// so the client's bitmap-font overlay and the editor's egui panel show the same thing.
     #[must_use]
     pub fn detail_lines(&self) -> Vec<String> {
-        let s = &self.summary;
         let c = &self.counts;
-        let mut lines = vec![
-            format!(
-                "frame {:.2} ms avg  p50 {:.2}  p99 {:.2}  max {:.2}",
-                s.avg_ms, s.p50_ms, s.p99_ms, s.max_ms
-            ),
-            format!(
-                "{:.0} FPS  1% low {:.0} FPS  ({} frames)",
-                s.fps, s.low_1_fps, s.frames
-            ),
-        ];
+        let mut lines = Vec::new();
         if !self.cpu.is_empty() {
-            lines.push(format!("CPU ms:{}", timings(&self.cpu)));
+            push_timings(&mut lines, "CPU ms:", &self.cpu);
         }
         if !c.waits.is_empty() {
-            lines.push(format!("  waiting:{}", timings(&c.waits)));
+            push_timings(&mut lines, " waits:", &c.waits);
         }
         if self.gpu.is_empty() {
             lines.push("GPU ms: (no timestamps yet)".to_owned());
         } else {
             lines.push(format!("GPU ms: total {:.2}", self.gpu_total_ms));
-            // Passes on lines of four so the panel stays narrow.
-            for chunk in self.gpu.chunks(4) {
-                lines.push(format!(" {}", timings(chunk)));
-            }
+            push_timings(&mut lines, "       ", &self.gpu);
         }
         lines.push(format!(
-            "entities {}  instances {} level + {} dynamic  TLAS {}  draws {}",
-            c.entities, c.level_instances, c.dynamic_instances, c.tlas_instances, c.raster_draws
+            "entities {}  TLAS {}  draws {}",
+            c.entities, c.tlas_instances, c.raster_draws
+        ));
+        lines.push(format!(
+            "instances {} level + {} dynamic",
+            c.level_instances, c.dynamic_instances
         ));
         let res = |r: Option<(u32, u32)>| r.map_or("?".to_owned(), |(w, h)| format!("{w}x{h}"));
         lines.push(format!(
-            "render {} -> output {}  {}",
+            "render {} -> output {}",
             res(c.render_res),
-            res(c.output_res),
-            c.preset
+            res(c.output_res)
         ));
-        if !c.net.is_empty() {
-            lines.push(c.net.clone());
+        if !c.preset.is_empty() {
+            lines.push(c.preset.clone());
         }
+        // The network status is a `a | b | c` list: one part per line.
+        lines.extend(
+            c.net
+                .split(" | ")
+                .filter(|p| !p.trim().is_empty())
+                .map(str::to_owned),
+        );
         if self.tracy {
             lines.push("Tracy: on (feature profile)".to_owned());
         }
         lines
+    }
+}
+
+/// `prefix label 1.23 label 0.45 label 2.00`, three timings per line, later lines indented
+/// like the first.
+fn push_timings(lines: &mut Vec<String>, prefix: &str, list: &[Timing]) {
+    for (i, chunk) in list.chunks(3).enumerate() {
+        let lead = if i == 0 {
+            prefix.to_owned()
+        } else {
+            " ".repeat(prefix.len())
+        };
+        lines.push(format!("{lead}{}", timings(chunk)));
     }
 }
 
@@ -396,17 +424,19 @@ mod tests {
             },
             ..PerfSnapshot::default()
         };
-        let text = snap.detail_lines().join("\n");
+        let mut text = snap.stat_lines().join("\n");
+        text.push('\n');
+        text.push_str(&snap.detail_lines().join("\n"));
         for needle in [
             "p99",
             "1% low",
             "CPU ms: sim 1.00",
-            "waiting: fence 3.00",
+            "waits: fence 3.00",
             "GPU ms: total 2.50",
             "trace 2.00",
             "entities 42",
             "TLAS 50",
-            "render 1280x720 -> output 1920x1080  Balanced",
+            "render 1280x720 -> output 1920x1080\nBalanced",
             "offline",
         ] {
             assert!(text.contains(needle), "{needle:?} missing in:\n{text}");

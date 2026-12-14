@@ -43,6 +43,7 @@ mod lights;
 mod overlay;
 mod overlay_pass;
 pub mod pbr;
+pub mod perf_overlay;
 pub mod post;
 pub mod raster_pass;
 mod renderer;
@@ -58,6 +59,7 @@ pub use gi::{GiSettings, GiVolumeDesc};
 pub use gpu_timer::GpuPassTime;
 pub use lights::{Environment, Light, LightType, MAX_LIGHTS};
 pub use overlay::{Anchor, Color, Overlay, OverlayVertex, srgb_to_linear, text_size};
+pub use perf_overlay::draw_perf_overlay;
 pub use post::{AntiAliasing, DEFAULT_REFLECTION_CUTOFF, PostSettings, PrimaryVisibility};
 pub use renderer::{
     FrameParams, LevelInstance, PresentModePreference, Renderer, RendererOptions, Screenshot,
