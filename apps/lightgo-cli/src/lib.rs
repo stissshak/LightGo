@@ -94,14 +94,18 @@ pub fn crate_name(name: &str) -> String {
 }
 
 /// `to` written relative to the folder `from` (both absolute and normalized), e.g.
-/// `/a/LightGo` from `/a/my_game` is `../LightGo`. `None` if they share no prefix (other
-/// drive on Windows): use the absolute path then.
+/// `/a/LightGo` from `/a/my_game` is `../LightGo`. `None` if they share no folder
+/// (only the root `/`, or another drive on Windows): the absolute path reads better then
+/// than `../../../home/...`.
 #[must_use]
 pub fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
     let from: Vec<Component> = from.components().collect();
     let to: Vec<Component> = to.components().collect();
     let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-    if common == 0 {
+    let shares_a_folder = from[..common]
+        .iter()
+        .any(|c| matches!(c, Component::Normal(_)));
+    if !shares_a_folder {
         return None;
     }
     let mut rel = PathBuf::new();
@@ -309,6 +313,8 @@ mod tests {
             PathBuf::from("../../LightGo/crates/x")
         );
         assert_eq!(rel("/a", "/a"), PathBuf::from("."));
+        // Only the root in common: absolute instead.
+        assert!(relative_path(Path::new("/tmp/g"), Path::new("/home/e")).is_none());
     }
 
     #[test]

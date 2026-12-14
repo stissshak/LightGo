@@ -44,7 +44,10 @@ apps/lightgo-cli    bin `lightgo`: `lightgo new` (template in apps/lightgo-cli/t
 ```
 
 Everything you ran before runs the same way: `cargo run -p client`, `-p server`,
-`-p editor`, the same flags and `LIGHTGO_*` variables, the same settings files.
+`-p editor`, the same flags and `LIGHTGO_*` variables, the same settings files. One
+visible difference: log lines carry the new module paths (`lg_client`, `lg_editor`,
+`lightgo::server` instead of `client`, `editor`, `server`), so a filter like
+`RUST_LOG=server=debug` becomes `RUST_LOG=lightgo::server=debug`.
 
 Why are the launchers called `launcher.rs` and not `src/main.rs`? The old client code
 was `apps/client/src/main.rs` and moved to `crates/lg_client/src/lib.rs`. If a *new* file
@@ -233,6 +236,11 @@ engine's config folder (`~/.config/lightgo/`), shared by every game for now.
   game cannot add a rule (a game mode, a new pickup effect) without changing `lg_game`.
   Next: server hooks (per tick, on kill, on spawn) that run identically in
   `LocalHost`, editor Play and the dedicated server.
+- **Headless tools without the game's code.** `lightgo-mcp` offline and the engine's
+  test bot (`apps/server/examples/bot_client.rs`) only know the engine's components, so
+  they refuse a scene that uses a game component ("unknown component type `Spinner`").
+  Live MCP (connected to the game's client or editor) sees them. A game that needs a
+  headless bot writes one against `lightgo` (it is ~100 lines on `lg_game::NetSession`).
 - **Weapons as data per game.** The weapon table (`lg_engine::combat::WEAPONS`) is part
   of the wire format (ammo bytes per weapon, 2-bit weapon slot); a game can only choose
   the starting loadout.

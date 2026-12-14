@@ -57,7 +57,8 @@ Then use `lightgo-mcp` as usual (`status`, `spawn`, `set_field`, `save_scene` to
 
 Option B, offline (engine components only): run `lightgo-mcp` with
 `LIGHTGO_PROJECT_ROOT=/abs/path/to/my_game` so `load_scene` / `save_scene` use the game's
-`scenes/` folder.
+`scenes/` folder. Offline it rejects scenes that contain the game's own components
+(e.g. `Spinner`: "unknown component type"); use option A for those.
 
 ## 4. Run it
 

@@ -30,9 +30,12 @@ pub fn game() -> Game {
 }
 
 /// The repository root (`games/arena/../..`), where the arena's `scenes/` and `assets/`
-/// are.
+/// are. Canonicalized only to read better in logs; a missing folder (a release build
+/// copied to another machine) stays as is, and the engine then falls back to the current
+/// folder (`lg_core::paths`).
 fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    root.canonicalize().unwrap_or(root)
 }
 
 #[cfg(test)]
