@@ -287,6 +287,15 @@ impl GiState {
         }
         let reset = !self.applied.is_some_and(|a| a.same_grid(&v));
         if reset {
+            log::info!(
+                "GI probe volume: {}x{}x{} = {} probes, spacing {:.2} m, origin {:.2}",
+                v.counts[0],
+                v.counts[1],
+                v.counts[2],
+                v.probe_count(),
+                v.spacing.max_element(),
+                v.origin
+            );
             self.applied = Some(v);
             self.cursor = 0;
             self.updates = 0;
