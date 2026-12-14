@@ -5,7 +5,7 @@
 //! to the game's [`App`] as simple calls.
 
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::window::WindowId;
@@ -54,8 +54,9 @@ pub trait App {
     ///
     /// Games ignore this (the default does nothing). A GUI toolkit needs more than
     /// `InputState` has: typed *text* (with the keyboard layout and dead keys applied),
-    /// the cursor position in pixels, scroll wheels, IME composition, scale factor
-    /// changes. The editor hands these to egui through `EguiInput` (feature `egui`). The
+    /// IME composition, scale factor changes, every button and the exact event order
+    /// (`InputState` has the cursor position and the wheel, enough for a game's own
+    /// menus). The editor hands these to egui through `EguiInput` (feature `egui`). The
     /// event is opaque on purpose ([`RawWindowEvent`]), so winit types still stay inside
     /// this crate.
     fn raw_window_event(&mut self, _window: &Window, _event: &RawWindowEvent<'_>) {}
@@ -174,6 +175,18 @@ impl<A: App> ApplicationHandler for Runner<A> {
                 self.input
                     .button_event(button, state == ElementState::Pressed);
             }
+            // The absolute cursor position, for menus (aiming uses raw `MouseMotion`
+            // below; see the `input` module docs for why there are two).
+            WindowEvent::CursorMoved { position, .. } => {
+                self.input.cursor_moved(Some((position.x, position.y)));
+            }
+            WindowEvent::CursorLeft { .. } => self.input.cursor_moved(None),
+            WindowEvent::MouseWheel { delta, .. } => match delta {
+                MouseScrollDelta::LineDelta(x, y) => self.input.scrolled(x, y, false),
+                MouseScrollDelta::PixelDelta(p) => {
+                    self.input.scrolled(p.x as f32, p.y as f32, true);
+                }
+            },
             WindowEvent::RedrawRequested => {
                 let result = app.frame(window, &self.input);
                 self.input.end_frame();
