@@ -154,7 +154,8 @@ resource `lightgo://guide`; coding agents start at `AGENTS.md` (index: `llms.txt
 Requirements: Rust 1.93 (pinned in `rust-toolchain.toml`, which rustup installs
 automatically; the core crates' minimum is 1.87, the editor's egui needs 1.92+), a Vulkan
 1.3 GPU with ray tracing (RTX 20+, RX 6000+, Arc), the Vulkan validation layers and `glslc`
-(shaderc) to build the shaders.
+(shaderc) to build the shaders. On Linux the sound library also needs the ALSA headers
+(`libasound2-dev` + `pkg-config` on Debian/Ubuntu, `alsa-lib` on Arch/Manjaro).
 
 CI (`.github/workflows/ci.yml`) runs the merge gate on Linux and Windows for every pull
 request and push to `main`, plus Miri for `lg_ecs`, and uploads release builds of every

@@ -87,11 +87,14 @@ jobs:
       # Linux: Ubuntu packages it (24.04 ships shaderc 2023.8, which compiles our shaders;
       # if a new shader ever needs a newer glslc, use the LunarG SDK step below on Linux
       # too).
-      - name: Install glslc (Linux)
+      # Audio: `lg_audio` uses kira -> cpal -> alsa-sys on Linux, which links against the
+      # system ALSA library (found with pkg-config). Windows uses WASAPI, which ships with
+      # the OS, so it needs nothing extra.
+      - name: Install glslc and ALSA headers (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y glslc
+          sudo apt-get install -y glslc libasound2-dev pkg-config
           glslc --version
 
       # Windows has no package manager copy of glslc, so we install the LunarG Vulkan SDK
@@ -224,11 +227,11 @@ jobs:
       - name: Install Rust (from rust-toolchain.toml)
         run: rustup toolchain install
 
-      - name: Install glslc (Linux)
+      - name: Install glslc and ALSA headers (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y glslc
+          sudo apt-get install -y glslc libasound2-dev pkg-config
 
       - name: Install Vulkan SDK for glslc (Windows)
         if: runner.os == 'Windows'
