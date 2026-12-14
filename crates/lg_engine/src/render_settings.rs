@@ -317,9 +317,15 @@ impl QualityPreset {
         matches!(self, Self::Balanced)
     }
 
-    /// Whether the preset turns on DDGI global illumination (docs/learn/20). See the
-    /// measurements there: the probe update has a fixed per-frame ray budget, so its cost
-    /// does not grow with the resolution, and the shading lookup is a few texture reads.
+    /// Whether the preset turns on DDGI global illumination (docs/learn/20): all of them.
+    /// Measured at 1080p on an RTX 4060 Laptop (same-process A/B, docs/learn/20 "Cost"):
+    /// about 1.35 ms at Balanced on the test level (0.35 ms probe update, ~1 ms for the
+    /// per-pixel lookup, which grows with the pixel count), 1.6 ms in the worst scene
+    /// (pbr_demo), about 0.6 ms at Competitive (no reflection rays shading GI) and at
+    /// Performance (67% scale, 64 rays). Unlike reflections, GI does not lag a fast
+    /// camera (the probes are world-space; only light *changes* take ~0.3 s to settle),
+    /// and it is what makes indoor shadows readable instead of flat, so Competitive keeps
+    /// it too.
     #[must_use]
     pub fn gi(self) -> GiMode {
         GiMode::Ddgi

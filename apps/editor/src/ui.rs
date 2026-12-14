@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, Pos2, Stroke};
 use lg_command::{Command, EntityRef};
-use lg_engine::{AntiAliasing, DebugView, PrimaryVisibility, QualityPreset, RenderSettings};
+use lg_engine::{
+    AntiAliasing, DebugView, GiMode, PrimaryVisibility, QualityPreset, RenderSettings,
+};
 use lg_math::{Transform, Vec2, Vec3};
 use lg_reflect::ReflectWorldExt;
 
@@ -1357,11 +1359,36 @@ fn render_settings_menu(ui: &mut egui::Ui, doc: &mut Doc) {
         }
     });
     ui.menu_button("Anti-aliasing", |ui| anti_aliasing_menu(ui, &mut s));
+    ui.menu_button("Global illumination", |ui| gi_menu(ui, &mut s));
     if s != current {
         doc.edit_world_mut().insert_resource(s);
         let (world, _, _) = doc.split();
         world.insert_resource(s);
     }
+}
+
+/// View > Global illumination (docs/learn/20): DDGI on/off, rays per probe, probe
+/// display. The volume itself is an entity (Create > GI Volume; without one the level
+/// gets an automatic volume around everything).
+fn gi_menu(ui: &mut egui::Ui, s: &mut RenderSettings) {
+    for mode in GiMode::ALL {
+        ui.radio_value(&mut s.gi, mode, mode.label());
+    }
+    ui.separator();
+    ui.add_enabled(
+        s.gi == GiMode::Ddgi,
+        egui::Slider::new(&mut s.gi_rays_per_probe, 16..=256).text("Rays per probe"),
+    )
+    .on_hover_text(
+        "Rays each probe traces per update (the volume's own value may be lower). More = \
+         less flicker in the bounce light, more GPU time",
+    );
+    ui.add_enabled(
+        s.gi == GiMode::Ddgi,
+        egui::Checkbox::new(&mut s.gi_probes, "Show probes"),
+    )
+    .on_hover_text("Draw every probe as a small sphere showing the light it stores");
+    ui.label(egui::RichText::new("Debug view > GI irradiance shows the bounce light alone").weak());
 }
 
 /// View > Anti-aliasing: presets, mode, render scale, sharpening.

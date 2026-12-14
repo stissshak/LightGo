@@ -212,6 +212,24 @@ history fetched with surface motion blended with *virtual motion* by roughness
 `specular_filter_radius`, `specular_filter_weight`. Cutoff = `TracePushConstants.reflection_cutoff` (offset 236, 0 = off). CPU copies and
 tests: `pbr.rs` `sample_ggx_vndf`, `ggx_vndf_pdf`, `reflection_blend`.
 
+**Global illumination / DDGI** (`docs/learn/20-global-illumination.md`; `lg_engine::gi`
+(`GiVolume` component: Transform = center, `half_extents`, `probe_spacing`, `rays_per_probe`,
+`hysteresis`, biases, `intensity`, `enabled`; `ProbeGrid` math; `gi_source(world, level_bounds)`
+= first enabled volume, all disabled = off, none = auto-fit around `Renderer::level_bounds()`,
+computed live, never added to the scene), `RenderSettings.gi` (`Off`/`Ddgi`, on in every
+preset) + `gi_rays_per_probe` (Performance 64) + `gi_probes` (sphere display), client
+`LIGHTGO_GI`, `LIGHTGO_GI_RAYS`, `LIGHTGO_GI_PROBES`, debug view `GiIrradiance` ("gi", a
+shading-pass flag, the composite shows it as Final). Renderer: `crates/lg_render/src/gi/`
+(`math.rs` CPU copies + tests, `pass.rs` atlases/buffers + `GiState`), apps call
+`Renderer::set_gi(&GiSettings)` per frame. Passes before raster/trace, sharing the trace pass
+layout (set 0 bindings 6-12, `gi_common.glsl`): `gi_trace.comp` (includes
+`scene_shading.glsl` with `SCENE_SHADING_NO_MAIN`), `gi_update_irradiance/distance.comp`
+(`gi_update.glsl`, border fused), `gi_probe_state.comp`; timer labels `gi_trace`,
+`gi_update`, `gi_probes`. Lookups (`gi_sample.glsl` `gi_lookup`, modes DIFFUSE/DIR2/CHEAP)
+replace the hemisphere ambient in `indirect_light`; GI goes to `lit_base` (not denoised).
+Tiles are 8x8 for both atlases (`GI_DISTANCE_TEXELS` 8 on purpose: measured, see the doc).
+Demo + round-trip test: `scenes/gi_demo.json` (`lg_game` level.rs `gi_demo_world`).
+
 **Arena volumes** (`docs/learn/16-arena-gameplay-volumes.md`, `crates/lg_engine/src/gameplay.rs`,
 `crates/lg_game/src/gameplay.rs`): `TriggerVolume` + `JumpPad` / `Teleporter` (destination
 by entity `Name`, exit faces its -Z). Applied right after `step` by `step_with_volumes` on
