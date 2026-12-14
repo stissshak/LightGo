@@ -1594,12 +1594,6 @@ fn frame_push_constants(
 /// a-trous 1  hist   -> PING,  2: PING -> PONG,  3: PONG -> PING,  4: PING -> PONG
 /// composite  last output (+ specular history[cur]) -> storage image
 /// ```
-// EXPERIMENT (temporary): bits passed to the temporal/composite passes.
-fn exp_flags() -> u32 {
-    static F: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *F.get_or_init(|| std::env::var("LIGHTGO_EXP").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
-}
-
 fn record_denoise(
     denoiser: &Denoiser,
     device: &ash::Device,
@@ -1669,7 +1663,7 @@ fn record_denoise(
         let push = DenoisePush {
             src: gradient_src,
             dst: PING,
-            step_size: exp_flags(),
+            step_size: 0,
             flags: base.flags | if resolved { FLAG_RESOLVED } else { 0 },
             ..base
         };
@@ -1703,7 +1697,6 @@ fn record_denoise(
     let push = DenoisePush {
         src: final_index,
         dst: cur,
-        step_size: exp_flags(),
         ..base
     };
     denoiser.dispatch(cmd, Pass::Composite, &push, extent);
