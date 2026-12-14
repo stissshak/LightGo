@@ -49,7 +49,9 @@ pub struct RenderSettings {
     /// image is the same; only the cost differs (docs/learn/18-hybrid-rendering.md).
     pub primary: PrimaryVisibility,
     /// Ray traced reflections on smooth surfaces (metals, glossy floors reflect the level
-    /// instead of only the sky). Off by default. See docs/learn/19-rt-reflections.md.
+    /// instead of only the sky). Set by the quality preset: on for Balanced (the default),
+    /// off for Competitive and Performance ([`QualityPreset::reflections`]). See
+    /// docs/learn/19-rt-reflections.md.
     pub reflections: bool,
     /// Surfaces with a roughness below this trace a reflection ray (0.05..1; fades to the
     /// sky approximation over the last 0.1 below it). Lower = cheaper, fewer surfaces.
@@ -120,7 +122,8 @@ impl Default for RenderSettings {
 }
 
 impl RenderSettings {
-    /// The default settings with `preset`'s anti-aliasing, render scale and sharpening.
+    /// The default settings with `preset`'s anti-aliasing, render scale, sharpening and
+    /// reflections.
     #[must_use]
     pub fn from_preset(preset: QualityPreset) -> Self {
         let (aa, render_scale, sharpen) = preset.values();
@@ -134,17 +137,21 @@ impl RenderSettings {
             render_scale,
             sharpen,
             primary: PrimaryVisibility::Raster,
-            reflections: false,
+            reflections: preset.reflections(),
             reflection_cutoff: DEFAULT_REFLECTION_CUTOFF,
         }
     }
 
-    /// Set the anti-aliasing, render scale and sharpening of `preset` (the rest stays).
+    /// Set the anti-aliasing, render scale, sharpening and reflections of `preset` (the
+    /// rest stays).
     pub fn apply_preset(&mut self, preset: QualityPreset) {
         (self.aa, self.render_scale, self.sharpen) = preset.values();
+        self.reflections = preset.reflections();
     }
 
-    /// The preset these settings match, if any (menus show it as selected).
+    /// The preset these settings match, if any (menus show it as selected). Only the
+    /// anti-aliasing, render scale and sharpening are compared: reflections are a separate
+    /// toggle on top of a preset (turning them off keeps "Balanced" selected).
     #[must_use]
     pub fn preset(&self) -> Option<QualityPreset> {
         QualityPreset::ALL
@@ -234,6 +241,16 @@ impl QualityPreset {
             Self::Balanced => (AntiAliasing::Taa, 1.0, 0.5),
             Self::Performance => (AntiAliasing::Taa, 0.67, 0.5),
         }
+    }
+
+    /// Whether the preset turns on ray traced reflections (docs/learn/19). Balanced
+    /// only: they cost about 1.4 ms at 1080p in the worst case (pbr_demo), which
+    /// Performance cannot afford, and Competitive avoids anything temporal (a reflection
+    /// is denoised over several frames, so it lags a fast camera a little), besides the
+    /// cost.
+    #[must_use]
+    pub fn reflections(self) -> bool {
+        matches!(self, Self::Balanced)
     }
 
     /// Menu label.
@@ -430,9 +447,9 @@ mod tests {
             r.set_path(&mut world, "primary", Value::from("PathTraced"))
                 .is_err()
         );
-        // Ray traced reflections (docs/learn/19): off by default, cutoff range enforced,
-        // and the Reflections debug view is reachable by name.
-        assert!(!RenderSettings::default().reflections);
+        // Ray traced reflections (docs/learn/19): on by default (Balanced), cutoff range
+        // enforced, and the Reflections debug view is reachable by name.
+        assert!(RenderSettings::default().reflections);
         assert_eq!(
             RenderSettings::default().reflection_cutoff,
             DEFAULT_REFLECTION_CUTOFF
@@ -486,7 +503,9 @@ mod tests {
             };
             s.apply_preset(p);
             assert_eq!(s.preset(), Some(p));
-            // Only the three AA fields change.
+            assert_eq!(s.reflections, p.reflections());
+            assert_eq!(RenderSettings::from_preset(p).reflections, p.reflections());
+            // Only the AA fields and reflections change.
             assert!(!s.denoiser && s.debug_view == DebugView::Depth);
             assert_eq!(QualityPreset::from_name(p.name()), Some(p));
             assert!(!p.label().is_empty());
@@ -502,6 +521,10 @@ mod tests {
         assert_eq!(QualityPreset::Balanced.values().1, 1.0);
         let (aa, scale, sharpen) = QualityPreset::Performance.values();
         assert!(aa == AntiAliasing::Taa && scale == 0.67 && sharpen > 0.0);
+        // Reflections: Balanced only.
+        assert!(QualityPreset::Balanced.reflections());
+        assert!(!QualityPreset::Competitive.reflections());
+        assert!(!QualityPreset::Performance.reflections());
         // A custom mix matches no preset.
         let custom = RenderSettings {
             aa: AntiAliasing::Fxaa,

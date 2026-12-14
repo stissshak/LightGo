@@ -64,11 +64,16 @@ impl Graphics {
         }
     }
 
-    /// Write these options into `settings` (the rest stays).
+    /// Write these options into `settings` (the rest stays). Reflections are not saved:
+    /// they follow the preset the options match (on for Balanced), so a player who picked
+    /// Competitive or Performance does not get them back at the next start.
     pub fn apply(self, settings: &mut RenderSettings) {
         settings.aa = self.aa;
         settings.render_scale = self.render_scale;
         settings.sharpen = self.sharpen;
+        if let Some(preset) = settings.preset() {
+            settings.reflections = preset.reflections();
+        }
     }
 
     /// From the JSON text of a settings file; anything missing or invalid is the default,

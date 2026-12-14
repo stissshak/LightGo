@@ -197,13 +197,19 @@ id + 1, triangle; G-buffer binding 11); `hybrid_shade.comp` then runs the same s
 pixel's camera ray with that triangle instead of tracing it. Edit shading in
 `scene_shading.glsl` only. GPU timer labels: `raster` + `shade` vs `trace`.
 
-**RT reflections** (`docs/learn/19-rt-reflections.md`; `RenderSettings.reflections`, off by
-default, + `reflection_cutoff` 0.6; client `LIGHTGO_REFLECTIONS=on|off|<cutoff>`; debug view
+**RT reflections** (`docs/learn/19-rt-reflections.md`; `RenderSettings.reflections`, set by the
+preset: on for Balanced (default), off for Competitive/Performance, `QualityPreset::reflections`;
++ `reflection_cutoff` 0.6; client `LIGHTGO_REFLECTIONS=on|off|<cutoff>`; debug view
 `Reflections`): in `scene_shading.glsl`, pixels below the cutoff trace one VNDF-sampled GGX
 ray (`trace_reflection`: simplified hit material, 1 shadow ray per light, sky on miss) that
 replaces the sky-only specular ambient (linear blend over the last 0.1 roughness), written
-to `lit_specular` (temporal specular history + clamp; no virtual motion / spatial filter
-yet). Cutoff = `TracePushConstants.reflection_cutoff` (offset 236, 0 = off). CPU copies and
+to `lit_specular` (rgb + hit distance in `.a`, 0 = none). Denoising: temporal specular
+history fetched with surface motion blended with *virtual motion* by roughness
+(`denoise_temporal.comp`; `DenoisePush` is 208 bytes: + `prev_view_proj`, `inv_view_proj`,
+`camera_position`) + the 3x3 clamp, then a roughness-aware 3x3/5x5 bilateral at read time in
+`denoise_composite.comp` (only pixels with a traced reflection). CPU copies + tests:
+`denoise/math.rs` `reflection_virtual_point`, `specular_virtual_weight`,
+`specular_filter_radius`, `specular_filter_weight`. Cutoff = `TracePushConstants.reflection_cutoff` (offset 236, 0 = off). CPU copies and
 tests: `pbr.rs` `sample_ggx_vndf`, `ggx_vndf_pdf`, `reflection_blend`.
 
 **Arena volumes** (`docs/learn/16-arena-gameplay-volumes.md`, `crates/lg_engine/src/gameplay.rs`,

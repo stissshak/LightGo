@@ -224,12 +224,34 @@ The cost scales with the number of pixels below the cutoff (a scene of rough con
 costs almost nothing) and with the render scale. Lowering the cutoff (0.4) skips the
 noisy mid-roughness range where tracing helps least.
 
+### Cost of the denoising work
+
+Same GPU, pbr_demo spawn view, 1920x1080 native with TAA (the Balanced preset), GPU ms
+averaged over 6 log lines, two runs each:
+
+| | shade | temporal | composite | all denoise passes |
+|-|-------|----------|-----------|--------------------|
+| reflections off | 1.25 | 0.51 | 0.26 | 2.42 |
+| on, before this work | 2.02 | 0.62 | 0.35 | 2.69 |
+| on, with virtual motion + spatial filter | 2.09 | 0.65 | 0.57 | 3.01 |
+
+The virtual-motion reprojection costs ~0.03 ms (a few extra loads per pixel), the spatial
+filter ~0.22 ms (up to 25 taps of three images on every reflecting pixel). In all,
+reflections add about 1.4 ms here (shade +0.85, denoise +0.6), the worst case among the
+test scenes. With reflections off the new code costs nothing (the filter skips pixels
+without a traced reflection).
+
 ## Status
 
-Reflections are a working, off-by-default feature: correct on smooth metals and glossy
-floors, within budget, but without virtual-motion reprojection or a spatial filter, so
-mid-roughness surfaces stay somewhat grainy, especially in motion. Making them default for
-the Balanced/Quality presets waits for that denoising work.
+Reflections are **on by default for the Balanced preset** (`QualityPreset::reflections`)
+and off for Competitive (nothing temporal, lowest latency to a readable image) and
+Performance (frame rate first). Virtual motion keeps the mid-roughness spheres' history
+valid while the camera moves, and the spatial filter removes most of the remaining grain;
+mirror-smooth surfaces stay sharp.
+
+What is still left: moving reflectors/reflected objects (virtual motion assumes a static
+scene; the clamp catches the error), curved mirrors (the virtual image is only exact for
+flat ones), reflections in the A-SVGF gradients, and a second bounce.
 
 ## Further reading
 
