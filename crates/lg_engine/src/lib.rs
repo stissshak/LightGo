@@ -69,6 +69,7 @@ pub use gameplay::{
     GameplayVolumes, JumpPad, Teleporter, TriggerVolume, VolumeEffect, VolumeHit, apply_volumes,
     step_with_volumes,
 };
+pub use gi::{GiSource, GiVolume, ProbeGrid, gi_source};
 pub use input::{Buttons, InputDecodeError, PlayerInput};
 pub use input_mapping::{FrameInput, InputMapper};
 pub use interp::{Camera, CameraSnapshot, PreviousTransform, RenderObject, RenderSnapshot};
@@ -88,7 +89,6 @@ pub use player::{
     CurrentInput, MovementPlugin, Player, SharedCollision, player_bundle, player_movement_system,
     spawn_player,
 };
-pub use gi::{GiSource, GiVolume, ProbeGrid, gi_source};
 pub use render_settings::{
     AntiAliasing, DebugView, GiMode, PrimaryVisibility, QualityPreset, RenderSettings,
 };

@@ -318,7 +318,12 @@ mod tests {
     #[test]
     fn grid_counts_and_spacing_fill_the_box() {
         // 20 x 8 x 20 m at 2 m: 11 x 5 x 11 probes, exactly 2 m apart, corners on the box.
-        let g = ProbeGrid::new(Vec3::new(0.0, 4.0, 0.0), Vec3::new(10.0, 4.0, 10.0), 2.0, 9999);
+        let g = ProbeGrid::new(
+            Vec3::new(0.0, 4.0, 0.0),
+            Vec3::new(10.0, 4.0, 10.0),
+            2.0,
+            9999,
+        );
         assert_eq!(g.counts, [11, 5, 11]);
         assert_eq!(g.probe_count(), 605);
         assert!((g.spacing - Vec3::splat(2.0)).length() < 1e-5);
@@ -339,7 +344,11 @@ mod tests {
     fn grid_is_capped_by_widening_the_spacing() {
         let g = ProbeGrid::new(Vec3::ZERO, Vec3::splat(100.0), 1.0, 1000);
         assert!(g.probe_count() <= 1000, "{:?}", g.counts);
-        assert!(g.probe_count() > 500, "not much below the cap: {:?}", g.counts);
+        assert!(
+            g.probe_count() > 500,
+            "not much below the cap: {:?}",
+            g.counts
+        );
         // Garbage spacing falls back to the default rather than exploding.
         let g = ProbeGrid::new(Vec3::ZERO, Vec3::splat(4.0), f32::NAN, MAX_PROBES);
         assert_eq!(g.counts, [5, 5, 5]);
@@ -451,7 +460,10 @@ mod tests {
         r.set_path(&mut world, e, "enabled", Value::Bool(false))
             .unwrap();
         let v = *world.get::<GiVolume>(e).unwrap();
-        assert_eq!((v.probe_spacing, v.rays_per_probe, v.enabled), (1.5, 64, false));
+        assert_eq!(
+            (v.probe_spacing, v.rays_per_probe, v.enabled),
+            (1.5, 64, false)
+        );
         // Out of range: rejected with a message.
         assert!(
             r.set_path(&mut world, e, "rays_per_probe", Value::Int(4096))

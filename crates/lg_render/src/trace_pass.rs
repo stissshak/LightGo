@@ -16,6 +16,10 @@
 //! buffer (see `dynamic::FrameInstances`), and a set must not be rewritten while a
 //! submitted frame may still read it. Set 1 is the bindless texture array
 //! (`textures.rs`), set 2 the G-buffer the pass writes (`denoise/pass.rs`).
+//!
+//! The DDGI passes (`gi/`, docs/learn/20) share this pipeline layout and these sets: the
+//! probe trace shades its hits with the very same scene code, and set 0's bindings 6-12
+//! hold the probe volume (`gi_common.glsl`), which the shading reads.
 
 use anyhow::{Context, Result};
 use ash::vk;
@@ -137,6 +141,12 @@ pub struct TraceResources {
     /// Mesh-info table (storage buffer, binding 2). Materials are reached through it by
     /// address, textures through set 1 (`textures.rs`).
     pub mesh_infos: vk::Buffer,
+    /// The DDGI atlases (bindings 7 + 11, 8 + 12: sampled and storage views of the same
+    /// images, GENERAL layout), probe data (9) and ray results (10). See `gi/pass.rs`.
+    pub gi_irradiance: vk::ImageView,
+    pub gi_distance: vk::ImageView,
+    pub gi_probes: vk::Buffer,
+    pub gi_rays: vk::Buffer,
 }
 
 /// What only one frame's descriptor set points at.
@@ -148,6 +158,21 @@ pub struct FrameBindings {
     pub instance_data: vk::Buffer,
     /// This frame's lights and environment (binding 5, see `lights.rs`).
     pub lights: vk::Buffer,
+    /// This frame's DDGI parameters (binding 6, a uniform buffer, see `gi/pass.rs`).
+    pub gi_params: vk::Buffer,
+}
+
+/// The DDGI compute passes (`gi/mod.rs` has the overview).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GiPass {
+    /// `gi_trace.comp`: x = ray, y = probe of the batch (8 x 8 groups).
+    Trace,
+    /// `gi_update_irradiance.comp`: one 8 x 8 group per probe.
+    UpdateIrradiance,
+    /// `gi_update_distance.comp`: one 16 x 16 group per probe.
+    UpdateDistance,
+    /// `gi_probe_state.comp`: one invocation per probe (64 per group).
+    ProbeState,
 }
 
 pub struct TracePass {
@@ -157,6 +182,8 @@ pub struct TracePass {
     pipeline: vk::Pipeline,
     /// The same shading with raster primary visibility (`hybrid_shade.comp`); same layout.
     hybrid_pipeline: vk::Pipeline,
+    /// The DDGI passes, same layout (index = `GiPass as usize`).
+    gi_pipelines: [vk::Pipeline; 4],
     pool: vk::DescriptorPool,
     /// One per frame in flight (freed with the pool).
     sets: Vec<vk::DescriptorSet>,
@@ -182,12 +209,20 @@ impl TracePass {
         );
 
         let d = &device.device;
+        let binding = |n: u32, ty: vk::DescriptorType| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(n)
+                .descriptor_type(ty)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        };
         let mut this = Self {
             device: d.clone(),
             set_layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
             hybrid_pipeline: vk::Pipeline::null(),
+            gi_pipelines: [vk::Pipeline::null(); 4],
             pool: vk::DescriptorPool::null(),
             sets: Vec::new(),
         };
@@ -223,6 +258,19 @@ impl TracePass {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            // Bindings 6-12: the DDGI probe volume (gi_common.glsl). 6: per-frame
+            // parameters, a *uniform* buffer (small, read by every invocation: the
+            // uniform path caches it best); 7, 8: the atlases as sampled images
+            // (bilinear lookups, with set 1's sampler); 9, 10: probe data and ray
+            // results; 11, 12: the atlases again as storage images (the update passes
+            // write them texel by texel).
+            binding(6, vk::DescriptorType::UNIFORM_BUFFER),
+            binding(7, vk::DescriptorType::SAMPLED_IMAGE),
+            binding(8, vk::DescriptorType::SAMPLED_IMAGE),
+            binding(9, vk::DescriptorType::STORAGE_BUFFER),
+            binding(10, vk::DescriptorType::STORAGE_BUFFER),
+            binding(11, vk::DescriptorType::STORAGE_IMAGE),
+            binding(12, vk::DescriptorType::STORAGE_IMAGE),
         ];
         // SAFETY: valid device and create info. Every handle created below is stored in
         // `this` immediately, so `Drop` cleans up if a later step fails (null handles are
@@ -260,6 +308,18 @@ impl TracePass {
             shader::HYBRID_SHADE_COMP,
             "hybrid_shade.comp",
         )?;
+        let gi_shaders = [
+            (shader::GI_TRACE_COMP, "gi_trace.comp"),
+            (
+                shader::GI_UPDATE_IRRADIANCE_COMP,
+                "gi_update_irradiance.comp",
+            ),
+            (shader::GI_UPDATE_DISTANCE_COMP, "gi_update_distance.comp"),
+            (shader::GI_PROBE_STATE_COMP, "gi_probe_state.comp"),
+        ];
+        for (i, (spirv, name)) in gi_shaders.into_iter().enumerate() {
+            this.gi_pipelines[i] = create_compute(d, this.pipeline_layout, spirv, name)?;
+        }
 
         let count = u32::try_from(frames_in_flight)?;
         let pool_sizes = [
@@ -268,7 +328,16 @@ impl TracePass {
                 .descriptor_count(count),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(3 * count),
+                .descriptor_count(5 * count),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(count),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(2 * count),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(2 * count),
         ];
         let layouts = vec![this.set_layout; frames_in_flight];
         // SAFETY: valid device and create infos; the pool is sized for exactly these sets.
@@ -304,6 +373,23 @@ impl TracePass {
         let mesh_info = whole(res.mesh_infos);
         let instance_info = whole(bindings.instance_data);
         let lights_info = whole(bindings.lights);
+        let gi_params_info = whole(bindings.gi_params);
+        let gi_probes_info = whole(res.gi_probes);
+        let gi_rays_info = whole(res.gi_rays);
+        let image = |view| {
+            [vk::DescriptorImageInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::GENERAL)]
+        };
+        let irradiance = image(res.gi_irradiance);
+        let distance = image(res.gi_distance);
+        let image_write = |binding, ty, info| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(binding)
+                .descriptor_type(ty)
+                .image_info(info)
+        };
         let tlases = [bindings.tlas];
         // AS descriptors are not an image or buffer, so their info goes in an extension
         // struct chained onto the write (and the count must be set explicitly).
@@ -326,6 +412,17 @@ impl TracePass {
             storage(2, &mesh_info),
             storage(4, &instance_info),
             storage(5, &lights_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(6)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&gi_params_info),
+            image_write(7, vk::DescriptorType::SAMPLED_IMAGE, &irradiance),
+            image_write(8, vk::DescriptorType::SAMPLED_IMAGE, &distance),
+            storage(9, &gi_probes_info),
+            storage(10, &gi_rays_info),
+            image_write(11, vk::DescriptorType::STORAGE_IMAGE, &irradiance),
+            image_write(12, vk::DescriptorType::STORAGE_IMAGE, &distance),
         ];
         // SAFETY: the set is not in use by the GPU (see doc comment); the TLAS and
         // buffers are valid and outlive every use of the set (the renderer rewrites the
@@ -386,6 +483,56 @@ impl TracePass {
     }
 }
 
+impl TracePass {
+    /// Record one DDGI pass over `probes` probes of the batch with `rays` rays each
+    /// (`GiPass` says the dispatch shape), using frame `frame`'s set. `push`: the frame's
+    /// trace push constants (the probe trace samples textures with its LOD bias).
+    #[allow(clippy::too_many_arguments)] // all distinct per-dispatch inputs
+    pub fn record_gi(
+        &self,
+        cmd: vk::CommandBuffer,
+        frame: usize,
+        textures: vk::DescriptorSet,
+        gbuffer: vk::DescriptorSet,
+        push: &TracePushConstants,
+        pass: GiPass,
+        probes: u32,
+        rays: u32,
+    ) {
+        let groups = match pass {
+            GiPass::Trace => (rays.div_ceil(GROUP_SIZE), probes.div_ceil(GROUP_SIZE)),
+            GiPass::UpdateIrradiance | GiPass::UpdateDistance => (probes, 1),
+            GiPass::ProbeState => (probes.div_ceil(64), 1),
+        };
+        let bytes = push.to_bytes();
+        // SAFETY: `cmd` is recording; pipeline, layout and sets are valid and compatible;
+        // the push constant bytes match the declared range.
+        unsafe {
+            self.device.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.gi_pipelines[pass as usize],
+            );
+            self.device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[self.sets[frame], textures, gbuffer],
+                &[],
+            );
+            self.device.cmd_push_constants(
+                cmd,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &bytes,
+            );
+            self.device.cmd_dispatch(cmd, groups.0, groups.1, 1);
+        }
+    }
+}
+
 impl Drop for TracePass {
     fn drop(&mut self) {
         // SAFETY: the Renderer waits for the device to be idle before dropping. Destroying
@@ -394,6 +541,9 @@ impl Drop for TracePass {
             self.device.destroy_descriptor_pool(self.pool, None);
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline(self.hybrid_pipeline, None);
+            for pipeline in self.gi_pipelines {
+                self.device.destroy_pipeline(pipeline, None);
+            }
             self.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             self.device

@@ -632,7 +632,10 @@ mod tests {
         let r = registry.resource("RenderSettings").unwrap();
         // DDGI on by default (Balanced), 128 rays, probes hidden.
         let d = RenderSettings::default();
-        assert_eq!((d.gi, d.gi_rays_per_probe, d.gi_probes), (GiMode::Ddgi, 128, false));
+        assert_eq!(
+            (d.gi, d.gi_rays_per_probe, d.gi_probes),
+            (GiMode::Ddgi, 128, false)
+        );
         r.set_path(&mut world, "gi", Value::from("Off")).unwrap();
         r.set_path(&mut world, "gi_rays_per_probe", Value::Int(64))
             .unwrap();

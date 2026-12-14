@@ -1,0 +1,4 @@
+// DDGI pass 2a: blend the probe rays into the irradiance atlas (8 x 8 texels per probe,
+// plus its border). The code is shared with the distance update: see gi_update.glsl.
+#version 460
+#include "gi_update.glsl"

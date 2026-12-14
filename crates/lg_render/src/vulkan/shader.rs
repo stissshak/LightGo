@@ -16,6 +16,14 @@ pub const RT_SCENE_COMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt_sc
 /// SPIR-V of `shaders/hybrid_shade.comp` (the raster path's shading pass).
 pub const HYBRID_SHADE_COMP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/hybrid_shade.comp.spv"));
+/// SPIR-V of the DDGI passes (`shaders/gi_*.comp`, see `gi/mod.rs`).
+pub const GI_TRACE_COMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gi_trace.comp.spv"));
+pub const GI_UPDATE_IRRADIANCE_COMP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_irradiance.comp.spv"));
+pub const GI_UPDATE_DISTANCE_COMP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gi_update_distance.comp.spv"));
+pub const GI_PROBE_STATE_COMP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gi_probe_state.comp.spv"));
 /// SPIR-V of the raster visibility pass (`shaders/gbuffer_raster.*`, `raster_pass.rs`).
 pub const GBUFFER_RASTER_VERT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/gbuffer_raster.vert.spv"));

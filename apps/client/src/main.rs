@@ -35,7 +35,7 @@
 //!   (`LIGHTGO_SCREENSHOT_DELAY_SECS=3` waits longer, e.g. for the denoiser to converge).
 //! - `LIGHTGO_DEBUG_VIEW=motion` starts with a renderer debug view: `final`, `noisy`,
 //!   `lighting`, `motion`, `history`, `variance`, `normals`, `depth`, `gradient`,
-//!   `reflections` (the
+//!   `reflections`, `gi` (the
 //!   `RenderSettings` resource; tools can change it live with `set_resource`).
 //!   `LIGHTGO_DENOISE=0` starts with the denoiser off, `LIGHTGO_TEMPORAL_GRADIENTS=0`
 //!   without A-SVGF's temporal gradients; `LIGHTGO_SHADOW_SAMPLES=1`
@@ -45,7 +45,10 @@
 //!   `LIGHTGO_AA=off|fxaa|smaa|taa`, `LIGHTGO_RENDER_SCALE=0.67` (0.5..1),
 //!   `LIGHTGO_SHARPEN=0.5` (CAS, 0..1), `LIGHTGO_PRIMARY=raster|rt` (primary visibility:
 //!   the hybrid raster path or a primary ray, docs/learn/18), `LIGHTGO_REFLECTIONS=on|off`
-//!   or a roughness cutoff like `0.4` (ray traced reflections, docs/learn/19). The saved choice lives in `client_settings.json`
+//!   or a roughness cutoff like `0.4` (ray traced reflections, docs/learn/19),
+//!   `LIGHTGO_GI=ddgi|off` (global illumination probes, docs/learn/20),
+//!   `LIGHTGO_GI_RAYS=64` (rays per probe, 16..256), `LIGHTGO_GI_PROBES=1` (draw the
+//!   probes; the `gi` debug view shows the GI alone). The saved choice lives in `client_settings.json`
 //!   in the user config folder (`LIGHTGO_CLIENT_SETTINGS=file.json` moves it).
 //! - `LIGHTGO_WINDOW_SIZE=1920x1080` opens the window at that size (benchmarks).
 //! - `LIGHTGO_AUTO_STRAFE=1.5` (offline) holds strafe right/left, switching direction
@@ -467,6 +470,7 @@ impl App for Client {
         renderer.set_level_instances(&self.level_instances)?;
         renderer.set_denoise_settings(&denoise_settings(session.world()));
         renderer.set_post_settings(&post_settings(session.world()));
+        renderer.set_gi(&gi_settings(session.world(), renderer.level_bounds()));
         // The player (F4-F6) or a tool changed the graphics options: remember the choice.
         let graphics = settings::Graphics::of(
             &session
@@ -770,6 +774,18 @@ fn init_render_settings(world: &mut World) -> settings::Graphics {
             },
         }
     }
+    if let Some(name) = env("LIGHTGO_GI") {
+        match lg_engine::GiMode::from_name(&name) {
+            Some(mode) => settings.gi = mode,
+            None => log::warn!("LIGHTGO_GI={name:?} unknown; one of: off, ddgi (on)"),
+        }
+    }
+    if let Some(n) = env("LIGHTGO_GI_RAYS").and_then(|v| v.trim().parse::<u32>().ok()) {
+        settings.gi_rays_per_probe = n.clamp(16, 256);
+    }
+    if let Ok(v) = std::env::var("LIGHTGO_GI_PROBES") {
+        settings.gi_probes = matches!(v.trim(), "1" | "true" | "on" | "yes");
+    }
     if let Some(name) = env("LIGHTGO_AA") {
         match lg_engine::AntiAliasing::from_name(&name) {
             Some(aa) => settings.aa = aa,
@@ -858,6 +874,39 @@ fn post_settings(world: &World) -> lg_render::PostSettings {
         },
         reflections: s.reflections,
         reflection_cutoff: s.reflection_cutoff,
+    }
+}
+
+/// The world's GI for the renderer (docs/learn/20): off with `RenderSettings.gi = Off`;
+/// else the level's first enabled `GiVolume`, or a volume fitted around the renderer's
+/// level bounds (`lg_engine::gi_source`), as a probe grid plus its tuning. Same mapping
+/// in the client and the editor.
+fn gi_settings(world: &World, level_bounds: Option<(Vec3, Vec3)>) -> lg_render::GiSettings {
+    let s = world
+        .resource::<RenderSettings>()
+        .copied()
+        .unwrap_or_default();
+    let off = lg_render::GiSettings::default();
+    if s.gi == lg_engine::GiMode::Off {
+        return off;
+    }
+    let Some((grid, v)) = lg_engine::gi_source(world, level_bounds).grid() else {
+        return off;
+    };
+    lg_render::GiSettings {
+        enabled: true,
+        volume: lg_render::GiVolumeDesc {
+            origin: grid.origin,
+            spacing: grid.spacing,
+            counts: grid.counts,
+            rays_per_probe: v.rays_per_probe,
+            hysteresis: v.hysteresis,
+            normal_bias: v.normal_bias,
+            view_bias: v.view_bias,
+            intensity: v.intensity,
+        },
+        rays_per_probe: s.gi_rays_per_probe,
+        show_probes: s.gi_probes,
     }
 }
 

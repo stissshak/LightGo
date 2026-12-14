@@ -55,6 +55,8 @@ use crate::dynamic::{
     DynamicInstance, DynamicMeshes, FrameInstances, GpuInstanceData, MaterialDesc, MeshHandle,
     grown_capacity,
 };
+use crate::gi::GiSettings;
+use crate::gi::pass::{GiResources, GiState};
 use crate::gpu_timer::{GpuPassTime, GpuTimer, PassAccumulator};
 use crate::lights::{Environment, FrameLights, GpuLight, Light, LightingState};
 use crate::overlay::Overlay;
@@ -65,7 +67,7 @@ use crate::scene::{GpuMesh, GpuScene, ShadingTables};
 use crate::screenshot;
 use crate::textures::{FIRST_FREE_SLOT, TextureArray};
 use crate::trace_pass::{
-    FrameBindings, STORAGE_FORMAT, TracePass, TracePushConstants, TraceResources,
+    FrameBindings, GiPass, STORAGE_FORMAT, TracePass, TracePushConstants, TraceResources,
 };
 use crate::vulkan::accel;
 use crate::vulkan::device::Device;
@@ -119,6 +121,9 @@ pub struct WaitStats {
     pub denoise_gpu: Duration,
     /// GPU time of anti-aliasing, upscaling and sharpening, summed over `traced` frames.
     pub post_gpu: Duration,
+    /// GPU time of the DDGI probe passes (trace, update, probe state), summed over
+    /// `traced` frames (0 with GI off). The lookups are part of `trace_gpu`.
+    pub gi_gpu: Duration,
     /// Frames whose `trace_gpu` was measured (0 if the GPU has no timestamps).
     pub traced: u32,
 }
@@ -266,6 +271,11 @@ pub struct Renderer {
     gpu_lights: Vec<GpuLight>,
     /// Frames rendered so far: seeds the per-frame noise of soft shadows.
     frame_counter: u32,
+    /// DDGI (docs/learn/20): the settings and per-frame decisions ([`Renderer::set_gi`]).
+    gi: GiState,
+    /// The probe atlases, buffers and per-frame parameters (bound in the trace pass's
+    /// set 0, bindings 6-12).
+    gi_resources: GiResources,
     /// Mesh-info + material tables for the shader: scene meshes, then dynamic meshes.
     tables: ShadingTables,
     /// The loaded scene (empty until [`Renderer::load_scene`]).
@@ -336,6 +346,8 @@ impl Renderer {
             .map(|i| FrameLights::new(&device, &allocator, i))
             .collect::<Result<Vec<_>>>()?;
         let textures = TextureArray::new(&instance, &device, &allocator)?;
+        let gi_resources =
+            GiResources::new(&instance.instance, &device, &allocator, FRAMES_IN_FLIGHT)?;
         let denoiser = Denoiser::new(&device)?;
         let post = PostProcessor::new(&device, &allocator, denoiser.set_layout)?;
         let trace_pass = TracePass::new(
@@ -386,6 +398,8 @@ impl Renderer {
             lighting: LightingState::new(),
             gpu_lights: Vec::new(),
             frame_counter: 0,
+            gi: GiState::default(),
+            gi_resources,
             tables,
             scene,
             dynamic,
@@ -531,6 +545,50 @@ impl Renderer {
         self.lighting.set(lights, environment);
     }
 
+    /// Set the global illumination (DDGI probes, docs/learn/20) drawn from now on. Cheap:
+    /// call it every frame. Changing the probe grid (position, spacing, counts) throws the
+    /// probes away and they relight over the next ~half second; tuning values (biases,
+    /// hysteresis, intensity, rays) apply immediately. Off by default.
+    pub fn set_gi(&mut self, settings: &GiSettings) {
+        self.gi.set(settings);
+    }
+
+    /// The GI settings in use.
+    #[must_use]
+    pub fn gi_settings(&self) -> GiSettings {
+        self.gi.settings()
+    }
+
+    /// The world-space box around every level instance (the loaded scene's meshes as
+    /// placed by `load_scene` / [`Renderer::set_level_instances`]; dynamic instances do
+    /// not count), or `None` without level geometry. Apps fit the automatic GI volume
+    /// around it (`lg_engine::gi::auto_fit`).
+    #[must_use]
+    pub fn level_bounds(&self) -> Option<(lg_math::Vec3, lg_math::Vec3)> {
+        let mut out: Option<(lg_math::Vec3, lg_math::Vec3)> = None;
+        for inst in &self.scene.instances {
+            let mesh = inst.instance_custom_index_and_mask.low_24() as usize;
+            let Some(gpu) = self.scene.meshes.get(mesh) else {
+                continue;
+            };
+            if gpu.local_aabb.is_empty() {
+                continue;
+            }
+            // The instance's 3x4 row-major matrix -> a glam (column-major) Mat4.
+            let m = inst.transform.matrix;
+            let matrix = Mat4::from_cols_array(&[
+                m[0], m[4], m[8], 0.0, m[1], m[5], m[9], 0.0, m[2], m[6], m[10], 0.0, m[3], m[7],
+                m[11], 1.0,
+            ]);
+            let b = gpu.local_aabb.transformed(&matrix);
+            out = Some(match out {
+                None => (b.min, b.max),
+                Some((lo, hi)) => (lo.min(b.min), hi.max(b.max)),
+            });
+        }
+        out
+    }
+
     /// Hand over an egui frame (from `egui::Context::run_ui` + `tessellate`): drawn by the
     /// next [`Renderer::render_frame`], last, on top of everything (feature `egui`).
     ///
@@ -625,10 +683,11 @@ impl Renderer {
         self.tables = tables;
         self.scene = gpu;
         self.write_descriptor_sets();
-        // A new level: nothing of the old one's history or motion applies.
+        // A new level: nothing of the old one's history, motion or probes applies.
         self.level_keys.clear();
         self.motion.clear();
         self.history.invalidate();
+        self.gi.invalidate();
         Ok(())
     }
 
@@ -749,6 +808,7 @@ impl Renderer {
                 self.pass_times.add(label, t);
                 match label {
                     "trace" | "raster" | "shade" => self.wait_stats.trace_gpu += t,
+                    "gi_trace" | "gi_update" | "gi_probes" => self.wait_stats.gi_gpu += t,
                     "gradient" | "grad_filter" | "temporal" | "variance" | "atrous"
                     | "composite" => {
                         self.wait_stats.denoise_gpu += t;
@@ -762,6 +822,12 @@ impl Renderer {
             .lighting
             .encode(self.frame_counter, &mut self.gpu_lights);
         self.frame_lights[self.frame_index].write(&header, &self.gpu_lights)?;
+        // ...and the GI parameters (decided now: which probes, reset or not).
+        let gi_frame = self.gi.frame(
+            self.denoise_settings.debug_view == crate::DebugView::GiIrradiance,
+            self.gi_resources.layout.per_row,
+        );
+        self.gi_resources.params[self.frame_index].write(0, &[gi_frame.params])?;
         // Same moment for the overlay: this slot's vertex buffer is no longer read by the
         // GPU, so it can be overwritten (or replaced by a bigger one).
         let overlay_vertices = params.overlay.map_or(&[][..], Overlay::vertices);
@@ -967,6 +1033,37 @@ impl Renderer {
         let raster_primary = post_settings.primary == PrimaryVisibility::Raster;
         if let Some(timer) = &mut self.gpu_timer {
             timer.record_start(cmd, self.frame_index);
+        }
+        // DDGI probe update (docs/learn/20), before anything shades the scene: the
+        // shading pass (and the reflection rays) read the probes this updates.
+        if let Some((_, probes, rays)) = gi_frame.batch {
+            if gi_frame.reset {
+                self.gi_resources.record_clear(device, cmd);
+            }
+            let mut gi_pass = |pass, label: Option<&'static str>| {
+                self.trace_pass.record_gi(
+                    cmd,
+                    self.frame_index,
+                    self.textures.set,
+                    self.denoiser.set,
+                    &push,
+                    pass,
+                    probes,
+                    rays,
+                );
+                // Each pass reads what the previous one wrote (rays -> atlases -> probe
+                // states); the last barrier makes the atlases visible to the shading.
+                record_compute_barrier(device, cmd);
+                if let (Some(timer), Some(label)) = (&mut self.gpu_timer, label) {
+                    timer.mark(cmd, self.frame_index, label);
+                }
+            };
+            gi_pass(GiPass::Trace, Some("gi_trace"));
+            // The two atlas updates write different images: no barrier needed between
+            // them, but one dispatch after the other on one queue is simplest.
+            gi_pass(GiPass::UpdateIrradiance, None);
+            gi_pass(GiPass::UpdateDistance, Some("gi_update"));
+            gi_pass(GiPass::ProbeState, Some("gi_probes"));
         }
         if raster_primary {
             // Hybrid renderer (docs/learn/18): rasterize which triangle each pixel sees,
@@ -1382,11 +1479,16 @@ impl Renderer {
             f,
             &TraceResources {
                 mesh_infos: self.tables.mesh_infos.buffer,
+                gi_irradiance: self.gi_resources.irradiance.view,
+                gi_distance: self.gi_resources.distance.view,
+                gi_probes: self.gi_resources.probes.buffer,
+                gi_rays: self.gi_resources.rays.buffer,
             },
             FrameBindings {
                 tlas: instances.tlas.accel.handle,
                 instance_data: instances.data.buffer,
                 lights: self.frame_lights[f].buffer.buffer,
+                gi_params: self.gi_resources.params[f].buffer,
             },
         );
     }

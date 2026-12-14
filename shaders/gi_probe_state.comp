@@ -1,0 +1,73 @@
+// DDGI pass 3: probe relocation and classification (Majercik et al. 2021, "Scaling Probe-
+// Based Real-Time Dynamic Global Illumination for Production"; docs/learn/20, "Probes in
+// walls").
+//
+// A regular grid ignores the level: some probes end up inside walls or crates. Such a
+// probe sees only the *inside* of the mesh (all its rays hit back faces): its irradiance
+// is black and its distances tiny, and every surface near it would pick up that darkness
+// (or, worse, light from the wrong side). One invocation per probe of the batch:
+//
+// 1. Count this frame's backface hits and find the closest backface and frontface hits.
+// 2. Relocation (only for a while after a reset, `gi_params2.z`): if more than 25% of the
+//    rays hit back faces, the probe is inside geometry: move it through the closest back
+//    face (out of the mesh), a little past it. If instead a front face is closer than
+//    MIN_FRONT, push the probe away from it (a probe touching a wall gives that wall
+//    noisy, self-occluded lighting). Offsets stay within 45% of the spacing, so a probe
+//    never leaves its own grid cell and the trilinear lookup stays valid.
+// 3. Classification: still mostly backfaces -> INACTIVE (lookups skip it); otherwise
+//    ACTIVE. Inactive probes keep tracing, so one that a moving wall uncovers comes back.
+//
+// Relocation stops after the first updates because its inputs are noisy (random ray
+// directions each frame): run forever, a probe near a wall would wander back and forth.
+#version 460
+#include "gi_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// CPU copy and tests of the thresholds: gi/math.rs.
+const float BACKFACE_FRACTION = 0.25;
+const float MAX_OFFSET = 0.45;  // of the spacing, per axis
+
+void main() {
+    uint slot = gl_GlobalInvocationID.x;
+    if (slot >= gi_update.z) {
+        return;
+    }
+    uint probe = (gi_update.y + slot) % gi_counts.w;
+    uint rays = gi_update.x;
+    uint backfaces = 0u;
+    float closest_back = 1e30;
+    vec3 closest_back_dir = vec3(0.0);
+    float closest_front = 1e30;
+    vec3 closest_front_dir = vec3(0.0);
+    for (uint r = 0u; r < rays; ++r) {
+        float d = gi_rays[slot * rays + r].a;
+        if (d < 0.0) {
+            backfaces += 1u;
+            float real = -d / GI_BACKFACE_SCALE;
+            if (real < closest_back) {
+                closest_back = real;
+                closest_back_dir = gi_ray_direction(r);
+            }
+        } else if (d < closest_front) {
+            closest_front = d;
+            closest_front_dir = gi_ray_direction(r);
+        }
+    }
+    bool inside = float(backfaces) > BACKFACE_FRACTION * float(rays);
+    vec4 data = gi_probe_data[probe];
+    vec3 offset = data.xyz;
+    float min_spacing = min(min(gi_spacing.x, gi_spacing.y), gi_spacing.z);
+    // Closer than this to a front face, the probe is pushed away (as in RTXGI).
+    float min_front = 0.2 * min_spacing;
+    if (gi_params2.z != 0.0) {
+        if (inside) {
+            offset += closest_back_dir * (closest_back + 0.5 * min_front);
+        } else if (closest_front < min_front) {
+            offset -= closest_front_dir * (min_front - closest_front);
+        }
+        offset = clamp(offset, -MAX_OFFSET * gi_spacing.xyz, MAX_OFFSET * gi_spacing.xyz);
+    }
+    float state = inside ? GI_PROBE_INACTIVE : GI_PROBE_ACTIVE;
+    gi_probe_data[probe] = vec4(offset, state);
+}
