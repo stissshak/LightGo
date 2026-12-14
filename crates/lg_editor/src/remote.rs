@@ -2,7 +2,7 @@
 //! `lightgo-mcp` edits the *same* scene as the human at the keyboard, live, with one undo
 //! stack. See `docs/learn/11-editor.md`.
 //!
-//! Differences to the client's hooks (`apps/client/src/remote.rs`):
+//! Differences to the client's hooks (`crates/lg_client/src/remote.rs`):
 //!
 //! - Commands run through the editor's own `History` (`pump_with_history`): Ctrl+Z undoes
 //!   the LLM's last edit, the LLM's `undo` undoes the human's.

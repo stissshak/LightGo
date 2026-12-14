@@ -191,7 +191,7 @@ impl Session for Game {
     }
 
     fn title(&self) -> String {
-        "LightGo".to_owned()
+        lg_game::project::name().to_owned()
     }
 
     fn world(&self) -> &World {

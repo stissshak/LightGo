@@ -4,7 +4,7 @@
 //! options ([`Input`]) and the perf overlay mode ([`perf_overlay`], F3). The pause menu
 //! (`menu.rs`) edits all of them.
 //!
-//! Stored like the editor's settings (`apps/editor/src/settings.rs`): a small JSON file
+//! Stored like the editor's settings (`crates/lg_editor/src/settings.rs`): a small JSON file
 //! in the user's config folder, `client_settings.json` (`lg_core::config` has the
 //! per-OS folders), or wherever `LIGHTGO_CLIENT_SETTINGS` points.
 //!

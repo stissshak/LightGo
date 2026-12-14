@@ -25,7 +25,7 @@ Code map:
 | `shaders/rt_scene.comp` | everything per pixel: alpha test, LOD, normal mapping, BRDF, ambient |
 | `apps/levelgen/src/textures.rs` | procedural tile/brick/plank texture sets for the test level |
 | `crates/lg_game/src/level.rs` | `mesh_libraries`: extra glTF files, prefixed mesh names |
-| `apps/editor/src/main.rs` | Assets > "Import glTF…" at run time (`import_library`) |
+| `crates/lg_editor/src/lib.rs` | Assets > "Import glTF…" at run time (`import_library`) |
 | `scripts/fetch_sample_assets.{sh,ps1}` | downloads Khronos sample models (see `assets/external/LICENSES.md`) |
 | `scenes/pbr_demo.json` | test level + DamagedHelmet, MetalRoughSpheres, AlphaBlendModeTest, FlightHelmet |
 

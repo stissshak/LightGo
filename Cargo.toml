@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*"]
+# crates/: the engine (libraries). apps/: binaries (launchers, tools). games/: games built
+# on the engine (the arena). Standalone game projects live in their own folders and
+# workspaces (`lightgo new`, docs/learn/21-game-projects.md).
+members = ["crates/*", "apps/*", "games/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -27,6 +30,13 @@ lg_audio = { path = "crates/lg_audio" }
 # No default features here: the simulation crates only need the zone macros. Apps add
 # `features = ["report"]` (benchmark reports) and forward their own `profile` feature.
 lg_profile = { path = "crates/lg_profile", default-features = false }
+# The client and editor as libraries (apps/client and apps/editor launch them).
+lg_client = { path = "crates/lg_client" }
+lg_editor = { path = "crates/lg_editor" }
+# The facade game projects depend on (headless unless its client/editor features are on).
+lightgo = { path = "crates/lightgo" }
+# Games built on the engine.
+arena = { path = "games/arena" }
 
 # External
 ash = "0.38"

@@ -1,0 +1,47 @@
+[package]
+name = "lightgo"
+description = "LightGo for game projects: one dependency that re-exports the engine crates a game needs, the game project API (`Game`, `GamePlugin`) and the launchers (`run`, `run_server`, `run_client`, `run_editor`). Unstable first version."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Always headless: the server launcher and everything below it never link a GPU, window or
+# audio crate. The windowed launchers are optional features, OFF by default:
+#
+#   lightgo = { path = "...", features = ["client", "editor"] }   # a game's main binary
+#
+# Why off by default? Cargo *unifies* features: if any package in a build enables
+# `lightgo/client`, every package of that build that depends on `lightgo` gets it. Inside
+# the engine workspace that would quietly link the renderer and audio into the dedicated
+# server (`apps/server`). So no engine package enables these features; game projects
+# (their own workspace) do. CI checks them with `cargo check -p lightgo --features
+# client,editor`. See docs/learn/21-game-projects.md.
+[features]
+client = ["dep:lg_client"]
+editor = ["dep:lg_editor"]
+# Tracy zones (server tick, ECS systems; plus the client/editor ones when those features
+# are on). Off by default. See docs/learn/22-profiling.md.
+profile = ["lg_profile/profile", "lg_client?/profile", "lg_editor?/profile"]
+
+[dependencies]
+lg_core.workspace = true
+lg_math.workspace = true
+lg_ecs.workspace = true
+lg_reflect.workspace = true
+lg_command.workspace = true
+lg_assets.workspace = true
+lg_engine.workspace = true
+lg_net.workspace = true
+lg_game.workspace = true
+log.workspace = true
+anyhow.workspace = true
+# Ctrl+C / SIGTERM handler for the dedicated server (clean shutdown: send disconnects).
+ctrlc.workspace = true
+# Profiling: Tracy init and a frame mark per server tick (no-ops without `profile`).
+lg_profile.workspace = true
+lg_client = { workspace = true, optional = true }
+lg_editor = { workspace = true, optional = true }
+
+[lints]
+workspace = true

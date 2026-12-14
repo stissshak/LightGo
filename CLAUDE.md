@@ -32,8 +32,15 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
 - `crates/lg_game`: rules shared by client and server (level collision, spawns, server
   combat + lag compensation, client weapon prediction/effects/HUD data, aim bot) + the
   `GameServer` tick and `NetSession` client frame. Headless; same libm `clippy.toml` guard.
-- `apps/client`: game client binary (`game.rs` = local simulation, `main.rs` = window glue).
-- `apps/server`: headless dedicated server binary (+ `examples/bot_client.rs` test bot).
+- `crates/lg_client`: the game client as a library (`run(game, args)`; `game.rs` = simple
+  local simulation, `net_game.rs` = local/online play, `lib.rs` = window glue).
+- `crates/lg_editor`: the editor as a library (`run(game, args)`).
+- `crates/lightgo`: facade for game projects (re-exports, `Game`/`GamePlugin`, `run`,
+  `run_server`; `run_client`/`run_editor` behind features no workspace package enables).
+- `games/arena`: the arena game (`arena::game()`), launched by the apps below.
+- `apps/client`, `apps/editor`: thin launchers of the arena in `lg_client` / `lg_editor`.
+- `apps/server`: headless dedicated server launcher (+ `examples/bot_client.rs` test bot).
+- `apps/lightgo-cli`: `lightgo new <path>` game project generator (`template/`).
 - `apps/mcp`: `lightgo-mcp`, the MCP (LLM) server over stdio; live via `lg_remote` or offline.
 - `apps/levelgen`: writes `assets/levels/test_level.glb` (box-only test level).
 - `shaders/`: GLSL, compiled to SPIR-V with `glslc` (from shaderc).

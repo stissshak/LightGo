@@ -1,0 +1,15 @@
+[package]
+name = "arena"
+description = "The arena shooter: LightGo's first game built on the game project API (`arena::game()`), launched by apps/client, apps/server and apps/editor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Only the headless `lightgo` facade (no `client`/`editor` features): the dedicated server
+# links this crate, so it must never pull in a renderer, window or audio crate.
+[dependencies]
+lightgo.workspace = true
+
+[lints]
+workspace = true

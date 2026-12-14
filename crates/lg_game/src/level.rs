@@ -25,32 +25,30 @@ use lg_engine::lights::default_sun;
 use lg_engine::{AabbWorld, BoxCollider, DirectionalLight, Environment, StaticMesh};
 use lg_math::Transform;
 
-/// The level loaded when `LIGHTGO_LEVEL` is not set, relative to the workspace root.
+/// The engine's default level, relative to an asset root: the box-only test level
+/// (`apps/levelgen`). It is also the *mesh library* of every scene-file level (see
+/// [`load_level`]), so scene files can name its meshes (`crate_cube/0`, ...).
 pub const DEFAULT_LEVEL: &str = "assets/levels/test_level.glb";
 
-/// `LIGHTGO_LEVEL`, or the default test level. Relative paths are tried from the current
-/// directory first, then from the workspace root (so `cargo run` works from anywhere in
-/// the repository).
+/// `LIGHTGO_LEVEL`, else the installed game's default level ([`crate::project`]), else
+/// [`DEFAULT_LEVEL`]. Relative paths are tried from the current directory first, then in
+/// the asset roots: the game project, then the engine (`lg_core::paths`), so `cargo run`
+/// works from anywhere in the repository or the game folder.
 #[must_use]
 pub fn level_path() -> PathBuf {
     let path = std::env::var_os("LIGHTGO_LEVEL")
-        .map_or_else(|| PathBuf::from(DEFAULT_LEVEL), PathBuf::from);
+        .filter(|v| !v.is_empty())
+        .map_or_else(
+            || PathBuf::from(crate::project::default_level()),
+            PathBuf::from,
+        );
     resolve_from_root(path)
 }
 
-/// `path` as is if it exists (or is absolute), else relative to the workspace root if
-/// it exists there.
+/// `path` as is if it exists (or is absolute), else in the first asset root that has it
+/// (see `lg_core::paths::resolve`); unchanged if none has it, so the load error names it.
 fn resolve_from_root(path: PathBuf) -> PathBuf {
-    if path.is_relative() && !path.exists() {
-        // CARGO_MANIFEST_DIR is crates/lg_game at compile time: two levels up is the root.
-        let from_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(&path);
-        if from_root.exists() {
-            return from_root;
-        }
-    }
-    path
+    lg_core::paths::resolve_or_keep(path)
 }
 
 /// The collision world for `level`: one solid box per scene node (its world-space AABB).
@@ -253,14 +251,13 @@ pub fn libraries_json(library: &MeshLibrary) -> serde_json::Value {
         .collect()
 }
 
-/// The project root: the current directory if it holds `assets/`, else this source tree's
-/// root (so `cargo run` works from anywhere in the repository).
+/// The project root: the game project's folder (`lg_core::paths::game_root`): where
+/// its `scenes/` and `assets/` are and the root of the file allowlist given to tools.
+/// Without an installed game: the current directory if it holds `assets/` or `scenes/`,
+/// else the engine's source tree (so `cargo run` works from anywhere in the repository).
 #[must_use]
 pub fn project_root() -> PathBuf {
-    if Path::new("assets").is_dir() {
-        return PathBuf::from(".");
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    lg_core::paths::game_root()
 }
 
 /// Load the mesh libraries `paths` (project-relative, checked by `paths_policy`) and
@@ -370,7 +367,8 @@ pub fn is_scene_path(path: &Path) -> bool {
 /// # Errors
 /// If a file cannot be read or parsed.
 pub fn load_level(path: &Path) -> anyhow::Result<LoadedLevel> {
-    load_level_with(path, &lg_command::ScenePaths::new(project_root()))
+    // The game's file policy: project root + its scene folders (`project::scene_paths`).
+    load_level_with(path, &crate::project::scene_paths())
 }
 
 /// [`load_level`] with an explicit file policy for the scene's `mesh_libraries` (project
