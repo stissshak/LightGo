@@ -42,6 +42,8 @@ const SHUTDOWN_LINGER: Duration = Duration::from_millis(200);
 
 fn main() -> Result<()> {
     lg_core::log_init::init();
+    // Tracy (only with `--features profile`; a no-op otherwise).
+    lg_profile::init("server");
     let port = port_from_args()?;
 
     // Collision + gameplay volumes (jump pads, teleporters) from the level file: a glTF
@@ -132,6 +134,9 @@ fn run(server: &mut GameServer, stop: &AtomicBool) {
             next = now;
         }
         server.tick(now);
+        // One Tracy "frame" per tick: the frame graph then shows tick durations, and a
+        // tick that overran its 15.6 ms budget stands out.
+        lg_profile::frame_mark();
         ticks_since_report += 1;
         next += tick_len;
 

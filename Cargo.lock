@@ -1355,6 +1355,7 @@ name = "lg_ecs"
 version = "0.1.0"
 dependencies = [
  "lg_core",
+ "lg_profile",
 ]
 
 [[package]]
@@ -1364,6 +1365,7 @@ dependencies = [
  "lg_core",
  "lg_ecs",
  "lg_math",
+ "lg_profile",
  "lg_reflect",
  "libm",
  "log",
@@ -1381,6 +1383,7 @@ dependencies = [
  "lg_engine",
  "lg_math",
  "lg_net",
+ "lg_profile",
  "lg_reflect",
  "log",
  "serde_json",
@@ -2564,6 +2567,7 @@ dependencies = [
  "lg_game",
  "lg_math",
  "lg_net",
+ "lg_profile",
  "log",
 ]
 

@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 lg_core.workspace = true
+# Profiler zones around each system (`Schedule::run`); compiled out by default.
+lg_profile.workspace = true
 
 [lints]
 workspace = true

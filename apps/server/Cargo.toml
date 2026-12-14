@@ -18,6 +18,13 @@ lg_game.workspace = true
 log.workspace = true
 anyhow.workspace = true
 ctrlc.workspace = true
+# Profiling (zones, frame marks). Tracy only with `--features profile`.
+lg_profile.workspace = true
+
+[features]
+# `cargo run -p server --features profile`: Tracy zones for every tick (see
+# docs/learn/22-profiling.md). Off by default: no Tracy code in the binary.
+profile = ["lg_profile/profile"]
 
 [lints]
 workspace = true

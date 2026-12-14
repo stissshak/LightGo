@@ -39,7 +39,10 @@ impl Schedule {
 
     /// Run every system once, in insertion order.
     pub fn run(&mut self, world: &mut World) {
-        for (_name, system) in &mut self.systems {
+        for (name, system) in &mut self.systems {
+            // One profiler zone per system, named by its type name (`lg_profile`: nothing
+            // at all unless the app is built with `--features profile`).
+            let _zone = lg_profile::zone_named(name);
             system(world);
         }
     }

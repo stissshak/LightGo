@@ -227,6 +227,7 @@ impl NetSession {
         input: &mut dyn FnMut(Tick, u32) -> PlayerInput,
     ) -> u32 {
         // 1. Network in (the packets, not their meaning yet).
+        let net_in = lg_profile::zone!("net: receive + snapshots");
         self.last_now = Some(now);
         self.transport.update(now);
         if self.transport.is_connected() {
@@ -236,6 +237,8 @@ impl NetSession {
         }
         // 4. Snapshots.
         self.handle_events(now);
+        lg_profile::end(net_in);
+        let predict_zone = lg_profile::zone!("net: predict + send inputs");
 
         let mut predicted = 0;
         let connected = self.transport.is_connected();
@@ -293,7 +296,10 @@ impl NetSession {
             now,
         );
 
+        lg_profile::end(predict_zone);
+
         // 6. Network out.
+        let _zone = lg_profile::zone!("net: send");
         self.transport.flush(now);
         predicted
     }
