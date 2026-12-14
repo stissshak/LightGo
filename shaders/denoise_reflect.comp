@@ -131,10 +131,16 @@ void main() {
     float f_sum = w_self * spec.a / (dist + spec.a);
 
     int samples = int(pc.reflect_params.y);
+    // Half the reflection's blur width (with the hit distance counted as at least a
+    // quarter of the virtual depth: one ray's hit distance is noisy, a contact hit must
+    // not switch reuse off), limited by the curvature like the blur itself.
     float hit_fraction = max(spec.a / (dist + spec.a), REUSE_MIN_HIT_FRACTION);
-    float radius = min(REUSE_BLUR_FRACTION * specular_lobe_angle(roughness) * hit_fraction
-                           / max(pc.reflect_params.x, 1e-6),
-                       REUSE_MAX_RADIUS);
+    float lobe = specular_lobe_angle(roughness);
+    float blur = lobe * hit_fraction / max(pc.reflect_params.x, 1e-6);
+    if (samples > 0 && REUSE_BLUR_FRACTION * blur >= 1.0) {
+        blur = min(blur, lobe / max(2.0 * surface_curvature(p, n, z), 1e-6));
+    }
+    float radius = min(REUSE_BLUR_FRACTION * blur, REUSE_MAX_RADIUS);
     if (samples > 0 && radius >= 1.0) {
         // Rotate the pattern per pixel (IGN, well spread between neighbors) and per frame
         // (golden ratio), so the leftover error is fine noise the temporal pass removes.

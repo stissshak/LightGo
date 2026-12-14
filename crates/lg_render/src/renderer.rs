@@ -48,8 +48,7 @@ use crate::denoise::history::{
 };
 use crate::denoise::pass::{
     DEPTH_NORMAL_FORMAT, DenoiseImages, DenoisePush, Denoiser, FLAG_GRADIENT, FLAG_RESET,
-    FLAG_RESOLVED,
-    MOTION_FORMAT, PING, PONG, Pass, record_compute_barrier,
+    FLAG_RESOLVED, MOTION_FORMAT, PING, PONG, Pass, record_compute_barrier,
 };
 use crate::denoise::{DenoiseSettings, MAX_HISTORY, MOMENTS_ALPHA, math as dmath};
 use crate::dynamic::{

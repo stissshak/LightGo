@@ -48,7 +48,7 @@ pub struct DenoiseSettings {
 }
 
 /// Default [`DenoiseSettings::reflection_reuse`].
-pub const DEFAULT_REFLECTION_REUSE: u32 = 8;
+pub const DEFAULT_REFLECTION_REUSE: u32 = 4;
 /// Largest [`DenoiseSettings::reflection_reuse`].
 pub const MAX_REFLECTION_REUSE: u32 = 16;
 

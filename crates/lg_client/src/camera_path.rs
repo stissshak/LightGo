@@ -129,7 +129,8 @@ impl CameraPath {
     #[must_use]
     pub fn camera(&self, frame: u64) -> Transform {
         let yaw = self.yaw_deg.to_radians();
-        let rotation = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(self.pitch_deg.to_radians());
+        let rotation =
+            Quat::from_rotation_y(yaw) * Quat::from_rotation_x(self.pitch_deg.to_radians());
         let axis = match self.kind {
             PathKind::Still => Vec3::ZERO,
             // The camera's right axis (+X rotated by yaw), level with the floor.
@@ -296,7 +297,10 @@ mod tests {
         let p = CameraPath::parse("strafe pos=1,2,3 yaw=90 pitch=-5 speed=2 amp=0.5").unwrap();
         assert_eq!(p.kind, PathKind::Strafe);
         assert_eq!(p.pos, Vec3::new(1.0, 2.0, 3.0));
-        assert_eq!((p.yaw_deg, p.pitch_deg, p.speed, p.amp), (90.0, -5.0, 2.0, 0.5));
+        assert_eq!(
+            (p.yaw_deg, p.pitch_deg, p.speed, p.amp),
+            (90.0, -5.0, 2.0, 0.5)
+        );
         assert_eq!(CameraPath::parse("still").unwrap().kind, PathKind::Still);
         assert!(CameraPath::parse("fly").is_err());
         assert!(CameraPath::parse("walk pos=1,2").is_err());

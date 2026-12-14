@@ -130,7 +130,7 @@ pub const DEFAULT_REFLECTION_CUTOFF: f32 = 0.6;
 
 /// The default [`RenderSettings::reflection_reuse`] (same as
 /// `lg_render::DEFAULT_REFLECTION_REUSE`).
-pub const DEFAULT_REFLECTION_REUSE: u32 = 8;
+pub const DEFAULT_REFLECTION_REUSE: u32 = 4;
 
 /// How the renderer finds the surface each pixel sees (same variants as
 /// `lg_render::PrimaryVisibility`). See `docs/learn/18-hybrid-rendering.md`.
@@ -587,10 +587,16 @@ mod tests {
                 .is_err()
         );
         // Reflection ray reuse: 8 by default, 0..16.
-        assert_eq!(RenderSettings::default().reflection_reuse, DEFAULT_REFLECTION_REUSE);
+        assert_eq!(
+            RenderSettings::default().reflection_reuse,
+            DEFAULT_REFLECTION_REUSE
+        );
         r.set_path(&mut world, "reflection_reuse", Value::Int(0))
             .unwrap();
-        assert_eq!(world.resource::<RenderSettings>().unwrap().reflection_reuse, 0);
+        assert_eq!(
+            world.resource::<RenderSettings>().unwrap().reflection_reuse,
+            0
+        );
         assert!(
             r.set_path(&mut world, "reflection_reuse", Value::Int(17))
                 .is_err()

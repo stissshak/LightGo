@@ -104,13 +104,55 @@ float specular_lobe_angle(float roughness) {
     return 2.0 * atan(1.7320508 * alpha);
 }
 
+// How fast the surface turns: the largest angle (radians) between this pixel's normal and
+// a direct neighbor's on the same surface (depth within 5%). 0 on flat walls; ~1/R on a
+// sphere R pixels in radius; large on normal-mapped bumps.
+float surface_curvature(ivec2 p, vec3 n, float z) {
+    float k = 0.0;
+    const ivec2 offsets[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+    for (int i = 0; i < 4; ++i) {
+        ivec2 q = p + offsets[i];
+        if (!inside(q)) {
+            continue;
+        }
+        uvec2 dn = imageLoad(gb_depth_normal[pc.cur], q).xy;
+        float z_q = decode_depth(dn);
+        if (z_q > 0.0 && abs(z_q - z) < 0.05 * z) {
+            k = max(k, acos(clamp(dot(n, decode_normal(dn)), -1.0, 1.0)));
+        }
+    }
+    return k;
+}
+
 // How wide (render pixels) a reflection is blurred on screen: the lobe angle seen
 // through the mirror. The reflected point lies hit_distance behind the surface (its
 // virtual image), the lobe spreads it over angle * hit_distance there, and from the
 // camera, (surface_distance + hit_distance) away, that covers angle * hit / (dist + hit)
 // radians. Short hits (contact) are sharp, far ones (sky) blurry: the core idea of
 // NVIDIA's ReBLUR, which sizes its blur this way.
-float reflection_blur_px(float roughness, float surface_distance, float hit_distance) {
+// That holds for a *flat* mirror. A curved one (a metal sphere) shrinks the reflected
+// image: the reflected direction turns 2 * curvature per pixel, so the lobe's angle spans
+// only angle / (2 * curvature) pixels there. The smaller of the two wins, otherwise the
+// spheres of pbr_demo were blurred far beyond their real gloss.
+// CPU copy + tests: denoise/math.rs `reflection_blur_px`.
+float reflection_blur_px(float roughness, float surface_distance, float hit_distance,
+                         float curvature) {
+    float angle = specular_lobe_angle(roughness);
     float f = hit_distance / max(surface_distance + hit_distance, 1e-4);
-    return specular_lobe_angle(roughness) * f / max(pc.reflect_params.x, 1e-6);
+    float flat_px = angle * f / max(pc.reflect_params.x, 1e-6);
+    return min(flat_px, angle / max(2.0 * curvature, 1e-6));
+}
+
+// `reflection_blur_px` at pixel p, measuring the curvature (4 extra G-buffer loads) only
+// where it can matter: the curvature only *lowers* the width, so when the flat-mirror
+// width is already at or below `needed_above` (the caller clamps to at least that) the
+// flat width is the answer. Saves the loads on most pixels.
+float reflection_blur_px_at(ivec2 p, vec3 n, float z, float roughness, float surface_distance,
+                            float hit_distance, float needed_above) {
+    float flat_px = reflection_blur_px(roughness, surface_distance, hit_distance, 0.0);
+    if (flat_px <= needed_above) {
+        return flat_px;
+    }
+    return reflection_blur_px(roughness, surface_distance, hit_distance,
+                              surface_curvature(p, n, z));
 }

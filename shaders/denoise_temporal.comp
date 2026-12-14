@@ -312,8 +312,13 @@ void main() {
     // parallax, short history; the neighbor hit a wall: long history).
     float surface_distance;
     view_ray(p, z, surface_distance);
-    float blur = reflection_blur_px(roughness, surface_distance,
-                                    hit_distance > 0.0 ? hit_distance : SPECULAR_FAR_HIT);
+    // The curvature only lowers the threshold, which is at least 2 px and only used when
+    // the reflection slid (glossy > 0): skip its loads where it cannot matter.
+    float blur = reflection_blur_px_at(p, n, z, roughness, surface_distance,
+                                       hit_distance > 0.0 ? hit_distance : SPECULAR_FAR_HIT,
+                                       parallax > 0.0 && t < 1.0
+                                           ? SPECULAR_PARALLAX_PX / SPECULAR_PARALLAX_BLUR
+                                           : 1e30);
     float threshold = max(SPECULAR_PARALLAX_PX, SPECULAR_PARALLAX_BLUR * blur);
     float glossy = (1.0 - t) * clamp(parallax / threshold, 0.0, 1.0);
     float alpha_s = mix(pc.temporal_alpha, SPECULAR_GLOSSY_ALPHA, glossy);

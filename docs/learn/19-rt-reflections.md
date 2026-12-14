@@ -13,7 +13,11 @@ It is a setting, **off by default** (see "Status" at the end):
 default 0.6). Editor: View > Anti-aliasing > "Ray traced reflections" + cutoff slider.
 Client: `LIGHTGO_REFLECTIONS=on|off` or a number (`LIGHTGO_REFLECTIONS=0.4` = on with
 that cutoff). Tools: `set_resource "RenderSettings" {"reflections": true}`. Debug view:
-`Reflections` (`LIGHTGO_DEBUG_VIEW=reflections`): the specular signal alone.
+`Reflections` (`LIGHTGO_DEBUG_VIEW=reflections`): the specular signal alone, and
+`ReflectionHistory` (`reflection_history`): how many frames the specular history averages.
+Neighbor ray reuse: `RenderSettings.reflection_reuse` (0-16 neighbor rays per pixel,
+default 4, 0 = off), editor slider "Reflection ray reuse", client
+`LIGHTGO_REFLECTION_REUSE=n`, tools `set_resource "RenderSettings" {"reflection_reuse": 8}`.
 
 Read `13` (GGX, split sum), `14` (the denoiser's specular path) and `18` (the shared
 shading code) first.
@@ -27,6 +31,9 @@ Code map:
 | The cutoff in the push constants (offset 236) | `trace_pass.rs` `TracePushConstants::reflection_cutoff` |
 | Settings | `lg_engine::RenderSettings`, `lg_render::PostSettings::reflection_cutoff()` |
 | Temporal accumulation of the reflection | `shaders/denoise_temporal.comp` (the specular history) |
+| Neighbor ray reuse (ratio estimator) | `shaders/denoise_reflect.comp`; samples in `refl_sample`/`refl_weight` (bindings 12/13) |
+| Blur width, curvature, spatial filter | `denoise_common.glsl` `reflection_blur_px`/`surface_curvature`, `denoise_composite.comp` `filtered_specular`; CPU copies + tests in `denoise/math.rs` |
+| Scripted camera + captures for measuring | `crates/lg_client/src/camera_path.rs` (`LIGHTGO_CAMERA_PATH`, `LIGHTGO_CAPTURE*`) |
 
 ## 1. What a glossy surface reflects
 
@@ -330,14 +337,20 @@ lobe blurs the reflection on screen. 75% of a GGX lobe's energy lies within
 point is seen through the mirror at its virtual position `hit_distance` behind the
 surface, so from the camera the blur covers `angle * hit / (distance + hit)` radians.
 Contact reflections (short hit) are sharp, far ones (sky) blurry: the same reasoning
-NVIDIA's ReBLUR uses to size its filters.
+NVIDIA's ReBLUR uses to size its filters. That is the width for a *flat* mirror. On a
+curved one (pbr_demo's metal spheres) the reflected direction turns twice as fast as
+the normal, so the lobe's angle covers only `angle / (2 x curvature)` pixels, where the
+curvature (radians per pixel) is the largest normal change to a direct neighbor on the
+same surface (`surface_curvature`). The smaller of the two widths is used. Without it the
+spheres were blurred as if they were flat walls: visibly too soft, and the sparse taps
+printed a checker pattern on their highlights.
 
 *Neighbor ray reuse with a ratio estimator* (new pass `denoise_reflect.comp`, between
 the trace and the temporal pass; Stachowiak 2015 / Frostbite SSSR). Each pixel keeps
 its reflection ray apart (`refl_sample`: radiance; `refl_weight`: the split-sum weight it
 got, its direction octahedral-encoded in the two alphas; the length is
 `lit_specular.a`). The resolve pass then estimates every pixel's reflection from its own
-ray plus K neighbors' rays (K = `reflection_reuse`, default 8) taken from a Vogel
+ray plus K neighbors' rays (K = `reflection_reuse`, default 4) taken from a Vogel
 (golden-angle) disk of radius half the blur width (at most 16 px), rotated per pixel and
 per frame. A neighbor's ray was drawn from *its* lobe, so it gets the weight
 
@@ -369,15 +382,64 @@ The composite's spatial filter takes 12 taps of a Vogel disk (rotated per pixel 
 per-frame rotation would flicker on screen, this result is not accumulated) of radius
 0.15 x the blur width with a long history, up to 0.35 x with a 1-frame history (the
 temporal pass writes the effective specular history, 1/alpha, into `lit_diffuse.a`),
-capped at 8 px (`specular_filter_radius`): mirrors and contact reflections are not
-blurred at all, a mid-rough metal reflecting the far wall gets the full 8 px.
+capped at 8 px (`specular_filter_radius`): a mid-rough metal reflecting the far wall
+gets the full 8 px. The old fixed kernel stays as the floor (none below roughness 0.08,
+3x3 below 0.2, 5x5 above: one ray per pixel is grainy even where the reflection is
+sharp), and up to a radius of 2.9 px the filter takes every pixel of the square instead
+of the sparse disk (12 sparse taps over a 5x5 print a dither pattern on small
+highlights).
 
 New debug view **Reflection history** (`LIGHTGO_DEBUG_VIEW=reflection_history`, editor
 View menu, `debug_view: "ReflectionHistory"`): how many frames the specular history
 averages, red = 1, green = 1/temporal_alpha (10 frames by default).
-HISTORY_VIEW_PLACEHOLDER
+Strafing past the pillar it shows the pillar yellow (about half the history kept, as
+intended: the reflection does slide), the floor green, and red only where the screen edge
+or a pillar uncovers new floor (disocclusion).
 
-RESULTS_PLACEHOLDER
+**Results** (Balanced, 1920x1080, same scripted paths and metric as above; "still" is the
+per-pixel standard deviation over 30 frames of a standing camera, "strafe"/"walk" the
+RMSE against the held reference, split into grain and lag):
+
+| Scene | still before -> after | moving before -> after: RMSE (grain / lag) |
+|-------|-----------------------|---------------------------------------------|
+| test level pillar, strafe | 0.47 -> 0.46 | 3.02 (1.23 / 2.73) -> **2.23 (0.94 / 2.04)** |
+| test level pillar, walk | | 2.79 (1.20 / 2.49) -> **1.69 (1.01 / 1.39)** |
+| lights_demo pillar, strafe | 1.84 -> 1.43 | 6.41 (3.23 / 5.35) -> **3.83 (2.16 / 3.11)** |
+| pbr_demo spheres, strafe | 0.43 -> 0.44 | 7.11 (6.28 / 2.87) -> 7.14 (6.33 / 2.84) |
+
+(Default `reflection_reuse` 4.) Strafing past the pillar, grain drops by a quarter and the
+lag by a quarter; walking, the error drops by 40%. The remaining grain is not far from
+what the converged image itself has in motion (TAA and shadows: 0.43 with reflections
+off). With `reflection_reuse` 8 the pillar strafe is 2.09 (0.80 / 1.95), with 0 (no
+reuse, only the blur-sized history and filter) 2.73 (1.63 / 2.20): the ratio estimator
+takes the grain, the blur-sized history and filter take the lag. On lights_demo the
+bright green fireflies the old 1-ray history showed on the pillar while strafing are
+gone. pbr_demo is unchanged: its spheres are small and curved, so the curvature limit
+brings every radius back to the old kernel (their reflections really are only a few
+pixels wide), and its whole-image number is dominated by TAA on the sphere silhouettes.
+A first version without the curvature limit was *worse* there (still 0.43 -> 0.54,
+checker pattern on the highlights), which is how the limit came about.
+
+*Ghosting.* Strafing past the lights_demo pillar with the bright spot light reflection on
+its side face: no trail behind the highlight, it stays where the reference has it. The
+longer history is not a ghosting risk here because the clamp box still comes from the raw
+one-ray samples and the history shortens with the parallax relative to the blur width;
+a *mirror* still drops its history after 2 px of sliding as before.
+
+*The DDGI blend near the cutoff* is unchanged: traced and probe-approximated specular
+cross-fade linearly over the last 0.1 of roughness below the cutoff. The resolve output
+is `own + W (resolved - own)` with W containing the blend factor, and the filter only
+touches traced pixels, so everything the new passes add fades out with the blend; no seam
+is visible on pbr_demo's roughness columns.
+
+*Half-resolution tracing* (Frostbite's other half) was left out: the resolve already
+reads full-res samples, and at 1080p the trace costs less than the denoise passes
+(section 7), so halving it saves little while adding an upsample and a checkerboard-
+dependent ratio estimator. It is the next step if 4K or a cheaper GPU needs it.
+
+Presets: Balanced keeps reflections on with `reflection_reuse` 4 (8 and 16 are a little
+cleaner and cost ~0.08 ms per extra ray; see "Cost of the motion fix"); Competitive and Performance keep reflections
+off, so the new passes do not run at all (the resolve is skipped when the cutoff is 0).
 
 ## 7. Cost
 
@@ -416,6 +478,34 @@ reflections add about 1.4 ms here (shade +0.85, denoise +0.6), the worst case am
 test scenes. With reflections off the new code costs nothing (the filter skips pixels
 without a traced reflection).
 
+### Cost of the motion fix (M7e)
+
+Same GPU, 1920x1080 Balanced, GPU ms averaged over 10 log lines, two interleaved runs per
+build (the laptop GPU clocked lower that day: every pass, including untouched ones,
+reads ~1.3x the table above, and the untouched à-trous pass moved by up to 0.1 ms
+between runs, which is the noise level):
+
+| Scene | build | shade | reflect | temporal | composite | added |
+|-------|-------|-------|---------|----------|-----------|-------|
+| test level pillar, strafing | before | 2.63 | - | 0.63 | 0.58 | |
+| | reuse 4 (default) | 2.81 | 0.48 | 0.81 | 0.81 | **+1.07** |
+| | reuse 8 | 2.93 | 0.81 | 0.86 | 0.84 | +1.60 |
+| pbr_demo | before | 3.17 | - | 0.58 | 0.55 | |
+| | reuse 4 (default) | 3.28 | 0.44 | 0.76 | 0.77 | **+0.95** |
+| | reuse 8 | 3.33 | 0.70 | 0.78 | 0.78 | +1.29 |
+
+The resolve costs ~0.17 ms plus ~0.08 ms per borrowed ray (16 rays: ~1.4 ms): five
+scattered image loads per tap make it memory-bound. The rest is spread out: the shading
+pass writes two more images (+0.1-0.2), the temporal pass computes the blur width and
+writes the history length (+0.2), the composite filter is wider and reads the curvature
+(+0.2). That is more than the 0.5 ms the work was meant to stay within; reuse 4 is the
+default because it keeps most of the quality (pillar strafe RMSE 2.24 against 2.09 with 8
+and 3.02 before) for 0.3-0.5 ms less. Ways to get it down later: trace and resolve at half
+resolution (the resolve would then also do the upsampling), skip the resolve on pixels
+whose blur width is under a pixel (already done) and on rough pixels above the DDGI blend,
+store the curvature once instead of computing it in three passes. With reflections off
+(Competitive, Performance) none of this runs.
+
 ## Status
 
 Reflections are **on by default for the Balanced preset** (`QualityPreset::reflections`)
@@ -424,7 +514,11 @@ Performance (frame rate first). Virtual motion keeps the mid-roughness spheres' 
 valid while the camera moves, and the spatial filter removes most of the remaining grain;
 mirror-smooth surfaces stay sharp.
 
-What is still left: moving reflectors/reflected objects (virtual motion assumes a static
+Since M7e the pillars also stay clean while the camera moves (neighbor ray reuse,
+history and filter sized by the reflection's blur width; "Noise while moving").
+
+What is still left: half-resolution tracing, filtering in a view-facing plane (ReBLUR),
+moving reflectors/reflected objects (virtual motion assumes a static
 scene; the clamp catches the error), curved mirrors (the virtual image is only exact for
 flat ones), reflections in the A-SVGF gradients, and a second bounce.
 
