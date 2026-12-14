@@ -19,6 +19,9 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
   casts, projectiles; libm only: see `clippy.toml` in that crate), player ECS glue. Never
   depends on render/platform.
 - `crates/lg_render`: Vulkan backend + render modes.
+- `crates/lg_profile`: `zone!` / `frame_mark` (Tracy only with an app's `--features profile`;
+  compiled out otherwise), frame-time statistics, `PerfMonitor` (perf overlay F3 / editor
+  View > Performance), benchmark reports (`LIGHTGO_BENCH`). Headless. docs/learn/22.
 - `crates/lg_audio`: sound effects on kira (silent fallback without a device / `LIGHTGO_MUTE=1`),
   our own 3D attenuation + panning, footstep tracker, `gen_sounds` example writing
   `assets/sounds/*.wav`. Client/editor only; never a dependency of the server or simulation.

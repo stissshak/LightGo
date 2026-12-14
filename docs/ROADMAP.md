@@ -42,8 +42,13 @@ Mechanics an engine for other people needs so big levels stay fast. Order to be 
 most need the profiler first.
 
 **Measure first**
-- CPU + GPU profiler (e.g. Tracy integration; we already have labeled GPU timer scopes),
-  an in-game perf overlay, and repeatable benchmark scenes in CI-able headless form.
+- Done (docs/learn/22-profiling.md): Tracy CPU + GPU zones behind `--features profile`
+  (`lg_profile`), the in-game perf overlay (F3: Off / FPS / Detailed, saved) and the
+  editor's View > Performance panel, benchmark mode (`LIGHTGO_BENCH`, JSON/CSV reports,
+  `bench_compare`, `scripts/bench_baselines.sh`) with first baselines.
+- Next: calibrated GPU timestamps (`VK_EXT_calibrated_timestamps`) for exact GPU zone
+  placement in Tracy; a headless benchmark for the simulation/server (no GPU) that CI can
+  run.
 
 **Geometry**
 - Mesh LODs: automatic simplification on import (meshoptimizer), LOD selection by screen
