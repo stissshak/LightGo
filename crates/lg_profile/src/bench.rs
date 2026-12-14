@@ -327,8 +327,10 @@ impl BenchRecorder {
 pub struct BenchMeta {
     /// Level or scene file, e.g. `scenes/gi_demo.json`.
     pub scene: String,
-    /// Quality preset or settings description, e.g. `Balanced`.
+    /// Quality preset, e.g. `Balanced` (`Custom` if the settings match none).
     pub preset: String,
+    /// The graphics settings in words, e.g. `TAA + CAS 0.5 (Balanced)`.
+    pub settings: String,
     pub render_res: (u32, u32),
     pub output_res: (u32, u32),
     /// GPU name (`Renderer::gpu_name`).
@@ -385,6 +387,7 @@ impl BenchReport {
             "name": self.name,
             "scene": m.scene,
             "preset": m.preset,
+            "settings": m.settings,
             "render_res": [m.render_res.0, m.render_res.1],
             "output_res": [m.output_res.0, m.output_res.1],
             "gpu_name": m.gpu_name,
@@ -467,6 +470,7 @@ impl BenchReport {
             meta: BenchMeta {
                 scene: text("scene"),
                 preset: text("preset"),
+                settings: text("settings"),
                 render_res: res("render_res"),
                 output_res: res("output_res"),
                 gpu_name: text("gpu_name"),
@@ -790,6 +794,7 @@ mod tests {
         r.finish(BenchMeta {
             scene: "scenes/gi_demo.json".to_owned(),
             preset: "Balanced".to_owned(),
+            settings: "TAA + CAS 0.5 (Balanced)".to_owned(),
             render_res: (1280, 720),
             output_res: (1920, 1080),
             gpu_name: "Test GPU, \"fast\"".to_owned(),

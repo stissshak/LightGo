@@ -187,7 +187,8 @@ impl ClientPerf {
         let (render_res, output_res) = resolution.unwrap_or_default();
         let report = bench.finish(BenchMeta {
             scene: frame.scene,
-            preset: frame.preset,
+            preset: frame.preset_name,
+            settings: frame.preset,
             render_res,
             output_res,
             gpu_name: renderer.gpu_name().to_owned(),
@@ -215,8 +216,10 @@ impl ClientPerf {
 pub struct FrameFacts {
     pub level_instances: usize,
     pub dynamic_instances: usize,
-    /// Quality preset / graphics description.
+    /// Graphics settings in words (overlay; the benchmark's `settings`).
     pub preset: String,
+    /// Quality preset name (benchmark report): `Balanced`, or `Custom`.
+    pub preset_name: String,
     /// Level path (benchmark report).
     pub scene: String,
     /// `vsync` or `mailbox` (benchmark report).

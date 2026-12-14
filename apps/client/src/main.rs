@@ -613,6 +613,12 @@ impl App for Client {
             level_instances: self.level_instances.len(),
             dynamic_instances: self.instances.len(),
             preset: graphics.describe(),
+            preset_name: session
+                .world()
+                .resource::<RenderSettings>()
+                .and_then(RenderSettings::preset)
+                .map_or("Custom", lg_engine::QualityPreset::label)
+                .to_owned(),
             scene: if self.perf.benchmarking() {
                 lg_game::level_path().display().to_string()
             } else {
