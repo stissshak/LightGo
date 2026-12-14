@@ -1,5 +1,10 @@
 //! LightGo editor: edit levels visually, live, together with an LLM.
 //!
+//! A library: [`run`] opens the editor on a game (`lg_game::project::Game`): its scenes
+//! folder, default level and its own registered components. `apps/editor` launches it
+//! with the arena game; a game project through the `lightgo` facade (`mygame editor`,
+//! `docs/learn/21-game-projects.md`).
+//!
 //! ```sh
 //! cargo run -p editor                              # the default test level
 //! cargo run -p editor -- scenes/my_level.json      # a scene file (or another .glb)
@@ -66,7 +71,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use lg_command::{ChangeEvent, ScenePaths};
+use lg_command::ChangeEvent;
 use lg_ecs::Entity;
 use lg_ecs::World;
 use lg_engine::{
@@ -441,13 +446,10 @@ impl App for Editor {
         lg_command::identity::ensure_ids(&mut world);
         log::info!("Loaded {}: {spawned} entit(y/ies)", level_path.display());
 
-        let root = project_root();
-        let paths = match std::env::var("LIGHTGO_MCP_ALLOW") {
-            Ok(list) if !list.trim().is_empty() => {
-                ScenePaths::with_allowed(&root, list.split(',').map(str::to_owned))
-            }
-            _ => ScenePaths::new(&root),
-        };
+        // The game's folder and the folders File > Open/Save may use (its
+        // `scene_folders`, or `LIGHTGO_MCP_ALLOW`), see `lg_game::project::scene_paths`.
+        let paths = lg_game::project::scene_paths();
+        let root = paths.root().to_path_buf();
         let mut doc = Doc::new(
             world,
             level.library.clone(),
@@ -677,7 +679,8 @@ impl App for Editor {
             renderer.request_screenshot(path);
         }
         let title = format!(
-            "LightGo Editor - {}{}{}",
+            "{} Editor - {}{}{}",
+            lg_game::project::name(),
             doc.scene_path.as_deref().unwrap_or(&doc.source),
             if doc.dirty { " *" } else { "" },
             if doc.is_playing() { " [PLAYING]" } else { "" }
@@ -1021,20 +1024,7 @@ fn gi_settings(world: &World, level_bounds: Option<(Vec3, Vec3)>) -> lg_render::
     }
 }
 
-/// Where `scenes/` and `assets/` live: `LIGHTGO_PROJECT_ROOT`, else the current directory
-/// if it has `assets/`, else the workspace root this binary was built from.
-fn project_root() -> PathBuf {
-    if let Some(root) = std::env::var_os("LIGHTGO_PROJECT_ROOT") {
-        return PathBuf::from(root);
-    }
-    let cwd = std::env::current_dir().unwrap_or_default();
-    if cwd.join("assets").is_dir() {
-        return cwd;
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn parse_args() -> Result<Args> {
+fn parse_args(cli: Vec<String>) -> Result<Args> {
     let remote_env = std::env::var("LIGHTGO_REMOTE")
         .map(|v| {
             !matches!(
@@ -1048,7 +1038,7 @@ fn parse_args() -> Result<Args> {
         remote: remote_env,
         port: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = cli.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--no-remote" => args.remote = false,
@@ -1069,11 +1059,18 @@ fn parse_args() -> Result<Args> {
     Ok(args)
 }
 
-fn main() -> Result<()> {
+/// Edit `game`'s scenes: install it (`lg_game::project::install`: its folder, default
+/// level, components), parse the editor's command line `args` (without the program name:
+/// `[LEVEL] [--port N] [--no-remote]`), open the window and run until it closes.
+///
+/// # Errors
+/// Bad arguments, or a failure to start (no Vulkan device, level file missing, ...).
+pub fn run(game: lg_game::Game, args: Vec<String>) -> Result<()> {
     lg_core::log_init::init();
-    let args = parse_args()?;
+    let game = lg_game::project::install(game);
+    let args = parse_args(args)?;
     let config = WindowConfig {
-        title: "LightGo Editor".to_owned(),
+        title: format!("{} Editor", game.name),
         width: 1600,
         height: 900,
     };

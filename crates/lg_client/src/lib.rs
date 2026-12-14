@@ -1,4 +1,6 @@
-//! LightGo game client.
+//! LightGo game client, as a library: [`run`] opens the window and plays the given game
+//! (`lg_game::project::Game`). `apps/client` launches it with the arena game; a game
+//! project launches it through the `lightgo` facade (`docs/learn/21-game-projects.md`).
 //!
 //! Walk around the ray-traced test level in first person, offline (default) or on a
 //! dedicated server:
@@ -434,6 +436,14 @@ impl App for Client {
             sim
         };
         let mut view = session.frame(&frame_input, frame_time, sim);
+        // The game's per-frame presentation code (`GamePlugin::update`), after simulating;
+        // frozen while the offline game is paused (menu, remote `pause`).
+        let plugin_dt = if sim.paused && !session.is_online() {
+            0.0
+        } else {
+            frame_time.as_secs_f32()
+        };
+        lg_game::project::update_plugins(session.world_mut(), plugin_dt);
         // The player's FOV choice (the sessions use the engine's default camera FOV).
         view.fov_y = self.input_settings.fov_deg.to_radians();
         if let Some(audio) = &mut self.audio {
@@ -953,12 +963,12 @@ struct Args {
     remote: bool,
 }
 
-fn parse_args() -> Result<Args> {
+fn parse_args(args: Vec<String>) -> Result<Args> {
     let mut target = std::env::var("LIGHTGO_CONNECT")
         .ok()
         .filter(|v| !v.is_empty());
     let mut remote = remote::enabled_by_env();
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--connect" | "-c" => target = Some(args.next().context("--connect needs host:port")?),
@@ -1145,11 +1155,18 @@ impl LightGather {
     }
 }
 
-fn main() -> Result<()> {
+/// Play `game`: install it (`lg_game::project::install`: its folder, level, types,
+/// loadout), parse the client's command line `args` (without the program name:
+/// `--connect host:port`, `--remote`), open the window and run until it closes.
+///
+/// # Errors
+/// Bad arguments, or a failure to start (no Vulkan device, level file missing, ...).
+pub fn run(game: lg_game::Game, args: Vec<String>) -> Result<()> {
     lg_core::log_init::init();
-    let args = parse_args()?;
+    let game = lg_game::project::install(game);
+    let args = parse_args(args)?;
     let mut config = WindowConfig {
-        title: "LightGo".to_owned(),
+        title: game.name.clone(),
         ..WindowConfig::default()
     };
     // `LIGHTGO_WINDOW_SIZE=1920x1080`: open at that size (benchmarks at a fixed output).

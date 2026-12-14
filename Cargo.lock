@@ -180,6 +180,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "arena"
+version = "0.1.0"
+dependencies = [
+ "lightgo",
+]
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -394,20 +401,8 @@ name = "client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "lg_assets",
- "lg_audio",
- "lg_command",
- "lg_core",
- "lg_ecs",
- "lg_engine",
- "lg_game",
- "lg_math",
- "lg_net",
- "lg_platform",
- "lg_remote",
- "lg_render",
- "log",
- "serde_json",
+ "arena",
+ "lg_client",
 ]
 
 [[package]]
@@ -669,21 +664,8 @@ name = "editor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "egui",
- "lg_assets",
- "lg_audio",
- "lg_command",
- "lg_core",
- "lg_ecs",
- "lg_engine",
- "lg_game",
- "lg_math",
- "lg_platform",
- "lg_reflect",
- "lg_remote",
- "lg_render",
- "log",
- "serde_json",
+ "arena",
+ "lg_editor",
 ]
 
 [[package]]
@@ -1325,9 +1307,31 @@ name = "lg_audio"
 version = "0.1.0"
 dependencies = [
  "kira",
+ "lg_core",
  "lg_math",
  "libm",
  "log",
+]
+
+[[package]]
+name = "lg_client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "lg_assets",
+ "lg_audio",
+ "lg_command",
+ "lg_core",
+ "lg_ecs",
+ "lg_engine",
+ "lg_game",
+ "lg_math",
+ "lg_net",
+ "lg_platform",
+ "lg_remote",
+ "lg_render",
+ "log",
+ "serde_json",
 ]
 
 [[package]]
@@ -1355,6 +1359,28 @@ name = "lg_ecs"
 version = "0.1.0"
 dependencies = [
  "lg_core",
+]
+
+[[package]]
+name = "lg_editor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "egui",
+ "lg_assets",
+ "lg_audio",
+ "lg_command",
+ "lg_core",
+ "lg_ecs",
+ "lg_engine",
+ "lg_game",
+ "lg_math",
+ "lg_platform",
+ "lg_reflect",
+ "lg_remote",
+ "lg_render",
+ "log",
+ "serde_json",
 ]
 
 [[package]]
@@ -1503,6 +1529,26 @@ dependencies = [
  "libc",
  "plain",
  "redox_syscall 0.9.5",
+]
+
+[[package]]
+name = "lightgo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ctrlc",
+ "lg_assets",
+ "lg_client",
+ "lg_command",
+ "lg_core",
+ "lg_ecs",
+ "lg_editor",
+ "lg_engine",
+ "lg_game",
+ "lg_math",
+ "lg_net",
+ "lg_reflect",
+ "log",
 ]
 
 [[package]]
@@ -2547,13 +2593,13 @@ name = "server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ctrlc",
- "lg_assets",
+ "arena",
  "lg_core",
  "lg_engine",
  "lg_game",
  "lg_math",
  "lg_net",
+ "lightgo",
  "log",
 ]
 

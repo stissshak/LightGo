@@ -1,8 +1,9 @@
-//! LightGo dedicated server.
+//! The dedicated server loop: [`run_server`] (headless).
 //!
 //! ```sh
-//! cargo run -p server                 # UDP 0.0.0.0:27015
+//! cargo run -p server                 # the arena game, UDP 0.0.0.0:27015
 //! cargo run -p server -- --port 27016 # or LIGHTGO_PORT=27016
+//! cargo run -- server                 # in a game project (`lightgo::run`)
 //! LIGHTGO_NETSIM="latency=40,jitter=5,loss=2" cargo run -p server   # bad network
 //! ```
 //!
@@ -13,7 +14,8 @@
 //! Environment variables:
 //! - `LIGHTGO_PORT`: UDP port (default 27015). `--port` wins over it.
 //! - `LIGHTGO_LEVEL`: level file (same resolution as the client: it must be the same
-//!   file, or client prediction disagrees with the server's collision).
+//!   file, or client prediction disagrees with the server's collision). Default: the
+//!   game's `default_level`.
 //! - `LIGHTGO_NETSIM`: network simulator on the server socket (see `docs/learn/06`).
 //! - `RUST_LOG`: log verbosity.
 
@@ -23,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use lg_game::{DEFAULT_PORT, GameServer, MAX_PLAYERS, TICK_RATE_HZ};
+use lg_game::{DEFAULT_PORT, Game, GameServer, MAX_PLAYERS, TICK_RATE_HZ};
 use lg_net::transport::{self, Server, SimConfig};
 
 /// How long before a tick's deadline we stop sleeping and spin instead. `thread::sleep`
@@ -40,9 +42,17 @@ const MAX_LAG: Duration = Duration::from_millis(250);
 /// simulator (the Disconnects) actually go out.
 const SHUTDOWN_LINGER: Duration = Duration::from_millis(200);
 
-fn main() -> Result<()> {
+/// Host `game` as a dedicated server: install it (`lg_game::project::install`), parse
+/// `args` (without the program name: `--port N`), load its level and run 64 ticks per
+/// second until Ctrl+C / SIGTERM, then disconnect everyone cleanly.
+///
+/// # Errors
+/// Bad arguments, a level that cannot be loaded, or a port that cannot be bound.
+pub fn run_server(game: Game, args: Vec<String>) -> Result<()> {
     lg_core::log_init::init();
-    let port = port_from_args()?;
+    let game = lg_game::project::install(game);
+    let port = port_from_args(args)?;
+    log::info!("{} dedicated server", game.name);
 
     // Collision + gameplay volumes (jump pads, teleporters) from the level file: a glTF
     // level or a scene file (`.json`). Same function as the client (`level_simulation`):
@@ -181,8 +191,8 @@ fn report(server: &mut GameServer, ticks: u32) {
 }
 
 /// `--port N` (or `LIGHTGO_PORT`), default 27015.
-fn port_from_args() -> Result<u16> {
-    let mut args = std::env::args().skip(1);
+fn port_from_args(args: Vec<String>) -> Result<u16> {
+    let mut args = args.into_iter();
     let mut port = match std::env::var("LIGHTGO_PORT") {
         Ok(v) => v
             .parse()
