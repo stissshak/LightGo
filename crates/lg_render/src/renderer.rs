@@ -629,7 +629,7 @@ impl Renderer {
 
     /// The GPU time of each pass of the newest *measured* frame, for the perf overlay and
     /// Tracy (`lg_profile`). Timestamps are read when a frame slot is reused, so this is
-    /// the frame submitted [`FRAMES_IN_FLIGHT`] frames ago; `seq` grows by one per
+    /// the frame submitted `FRAMES_IN_FLIGHT` (2) frames ago; `seq` grows by one per
     /// measured frame. `None` before the first one or without timestamp support.
     #[must_use]
     pub fn last_gpu_frame(&self) -> Option<&lg_profile::GpuFrame> {

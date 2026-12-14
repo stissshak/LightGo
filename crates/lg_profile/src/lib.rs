@@ -6,7 +6,7 @@
 //!    percentiles and the "1% low", CPU time per main-loop phase, GPU time per render pass.
 //!    Plain Rust, always compiled: the in-game perf overlay (F3) and the editor's
 //!    Performance panel show them, no external tool needed.
-//! 2. **Benchmarks** ([`bench`], feature `report`, on by default): `LIGHTGO_BENCH=<secs>`
+//! 2. **Benchmarks** ([`bench`](mod@bench), feature `report`, on by default): `LIGHTGO_BENCH=<secs>`
 //!    runs a scene for a fixed time and writes a JSON + CSV report to `target/bench/`;
 //!    `cargo run -p lg_profile --example bench_compare -- a.json b.json` compares two.
 //! 3. **Tracy** (feature `profile`, off by default): every [`zone!`] becomes a zone on a
