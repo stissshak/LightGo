@@ -1086,6 +1086,194 @@ mod tests {
         assert_eq!(again, level.scene.unwrap());
     }
 
+    // ---- the GI demo scene (scenes/gi_demo.json) --------------------------------------
+
+    /// Path of the committed global illumination demo scene.
+    const GI_DEMO: &str = "scenes/gi_demo.json";
+
+    /// The GI test room (docs/learn/20): a closed 8 x 4 x 13 m room of plain light grey
+    /// boxes with one saturated red wall (west, x = -4), lit only by a steep sun through
+    /// a 2 x 2 m hole in the ceiling. Everything outside the sun patch is lit *only*
+    /// indirectly, so with GI off the room is the flat ambient, with GI on it is the
+    /// bounce: the floor near the red wall turns pink, the shadowed walls brighten.
+    /// The player spawns at (0, 0, 3) looking down -Z, into the room.
+    fn gi_demo_world() -> World {
+        use lg_engine::GiVolume;
+        use lg_engine::lights::rotation_looking_along;
+        use lg_math::{Vec3, Vec4};
+        let mut w = world();
+        // A daytime sky, little flat ambient: the point of the room is that the shadowed
+        // parts are lit by the bounce, not by the ambient constant.
+        w.insert_resource(Environment {
+            ambient_intensity: 0.35,
+            ..Environment::default()
+        });
+        let grey = MaterialOverride {
+            base_color: Vec4::new(0.7, 0.7, 0.7, 1.0),
+            roughness: Some(0.9),
+            ..MaterialOverride::default()
+        };
+        let red = MaterialOverride {
+            base_color: Vec4::new(0.8, 0.04, 0.03, 1.0),
+            roughness: Some(0.9),
+            ..MaterialOverride::default()
+        };
+        // (name, min, max, material): interior x -4..4, y 0..4, z -8..5; 0.3 m shell.
+        let (t, lo, hi) = (0.3, Vec3::new(-4.0, 0.0, -8.0), Vec3::new(4.0, 4.0, 5.0));
+        // The ceiling hole: x -1..1, z -4..-2.
+        let (hole_lo, hole_hi) = ((-1.0, -4.0), (1.0, -2.0));
+        let boxes: [(&str, Vec3, Vec3, MaterialOverride); 10] = [
+            (
+                "floor",
+                Vec3::new(lo.x - t, -t, lo.z - t),
+                Vec3::new(hi.x + t, 0.0, hi.z + t),
+                grey,
+            ),
+            (
+                "wall_red",
+                Vec3::new(lo.x - t, 0.0, lo.z),
+                Vec3::new(lo.x, hi.y, hi.z),
+                red,
+            ),
+            (
+                "wall_east",
+                Vec3::new(hi.x, 0.0, lo.z),
+                Vec3::new(hi.x + t, hi.y, hi.z),
+                grey,
+            ),
+            (
+                "wall_north",
+                Vec3::new(lo.x - t, 0.0, lo.z - t),
+                Vec3::new(hi.x + t, hi.y, lo.z),
+                grey,
+            ),
+            (
+                "wall_south",
+                Vec3::new(lo.x - t, 0.0, hi.z),
+                Vec3::new(hi.x + t, hi.y, hi.z + t),
+                grey,
+            ),
+            // The ceiling: four slabs around the hole.
+            (
+                "ceiling_west",
+                Vec3::new(lo.x - t, hi.y, lo.z - t),
+                Vec3::new(hole_lo.0, hi.y + t, hi.z + t),
+                grey,
+            ),
+            (
+                "ceiling_east",
+                Vec3::new(hole_hi.0, hi.y, lo.z - t),
+                Vec3::new(hi.x + t, hi.y + t, hi.z + t),
+                grey,
+            ),
+            (
+                "ceiling_north",
+                Vec3::new(hole_lo.0, hi.y, lo.z - t),
+                Vec3::new(hole_hi.0, hi.y + t, hole_lo.1),
+                grey,
+            ),
+            (
+                "ceiling_south",
+                Vec3::new(hole_lo.0, hi.y, hole_hi.1),
+                Vec3::new(hole_hi.0, hi.y + t, hi.z + t),
+                grey,
+            ),
+            // A block in the middle: it casts a shadow into the sun patch and shows
+            // contact bounce on its sides.
+            (
+                "block",
+                Vec3::new(1.2, 0.0, -6.0),
+                Vec3::new(2.4, 1.2, -4.8),
+                grey,
+            ),
+        ];
+        for (name, min, max, material) in boxes {
+            let center = (min + max) * 0.5;
+            w.spawn((
+                Name(name.into()),
+                Transform {
+                    translation: center,
+                    rotation: lg_math::Quat::IDENTITY,
+                    scale: max - min,
+                },
+                StaticMesh {
+                    mesh: "stairs_cube/0".into(),
+                },
+                BoxCollider::default(),
+                material,
+            ));
+        }
+        // Steep noon sun, a little from the east and the south: the patch lands on the
+        // floor between the spawn and the block, left of center (toward the red wall).
+        w.spawn((
+            Name("Sun".into()),
+            Transform {
+                translation: Vec3::new(0.0, 8.0, 0.0),
+                rotation: rotation_looking_along(Vec3::new(-0.3, -0.9, -0.2)),
+                scale: Vec3::ONE,
+            },
+            DirectionalLight {
+                illuminance: 6.0,
+                ..DirectionalLight::default()
+            },
+        ));
+        // The probe volume: the room's interior, one probe per meter (9 x 5 x 14 = 630
+        // probes; denser than the automatic 2 m because the room is small).
+        w.spawn((
+            Name("GI Volume".into()),
+            Transform::from_translation((lo + hi) * 0.5),
+            GiVolume {
+                half_extents: (hi - lo) * 0.5,
+                probe_spacing: 1.0,
+                ..GiVolume::default()
+            },
+        ));
+        w
+    }
+
+    /// Rewrite `scenes/gi_demo.json` from [`gi_demo_world`]:
+    /// `cargo test -p lg_game -- --ignored write_gi_demo_scene`.
+    #[test]
+    #[ignore = "writes scenes/gi_demo.json"]
+    fn write_gi_demo_scene() {
+        let mut w = gi_demo_world();
+        let scene = save_scene(&mut w, &EntityFilter::default()).unwrap();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(GI_DEMO);
+        std::fs::write(&path, scene.to_json() + "\n").unwrap();
+    }
+
+    /// The committed GI demo loads with its probe volume (the one GI uses, not an
+    /// automatic one), the spawn spot is free, and it saves back unchanged.
+    #[test]
+    fn gi_demo_scene_round_trips() {
+        use lg_engine::{GiSource, GiVolume};
+        let path = resolve_from_root(PathBuf::from(GI_DEMO));
+        let level = load_level(&path).expect("scenes/gi_demo.json");
+        let mut w = world();
+        spawn_level(&mut w, &level).unwrap();
+        assert_eq!(w.query_ref::<&GiVolume>().count(), 1);
+        assert_eq!(w.query_ref::<&DirectionalLight>().count(), 1);
+        let source = lg_engine::gi_source(&w, None);
+        assert!(matches!(source, GiSource::Volume(..)), "{source:?}");
+        let (grid, _) = source.grid().unwrap();
+        assert_eq!(grid.counts, [9, 5, 14]);
+        // The player spawns inside the room.
+        let boxes = AabbWorld::from_aabbs(collision_boxes(&w));
+        let (spawn, _) = crate::spawn::spawn_point(0, &boxes, &MoveConfig::default());
+        assert!(
+            spawn.z > 2.0 && spawn.z < 5.0 && spawn.x.abs() < 4.0,
+            "{spawn}"
+        );
+        let again = save_scene(&mut w, &EntityFilter::default()).unwrap();
+        assert_eq!(again, level.scene.unwrap());
+        // And it matches the generator (regenerate with write_gi_demo_scene).
+        let mut generated = gi_demo_world();
+        let fresh = save_scene(&mut generated, &EntityFilter::default()).unwrap();
+        assert_eq!(fresh, again);
+    }
+
     // ---- the PBR demo scene (scenes/pbr_demo.json) ------------------------------------
 
     /// Path of the committed PBR demo scene, relative to the workspace root.

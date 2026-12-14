@@ -1,0 +1,610 @@
+{
+  "format": "lightgo.scene",
+  "version": 1,
+  "entities": [
+    {
+      "id": 1,
+      "name": "floor",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "MaterialOverride": {
+          "base_color": {
+            "x": 0.7,
+            "y": 0.7,
+            "z": 0.7,
+            "w": 1.0
+          },
+          "roughness": 0.9,
+          "metallic": null,
+          "emissive": null
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": -0.15,
+            "z": -1.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 8.6,
+            "y": 0.3,
+            "z": 13.6
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "wall_red",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "MaterialOverride": {
+          "base_color": {
+            "x": 0.8,
+            "y": 0.04,
+            "z": 0.03,
+            "w": 1.0
+          },
+          "roughness": 0.9,
+          "metallic": null,
+          "emissive": null
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -4.15,
+            "y": 2.0,
+            "z": -1.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.3000002,
+            "y": 4.0,
+            "z": 13.0
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "wall_east",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "MaterialOverride": {
+          "base_color": {
+            "x": 0.7,
+            "y": 0.7,
+            "z": 0.7,
+            "w": 1.0
+          },
+          "roughness": 0.9,
+          "metallic": null,
+          "emissive": null
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 4.15,
+            "y": 2.0,
+            "z": -1.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 0.3000002,
+            "y": 4.0,
+            "z": 13.0
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "wall_north",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "MaterialOverride": {
+          "base_color": {
+            "x": 0.7,
+            "y": 0.7,
+            "z": 0.7,
+            "w": 1.0
+          },
+          "roughness": 0.9,
+          "metallic": null,
+          "emissive": null
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 2.0,
+            "z": -8.15
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 8.6,
+            "y": 4.0,
+            "z": 0.3000002
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "wall_south",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "MaterialOverride": {
+          "base_color": {
+            "x": 0.7,
+            "y": 0.7,
+            "z": 0.7,
+            "w": 1.0
+          },
+          "roughness": 0.9,
+          "metallic": null,
+          "emissive": null
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 2.0,
+            "z": 5.15
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 8.6,
+            "y": 4.0,
+            "z": 0.3000002
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "ceiling_west",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "MaterialOverride": {
+          "base_color": {
+            "x": 0.7,
+            "y": 0.7,
+            "z": 0.7,
+            "w": 1.0
+          },
+          "roughness": 0.9,
+          "metallic": null,
+          "emissive": null
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": -2.65,
+            "y": 4.15,
+            "z": -1.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 3.3000002,
+            "y": 0.3000002,
+            "z": 13.6
+          }
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "ceiling_east",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "MaterialOverride": {
+          "base_color": {
+            "x": 0.7,
+            "y": 0.7,
+            "z": 0.7,
+            "w": 1.0
+          },
+          "roughness": 0.9,
+          "metallic": null,
+          "emissive": null
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 2.65,
+            "y": 4.15,
+            "z": -1.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 3.3000002,
+            "y": 0.3000002,
+            "z": 13.6
+          }
+        }
+      }
+    },
+    {
+      "id": 8,
+      "name": "ceiling_north",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "MaterialOverride": {
+          "base_color": {
+            "x": 0.7,
+            "y": 0.7,
+            "z": 0.7,
+            "w": 1.0
+          },
+          "roughness": 0.9,
+          "metallic": null,
+          "emissive": null
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 4.15,
+            "z": -6.15
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 2.0,
+            "y": 0.3000002,
+            "z": 4.3
+          }
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "ceiling_south",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "MaterialOverride": {
+          "base_color": {
+            "x": 0.7,
+            "y": 0.7,
+            "z": 0.7,
+            "w": 1.0
+          },
+          "roughness": 0.9,
+          "metallic": null,
+          "emissive": null
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 4.15,
+            "z": 1.6500001
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 2.0,
+            "y": 0.3000002,
+            "z": 7.3
+          }
+        }
+      }
+    },
+    {
+      "id": 10,
+      "name": "block",
+      "components": {
+        "BoxCollider": {
+          "center": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0
+          },
+          "half_extents": {
+            "x": 0.5,
+            "y": 0.5,
+            "z": 0.5
+          }
+        },
+        "MaterialOverride": {
+          "base_color": {
+            "x": 0.7,
+            "y": 0.7,
+            "z": 0.7,
+            "w": 1.0
+          },
+          "roughness": 0.9,
+          "metallic": null,
+          "emissive": null
+        },
+        "StaticMesh": {
+          "mesh": "stairs_cube/0"
+        },
+        "Transform": {
+          "translation": {
+            "x": 1.8000001,
+            "y": 0.6,
+            "z": -5.4
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 1.2,
+            "y": 1.2,
+            "z": 1.1999998
+          }
+        }
+      }
+    },
+    {
+      "id": 11,
+      "name": "Sun",
+      "components": {
+        "DirectionalLight": {
+          "color": {
+            "x": 1.0,
+            "y": 0.9423078,
+            "z": 0.8461539
+          },
+          "illuminance": 6.0,
+          "angular_radius_deg": 0.27,
+          "cast_shadows": true
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 8.0,
+            "z": 0.0
+          },
+          "rotation": {
+            "x": -0.5976388,
+            "y": 0.19921294,
+            "z": 0.0,
+            "w": 0.7766223
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          }
+        }
+      }
+    },
+    {
+      "id": 12,
+      "name": "GI Volume",
+      "components": {
+        "GiVolume": {
+          "half_extents": {
+            "x": 4.0,
+            "y": 2.0,
+            "z": 6.5
+          },
+          "probe_spacing": 1.0,
+          "rays_per_probe": 128,
+          "hysteresis": 0.97,
+          "normal_bias": 0.1,
+          "view_bias": 0.3,
+          "intensity": 1.0,
+          "enabled": true
+        },
+        "Transform": {
+          "translation": {
+            "x": 0.0,
+            "y": 2.0,
+            "z": -1.5
+          },
+          "rotation": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "w": 1.0
+          },
+          "scale": {
+            "x": 1.0,
+            "y": 1.0,
+            "z": 1.0
+          }
+        }
+      }
+    }
+  ],
+  "resources": {
+    "Environment": {
+      "zenith_color": {
+        "x": 0.1,
+        "y": 0.25,
+        "z": 0.65
+      },
+      "horizon_color": {
+        "x": 0.65,
+        "y": 0.72,
+        "z": 0.8
+      },
+      "ground_color": {
+        "x": 0.25,
+        "y": 0.23,
+        "z": 0.2
+      },
+      "ambient_sky_color": {
+        "x": 0.3,
+        "y": 0.36,
+        "z": 0.48
+      },
+      "ambient_ground_color": {
+        "x": 0.14,
+        "y": 0.13,
+        "z": 0.11
+      },
+      "ambient_intensity": 0.35,
+      "exposure": 0.6,
+      "shadow_samples": 2
+    }
+  }
+}
