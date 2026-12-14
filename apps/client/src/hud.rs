@@ -2,8 +2,8 @@
 //!
 //! Immediate mode (see `lg_render::Overlay`): every frame we describe the whole HUD from
 //! scratch out of plain data, and the renderer draws it on top of the ray traced frame.
-//! The HUD keeps no state of its own besides the F3 toggle and the FPS/status text that
-//! [`Hud`] refreshes once per second.
+//! The HUD keeps no state of its own besides the status-line switch and the FPS/status
+//! text that [`Hud`] refreshes once per second.
 //!
 //! Gameplay data (health, ammo, hit marker, kill feed, death screen) comes from the
 //! session each frame ([`Session::fill_hud`](crate::session::Session::fill_hud); online
@@ -46,7 +46,7 @@ pub struct HudState {
     /// Network status text (e.g. "online 127.0.0.1:27015 | rtt 42 ms") or the mode.
     pub net_status: String,
     pub fps: f32,
-    /// Show the FPS / network line (toggled with F3).
+    /// Show the FPS / network line (the client hides it: the perf overlay has it).
     pub show_status: bool,
 }
 
@@ -105,7 +105,7 @@ impl HudState {
     }
 }
 
-/// The HUD's runtime bits owned by the client: demo mode, the F3 toggle and the
+/// The HUD's runtime bits owned by the client: demo mode, the status-line switch and the
 /// once-per-second stats.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hud {
@@ -133,17 +133,8 @@ impl Hud {
         }
     }
 
-    /// F3: show/hide the status line.
-    pub fn toggle_status(&mut self) {
-        self.show_status = !self.show_status;
-    }
-
-    /// Is the status line shown (F3, or the pause menu's "Show FPS")?
-    #[must_use]
-    pub fn status_shown(&self) -> bool {
-        self.show_status
-    }
-
+    /// Show/hide the HUD's own FPS + status line. The client keeps it hidden: the perf
+    /// overlay (`perf.rs`, F3) draws that line now, with frame time and 1% low.
     pub fn set_status_shown(&mut self, shown: bool) {
         self.show_status = shown;
     }

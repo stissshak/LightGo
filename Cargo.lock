@@ -404,6 +404,7 @@ dependencies = [
  "lg_math",
  "lg_net",
  "lg_platform",
+ "lg_profile",
  "lg_remote",
  "lg_render",
  "log",

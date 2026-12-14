@@ -1,7 +1,8 @@
 //! Player settings that outlive a session: the graphics options a player chooses
 //! (anti-aliasing, render scale, sharpening; see `docs/learn/15-anti-aliasing-and-upscaling.md`)
 //! the sound volumes ([`audio_volumes`], `docs/learn/17-audio.md`) and the mouse/view
-//! options ([`Input`]). The pause menu (`menu.rs`) edits all of them.
+//! options ([`Input`]) and the perf overlay mode ([`perf_overlay`], F3). The pause menu
+//! (`menu.rs`) edits all of them.
 //!
 //! Stored like the editor's settings (`apps/editor/src/settings.rs`): a small JSON file
 //! in the user's config folder, `client_settings.json` (`lg_core::config` has the
@@ -11,7 +12,8 @@
 //! {
 //!   "graphics": { "aa": "taa", "render_scale": 0.67, "sharpen": 0.5 },
 //!   "audio": { "master": 0.8, "sfx": 1.0 },
-//!   "input": { "sensitivity": 0.044, "fov": 70 }
+//!   "input": { "sensitivity": 0.044, "fov": 70 },
+//!   "hud": { "perf_overlay": "fps" }
 //! }
 //! ```
 //!
@@ -365,6 +367,39 @@ pub fn cycle_scale(settings: &mut RenderSettings) {
     settings.render_scale = next_of(&SCALE_STEPS, settings.render_scale);
 }
 
+/// The perf overlay mode in the settings file's `hud` section,
+/// `{"hud": {"perf_overlay": "fps"}}` (`off`, `fps`, `detailed`). Missing or invalid: the
+/// default (FPS line), like the old always-on "Show FPS".
+#[must_use]
+pub fn perf_overlay_from_json(text: &str) -> lg_profile::OverlayMode {
+    let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    v["hud"]["perf_overlay"]
+        .as_str()
+        .and_then(lg_profile::OverlayMode::from_name)
+        .unwrap_or_default()
+}
+
+/// The saved perf overlay mode (default without a settings file).
+#[must_use]
+pub fn perf_overlay() -> lg_profile::OverlayMode {
+    settings_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map_or_else(lg_profile::OverlayMode::default, |t| {
+            perf_overlay_from_json(&t)
+        })
+}
+
+/// The `hud` section's JSON value.
+#[must_use]
+pub fn hud_section(mode: lg_profile::OverlayMode) -> Value {
+    json!({"perf_overlay": mode.name()})
+}
+
+/// Save the perf overlay mode into the `hud` section (F3, pause menu). Logged, not fatal.
+pub fn save_perf_overlay(mode: lg_profile::OverlayMode) {
+    save_section_logged("hud", hud_section(mode));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,5 +539,29 @@ mod tests {
             Graphics::of(&RenderSettings::from_preset(QualityPreset::Performance)).describe(),
             "TAA 67% + CAS 0.5 (Performance)"
         );
+    }
+
+    #[test]
+    fn perf_overlay_mode_persists_in_the_hud_section() {
+        use lg_profile::OverlayMode;
+        // Default: the FPS line, like the old always-on "Show FPS".
+        assert_eq!(perf_overlay_from_json("{}"), OverlayMode::Fps);
+        assert_eq!(perf_overlay_from_json("nope"), OverlayMode::Fps);
+        assert_eq!(
+            perf_overlay_from_json(r#"{"hud": {"perf_overlay": "bogus"}}"#),
+            OverlayMode::Fps
+        );
+        let dir = std::env::temp_dir().join(format!("lg_client_hud_{}", std::process::id()));
+        let path = dir.join(FILE_NAME);
+        let _ = std::fs::remove_dir_all(&dir);
+        Graphics::default().save_to(&path).unwrap();
+        for mode in OverlayMode::ALL {
+            save_section(&path, "hud", hud_section(mode)).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(perf_overlay_from_json(&text), mode, "{text}");
+            // The other sections survive.
+            assert_eq!(Graphics::from_json(&text), Graphics::default(), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

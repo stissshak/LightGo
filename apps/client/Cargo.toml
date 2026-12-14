@@ -21,9 +21,16 @@ lg_command.workspace = true
 lg_remote.workspace = true
 # Sound effects (client only: the server never links audio).
 lg_audio.workspace = true
+# Perf overlay statistics, benchmark reports, Tracy zones (with `--features profile`).
+lg_profile = { workspace = true, features = ["report"] }
 serde_json.workspace = true
 log.workspace = true
 anyhow.workspace = true
+
+[features]
+# `cargo run -p client --features profile`: CPU and GPU zones in the Tracy profiler (see
+# docs/learn/22-profiling.md). Off by default: no Tracy code in the binary.
+profile = ["lg_profile/profile"]
 
 [lints]
 workspace = true
