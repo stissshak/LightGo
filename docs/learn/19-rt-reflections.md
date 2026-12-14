@@ -137,7 +137,7 @@ the denoiser, so it gets a cheaper treatment than a primary hit (`trace_reflecti
 
 ## 6. Denoising the reflection
 
-What is done (the "simpler, documented" path): the reflection rides in the existing
+The base (the first version): the reflection rides in the existing
 **specular history** (`14`, "Why specular is only filtered over time"): temporal
 accumulation reprojected with the *surface's* motion vector, a **roughness-scaled
 history weight** (glossy: alpha 0.5, i.e. ~2 frames; rough: the normal temporal alpha)
@@ -150,22 +150,53 @@ works because:
 - mid-roughness reflections get a longer history and a looser clamp, which averages most
   of the speckle away for a still or slowly moving camera.
 
-What is wrong with it, and what the proper fix is: a reflection does not move with the
-surface. Looking at a reflection in the floor, the reflected object appears to lie
-*behind* the floor, at the hit distance along the reflected ray: its **virtual image**.
-When the camera moves, the reflected image moves like an object at that virtual position,
-not like the floor. Proper reflection denoisers (SVGF-style, ReBLUR, "virtual motion")
-store the hit distance, reproject a smooth reflection with the virtual point
-`hit + reflect_dir · hit_distance` through last frame's camera, and blend between surface
-motion (rough: the lobe is so wide the reflection sticks to the surface) and virtual
-motion (smooth) by roughness. The surface-motion reprojection we use is right for a
-static camera, and the clamp rejects most wrong history in motion, at the price of some
-reflection noise reappearing while moving.
+### Virtual motion (implemented)
 
-Also left out: a small roughness-aware **spatial** filter (a few-tap blur whose radius
-grows with roughness and the hit distance, with the usual depth/normal edge stops). The
-à-trous filter is not used on specular: its luminance edge-stop is tuned for diffuse
-lighting and would smear sharp reflections.
+A reflection does not move with the surface. Looking at a reflection in the floor, the
+reflected object appears to lie *behind* the floor: its **virtual image**, the mirror
+image of the object. Stand in front of a real mirror and step sideways: your reflection
+moves like a person standing behind the glass, not like a sticker on it. When the camera
+moves, the reflected image moves like an object at that virtual position, not like the
+floor, so fetching the history with the floor's motion vector grabs the wrong part of
+the reflection (the clamp then throws most of it away and the noise comes back).
+
+How it is done here:
+
+1. `scene_shading.glsl` writes the reflection ray's **hit distance** into
+   `lit_specular.a` (0 = no traced reflection, 1000 m for a sky miss: far enough to act
+   like a direction).
+2. `denoise_temporal.comp` rebuilds the pixel's view ray from the unjittered
+   `inv_view_proj` and `camera_position` (new in `DenoisePush`), turns the G-buffer's
+   *linear* depth into the distance along that ray, and places the virtual point at
+   `camera + view_dir · (surface_distance + hit_distance)`: the same ray, continued
+   *through* the mirror by the hit distance. For a flat mirror that is exactly the
+   object's mirror image (test: `virtual_point_reprojects_mirror_reflection`).
+3. That point goes through last frame's `prev_view_proj` to a pixel, and the specular
+   history is fetched there (bilinear, each tap checked for "same object, same facing";
+   the depth test does not apply, the tap is another spot of the mirror).
+4. The surface-motion and virtual-motion histories are blended by roughness
+   (`specular_virtual_weight`: 1 below roughness 0.1, 0 above 0.6). A rough surface's
+   reflection is an average over a wide lobe of directions with very different hit
+   distances, so there is no single virtual point; it sticks to the surface much like
+   diffuse light does.
+5. The neighborhood clamp stays: virtual motion is exact only for flat mirrors (curved
+   surfaces bend the virtual image) and ignores moving objects, so wrong history must
+   still be rejected.
+
+Push constants grew from 64 to 208 bytes for the two matrices and the camera position.
+Vulkan only guarantees 128, but the trace pass already uses 220 and every GPU we target
+(RTX 20+) offers 256.
+
+### Spatial filter (implemented)
+
+The composite pass applies a small **roughness-aware bilateral blur** to the accumulated
+specular before adding it: radius 0 below roughness 0.08 (a mirror must stay sharp),
+3x3 up to 0.3, 5x5 above. Taps are weighted by a Gaussian of distance, the same normal
+and depth edge stops as the à-trous filter, and a roughness similarity term (a rough
+neighbor must not blur a glossy pixel). It runs *at read time*, so the blurred result is
+never written back into the history: blurring the history itself would blur a little
+more every frame. The à-trous filter is still not used on specular: its luminance
+edge-stop is tuned for diffuse lighting and would smear sharp reflections.
 
 **A-SVGF gradients:** the gradient pass (`14`, "Temporal gradients") re-shades *direct*
 lighting only; reflections are excluded from it (the specular history reuses the diffuse
@@ -193,12 +224,34 @@ The cost scales with the number of pixels below the cutoff (a scene of rough con
 costs almost nothing) and with the render scale. Lowering the cutoff (0.4) skips the
 noisy mid-roughness range where tracing helps least.
 
+### Cost of the denoising work
+
+Same GPU, pbr_demo spawn view, 1920x1080 native with TAA (the Balanced preset), GPU ms
+averaged over 6 log lines, two runs each:
+
+| | shade | temporal | composite | all denoise passes |
+|-|-------|----------|-----------|--------------------|
+| reflections off | 1.25 | 0.51 | 0.26 | 2.42 |
+| on, before this work | 2.02 | 0.62 | 0.35 | 2.69 |
+| on, with virtual motion + spatial filter | 2.09 | 0.65 | 0.57 | 3.01 |
+
+The virtual-motion reprojection costs ~0.03 ms (a few extra loads per pixel), the spatial
+filter ~0.22 ms (up to 25 taps of three images on every reflecting pixel). In all,
+reflections add about 1.4 ms here (shade +0.85, denoise +0.6), the worst case among the
+test scenes. With reflections off the new code costs nothing (the filter skips pixels
+without a traced reflection).
+
 ## Status
 
-Reflections are a working, off-by-default feature: correct on smooth metals and glossy
-floors, within budget, but without virtual-motion reprojection or a spatial filter, so
-mid-roughness surfaces stay somewhat grainy, especially in motion. Making them default for
-the Balanced/Quality presets waits for that denoising work.
+Reflections are **on by default for the Balanced preset** (`QualityPreset::reflections`)
+and off for Competitive (nothing temporal, lowest latency to a readable image) and
+Performance (frame rate first). Virtual motion keeps the mid-roughness spheres' history
+valid while the camera moves, and the spatial filter removes most of the remaining grain;
+mirror-smooth surfaces stay sharp.
+
+What is still left: moving reflectors/reflected objects (virtual motion assumes a static
+scene; the clamp catches the error), curved mirrors (the virtual image is only exact for
+flat ones), reflections in the A-SVGF gradients, and a second bounce.
 
 ## Further reading
 

@@ -1,5 +1,5 @@
 // Shared by the denoiser passes (denoise_*.comp): the push constant block and helpers.
-// Include after gbuffer.glsl. Must match `DenoisePush` in `denoise/pass.rs` (64 bytes).
+// Include after gbuffer.glsl. Must match `DenoisePush` in `denoise/pass.rs` (208 bytes).
 
 layout(push_constant) uniform DenoisePush {
     uvec2 render_size;     // pixels to process, from the images' top-left (the viewport)
@@ -17,6 +17,10 @@ layout(push_constant) uniform DenoisePush {
     float phi_depth;
     float max_history;     // cap of the history length, in frames
     uint enabled;          // composite: 1 = use the denoised lighting, 0 = the raw one
+    // Temporal pass, specular virtual motion (docs/learn/19):
+    mat4 prev_view_proj;   // world -> clip of last frame's camera (unjittered)
+    mat4 inv_view_proj;    // clip -> world of this frame's camera (unjittered)
+    vec4 camera_position;  // xyz: this frame's camera position
 } pc;
 
 const uint FLAG_RESET = 1u;

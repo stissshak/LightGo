@@ -266,6 +266,69 @@ pub fn specular_clamp_sigma(roughness: f32) -> f32 {
     1.0 + 2.0 * smoothstep(0.15, 0.5, roughness)
 }
 
+/// The *virtual point* of a reflection (CPU copy of `denoise_temporal.comp`): what a
+/// mirror shows looks like an object standing `hit_distance` *behind* the mirror, along
+/// the view ray (the mirror image of the scene). When the camera moves, a reflection
+/// moves on screen like that virtual point, not like the mirror surface, so its history
+/// must be fetched where last frame's camera saw the virtual point.
+#[must_use]
+pub fn reflection_virtual_point(camera: Vec3, surface: Vec3, hit_distance: f32) -> Vec3 {
+    let to_surface = surface - camera;
+    let distance = to_surface.length();
+    camera + to_surface / distance.max(1e-6) * (distance + hit_distance)
+}
+
+/// How much of the specular history is fetched with the *virtual* motion (1) versus the
+/// surface motion (0). A mirror reflection follows the virtual point exactly; a rough
+/// surface's reflection is a blur of many directions that mostly sticks to the surface
+/// (its lobe is wide, so parallax barely shows), so it uses surface motion like diffuse.
+#[must_use]
+pub fn specular_virtual_weight(roughness: f32) -> f32 {
+    1.0 - smoothstep(0.1, 0.6, roughness)
+}
+
+/// Spatial specular filter (composite pass): tap radius in pixels for `roughness`.
+/// 0 for mirror-smooth surfaces (a sharp reflection must stay sharp: blurring it is
+/// exactly the error we want to avoid), up to 2 (a 5x5 footprint) for rough ones, whose
+/// reflection is blurry anyway, so a blur hides noise without visible loss.
+#[must_use]
+pub fn specular_filter_radius(roughness: f32) -> i32 {
+    if roughness < 0.08 {
+        0
+    } else if roughness < 0.3 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Edge-stopping weight of one spatial specular tap: same surface (normal, depth within
+/// the local slope) and similar roughness (a rough tap blurs a glossy pixel's sharp
+/// reflection). Gaussian falloff with distance. The center tap has weight 1.
+#[must_use]
+#[allow(clippy::too_many_arguments)] // mirrors the GLSL helper one-to-one
+pub fn specular_filter_weight(
+    offset: [i32; 2],
+    n_p: Vec3,
+    n_q: Vec3,
+    z_p: f32,
+    z_q: f32,
+    slope: f32,
+    rough_p: f32,
+    rough_q: f32,
+) -> f32 {
+    if z_q <= 0.0 {
+        return 0.0;
+    }
+    let d2 = (offset[0] * offset[0] + offset[1] * offset[1]) as f32;
+    let spatial = (-d2 / 4.0).exp();
+    let normal = normal_weight(n_p, n_q, PHI_NORMAL);
+    let offset_px = d2.sqrt();
+    let depth = (-depth_exponent(z_p, z_q, slope, offset_px, PHI_DEPTH)).exp();
+    let rough = (-(rough_p - rough_q).abs() * 10.0).exp();
+    spatial * normal * depth * rough
+}
+
 /// GLSL `smoothstep`.
 #[must_use]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -801,5 +864,77 @@ mod tests {
         }
         assert!((sum - 1.0).abs() < 1e-6);
         assert_eq!(gradient_kernel(0, 0), 0.25);
+    }
+
+    /// A mirror floor (y = 0) reflects a point P. Seen from any camera, the reflection
+    /// lies on the line to P's mirror image P'. The virtual point reconstructed from the
+    /// surface hit + the reflection's hit distance must be P', and reprojecting it with
+    /// last frame's camera must land where last frame's camera saw the reflection, which
+    /// the *surface* motion does not.
+    #[test]
+    fn virtual_point_reprojects_mirror_reflection() {
+        let object = Vec3::new(0.3, 1.0, -3.0);
+        let image = Vec3::new(object.x, -object.y, object.z);
+        // Where the line camera -> mirror image crosses the floor (the reflecting point).
+        let mirror_hit = |camera: Vec3| {
+            let t = camera.y / (camera.y - image.y);
+            camera + (image - camera) * t
+        };
+        let size = Vec2::new(1280.0, 720.0);
+        let look = |position: Vec3| Transform {
+            translation: position,
+            rotation: Quat::from_rotation_x(-0.35),
+            ..Transform::IDENTITY
+        };
+        let prev_camera = Vec3::new(0.0, 2.0, 5.0);
+        let camera = Vec3::new(0.8, 2.1, 4.6); // translated this frame
+        let prev_vp = view_projection(&look(prev_camera), 1.0, size.x / size.y);
+
+        let surface = mirror_hit(camera);
+        let hit_distance = (object - surface).length();
+        let virtual_point = reflection_virtual_point(camera, surface, hit_distance);
+        assert!(
+            (virtual_point - image).length() < 1e-4,
+            "{virtual_point} vs {image}"
+        );
+
+        // Last frame the reflection was seen at the old mirror hit's pixel.
+        let (expected, _) = project_to_pixel(prev_vp, mirror_hit(prev_camera), size).unwrap();
+        let (virtual_px, _) = project_to_pixel(prev_vp, virtual_point, size).unwrap();
+        let (surface_px, _) = project_to_pixel(prev_vp, surface, size).unwrap();
+        assert!(
+            (virtual_px - expected).length() < 0.01,
+            "{virtual_px} vs {expected}"
+        );
+        // The surface motion vector would fetch history from somewhere else entirely.
+        assert!((surface_px - expected).length() > 20.0);
+        // No reflection distance: the virtual point is the surface itself.
+        assert!((reflection_virtual_point(camera, surface, 0.0) - surface).length() < 1e-5);
+    }
+
+    #[test]
+    fn specular_virtual_weight_follows_roughness() {
+        assert_eq!(specular_virtual_weight(0.0), 1.0);
+        assert_eq!(specular_virtual_weight(1.0), 0.0);
+        assert!(specular_virtual_weight(0.3) > specular_virtual_weight(0.4));
+    }
+
+    #[test]
+    fn specular_filter_weights_are_sane() {
+        let n = Vec3::Y;
+        // Mirrors are never filtered; rough surfaces get the widest kernel.
+        assert_eq!(specular_filter_radius(0.0), 0);
+        assert_eq!(specular_filter_radius(0.2), 1);
+        assert_eq!(specular_filter_radius(0.7), 2);
+        let w = |o, n_q, z_q, r_q| specular_filter_weight(o, n, n_q, 5.0, z_q, 0.01, 0.5, r_q);
+        // The center has weight 1; weights fall off with distance.
+        assert!(close(w([0, 0], n, 5.0, 0.5), 1.0, 1e-6));
+        assert!(w([1, 0], n, 5.0, 0.5) > w([2, 0], n, 5.0, 0.5));
+        assert!(w([2, 2], n, 5.0, 0.5) > 0.0);
+        // Another surface (normal, depth), the sky, or another roughness: rejected.
+        assert!(w([1, 0], Vec3::X, 5.0, 0.5) < 1e-3);
+        assert!(w([1, 0], n, 6.0, 0.5) < 1e-3);
+        assert_eq!(w([1, 0], n, 0.0, 0.5), 0.0);
+        assert!(w([1, 0], n, 5.0, 0.0) < 0.01);
     }
 }
