@@ -52,7 +52,7 @@ mod textures;
 mod trace_pass;
 mod vulkan;
 
-pub use denoise::{DebugView, DenoiseSettings};
+pub use denoise::{DEFAULT_REFLECTION_REUSE, DebugView, DenoiseSettings};
 pub use dynamic::{DynamicInstance, MaterialDesc, MeshHandle};
 pub use gi::{GiSettings, GiVolumeDesc};
 pub use gpu_timer::GpuPassTime;

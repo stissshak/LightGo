@@ -46,6 +46,8 @@
 //!   `LIGHTGO_SHARPEN=0.5` (CAS, 0..1), `LIGHTGO_PRIMARY=raster|rt` (primary visibility:
 //!   the hybrid raster path or a primary ray, docs/learn/18), `LIGHTGO_REFLECTIONS=on|off`
 //!   or a roughness cutoff like `0.4` (ray traced reflections, docs/learn/19),
+//!   `LIGHTGO_REFLECTION_REUSE=8` (neighbor reflection rays reused per pixel, 0..16;
+//!   0 = off),
 //!   `LIGHTGO_GI=ddgi|off` (global illumination probes, docs/learn/20),
 //!   `LIGHTGO_GI_RAYS=64` (rays per probe, 16..256), `LIGHTGO_GI_PROBES=1` (draw the
 //!   probes; the `gi` debug view shows the GI alone). The saved choice lives in `client_settings.json`
@@ -857,6 +859,9 @@ fn init_render_settings(world: &mut World) -> settings::Graphics {
     if let Ok(v) = std::env::var("LIGHTGO_DENOISE") {
         settings.denoiser = !matches!(v.trim(), "0" | "false" | "off" | "no");
     }
+    if let Some(n) = env("LIGHTGO_REFLECTION_REUSE").and_then(|v| v.trim().parse::<u32>().ok()) {
+        settings.reflection_reuse = n.min(16);
+    }
     if let Ok(v) = std::env::var("LIGHTGO_TEMPORAL_GRADIENTS") {
         settings.temporal_gradients = !matches!(v.trim(), "0" | "false" | "off" | "no");
     }
@@ -893,6 +898,7 @@ fn denoise_settings(world: &World) -> lg_render::DenoiseSettings {
         temporal_alpha: s.temporal_alpha,
         debug_view: lg_render::DebugView::from_name(s.debug_view.name()).unwrap_or_default(),
         temporal_gradients: s.temporal_gradients,
+        reflection_reuse: s.reflection_reuse,
     }
 }
 

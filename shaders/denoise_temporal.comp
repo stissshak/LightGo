@@ -34,6 +34,10 @@ const float SPECULAR_GLOSSY_ALPHA = 0.5;
 // denoise/math.rs `SPECULAR_PARALLAX_PX`, `specular_alpha`, `reflection_parallax`.
 const float SPECULAR_PARALLAX_PX = 2.0;
 const float SPECULAR_FAR_HIT = 1000.0;
+// A reflection only goes stale when it slides by a good part of its own blur: a blurry
+// reflection sliding 3 px over a 60 px wide blur still looks the same. CPU copy:
+// `SPECULAR_PARALLAX_BLUR`, `specular_staleness`.
+const float SPECULAR_PARALLAX_BLUR = 0.5;
 // Must match denoise/math.rs and the composite's VIEW_GRADIENT.
 const float GRADIENT_MIN_LUMINANCE = 1e-3;
 const uint VIEW_GRADIENT = 8u;
@@ -139,7 +143,10 @@ void main() {
     uint id = imageLoad(gb_object[cur], p).x;
     vec4 motion = imageLoad(gb_motion, p);
     vec3 diffuse = imageLoad(lit_diffuse, p).rgb;
-    vec4 specular_hit = imageLoad(lit_specular, p);
+    // With the resolve pass (FLAG_RESOLVED), the specular with the reused neighbor rays
+    // and the hit distance averaged over them (denoise_reflect.comp) are in PONG.
+    bool resolved = (pc.flags & FLAG_RESOLVED) != 0u;
+    vec4 specular_hit = resolved ? imageLoad(filter_img[PONG], p) : imageLoad(lit_specular, p);
     vec3 specular = specular_hit.rgb;
     float hit_distance = specular_hit.a;  // 0 = no traced reflection (scene_shading.glsl)
     float slope = depth_slope(p, z);
@@ -264,6 +271,11 @@ void main() {
         for (int x = -1; x <= 1; ++x) {
             ivec2 q = p + ivec2(x, y);
             if (inside(q)) {
+                // The *raw* one-ray specular, also with the resolve pass: the box must
+                // be as wide as this frame's noise. The resolved values are smooth in
+                // space (neighbors share rays) but still vary from frame to frame, so a
+                // box from them is too tight, clamps a good history and lets the noise
+                // through (measured: still-camera grain doubled).
                 vec3 s = imageLoad(lit_specular, q).rgb;
                 mean += s;
                 mean_sq += s * s;
@@ -285,12 +297,40 @@ void main() {
     // it a visible crawl). So the short history now applies only in proportion to the
     // parallax: still (or only turning) camera -> the long history every surface gets;
     // sliding by SPECULAR_PARALLAX_PX or more per frame -> the old glossy rule.
-    float glossy = (1.0 - t) * clamp(parallax / SPECULAR_PARALLAX_PX, 0.0, 1.0);
+    //
+    // How much sliding counts as "stale" depends on how blurry the reflection is (docs/
+    // learn/19, "Noise while moving"). The first version used a fixed 2 px. But at
+    // roughness 0.25 (the pillars) a reflection of the far wall is blurred over ~60 px on
+    // screen: sliding 5 px per frame while strafing changes it very little, yet the fixed
+    // threshold cut its history to ~2 frames, and the grain of one ray per pixel came
+    // back exactly while moving. Now the threshold is half of the reflection's own blur
+    // width (`reflection_blur_px`: lobe angle x hit distance, seen through the mirror),
+    // at least 2 px: mirrors (tiny blur) still get the short history the moment they
+    // slide, blurry reflections keep theirs. The hit distance is the resolve pass's
+    // average over the reused rays: one ray's hit distance is as noisy as its color, and
+    // used per pixel it made the history length itself noisy (sky hit: 1000 m, huge
+    // parallax, short history; the neighbor hit a wall: long history).
+    float surface_distance;
+    view_ray(p, z, surface_distance);
+    float blur = reflection_blur_px(roughness, surface_distance,
+                                    hit_distance > 0.0 ? hit_distance : SPECULAR_FAR_HIT);
+    float threshold = max(SPECULAR_PARALLAX_PX, SPECULAR_PARALLAX_BLUR * blur);
+    float glossy = (1.0 - t) * clamp(parallax / threshold, 0.0, 1.0);
     float alpha_s = mix(pc.temporal_alpha, SPECULAR_GLOSSY_ALPHA, glossy);
     alpha_s = valid ? max(max(alpha_s, pc.temporal_alpha), 1.0 / len) : 1.0;
     alpha_s = mix(alpha_s, 1.0, lambda);
     vec3 out_specular = mix(clamped, specular, alpha_s);
     imageStore(hist_specular[cur], p, vec4(out_specular, len));
+    // For the composite: how many frames the specular history effectively averages
+    // (1 / alpha, the steady state of the exponential average) in lit_diffuse.a (free:
+    // the shading pass writes 1 there), which sizes its spatial filter (short history ->
+    // wider) and shows as the "reflection history" debug view; and the smoothed hit
+    // distance in lit_specular.a, which sizes the filter too. Both only at this pixel,
+    // which this invocation alone reads and writes here.
+    imageStore(lit_diffuse, p, vec4(diffuse, 1.0 / alpha_s));
+    if (resolved) {
+        imageStore(lit_specular, p, vec4(imageLoad(lit_specular, p).rgb, hit_distance));
+    }
 
     imageStore(filter_img[pc.dst], p, vec4(out_diffuse, 0.0));
     imageStore(hist_moments[cur], p, vec4(out_moments, 0.0, 0.0));

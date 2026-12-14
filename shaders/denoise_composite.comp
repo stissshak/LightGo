@@ -27,6 +27,7 @@ const uint VIEW_NORMALS = 6u;
 const uint VIEW_DEPTH = 7u;
 const uint VIEW_GRADIENT = 8u;
 const uint VIEW_REFLECTIONS = 9u;
+const uint VIEW_REFLECTION_HISTORY = 11u;  // 10 = GI irradiance (the shading pass)
 
 // Narkowicz's fit of the ACES filmic curve (see docs/learn/12): [0, inf) -> [0, 1).
 vec3 tonemap_aces(vec3 x) {
@@ -46,49 +47,76 @@ vec3 heat(float t) {
     return vec3(min(2.0 - 2.0 * t, 1.0), min(2.0 * t, 1.0), 0.1);
 }
 
-// Small roughness-aware spatial filter of the accumulated specular (docs/learn/19).
-// Temporal accumulation alone leaves mid-rough reflections grainy: their history is
-// clamped, and kept short while the camera moves (a reflection slides over its surface). A rough reflection is blurry
-// anyway, so a small blur hides the remaining noise without visible loss; a mirror
-// (radius 0) is left alone, and so is every pixel without a traced reflection. Taps must
-// be the same surface (normal, depth within the local slope) with a similar roughness.
+// Spatial filter of the accumulated specular, sized by the reflection's own blur
+// (docs/learn/19, "Noise while moving"; NVIDIA ReBLUR does the same). A reflection is
+// already blurred on screen by its GGX lobe: `reflection_blur_px` = lobe angle x hit
+// distance seen through the mirror. Blurring the *noise* over a fraction of that width
+// removes it without blurring the *image* more than the lobe already does:
+// - a mirror (tiny lobe) or a contact reflection (short hit) gets radius ~0: sharp;
+// - a mid-rough metal reflecting the far wall or the sky gets up to FILTER_MAX_RADIUS.
+// The fraction grows when the specular history is short (lit_diffuse.a = frames it
+// averages, written by the temporal pass): fewer frames, more noise, wider blur.
+// Taps: FILTER_TAPS points of a Vogel disk rotated per pixel (one fixed set of sparse
+// taps for all pixels would print its pattern), weighted by a Gaussian of distance, the normal
+// and depth edge stops of the a-trous filter and a roughness similarity term.
 // Runs here, at read time, so the blurred result never feeds back into the history (which
-// would blur more every frame).
+// would blur more every frame). Only where a reflection ray was traced (lit_specular.a >
+// 0): direct highlights alone are nearly noise-free.
 // CPU copies + tests: denoise/math.rs `specular_filter_radius`, `specular_filter_weight`.
+const float FILTER_BLUR_FRACTION_LONG = 0.15;   // with >= FILTER_SHORT_HISTORY frames
+const float FILTER_BLUR_FRACTION_SHORT = 0.35;  // with 1 frame
+const float FILTER_SHORT_HISTORY = 8.0;
+const float FILTER_MAX_RADIUS = 8.0;
+const int FILTER_TAPS = 12;
+const float GOLDEN_ANGLE = 2.39996323;
+
+float ign(vec2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+}
+
 vec3 filtered_specular(ivec2 p, float z, vec3 n, float roughness) {
     vec3 center = imageLoad(hist_specular[pc.cur], p).rgb;
-    // 5x5 from roughness 0.2: the 0.2-0.3 band (e.g. the test level's metal pillars at
-    // 0.25) is already noisy at one ray per pixel and kept visible grain with a 3x3.
-    int radius = roughness < 0.08 ? 0 : (roughness < 0.2 ? 1 : 2);
-    // Only where a reflection ray was traced (its hit distance is in lit_specular.a, 0
-    // otherwise): direct highlights alone are nearly noise-free (soft shadows aside, which
-    // the history handles), and skipping them makes the filter free with reflections off
-    // and above the roughness cutoff.
-    if (radius == 0 || z <= 0.0 || imageLoad(lit_specular, p).a <= 0.0) {
+    float hit = imageLoad(lit_specular, p).a;
+    if (z <= 0.0 || hit <= 0.0) {
+        return center;
+    }
+    float frames = imageLoad(lit_diffuse, p).a;
+    float dist;
+    view_ray(p, z, dist);
+    float short_history = clamp((FILTER_SHORT_HISTORY - frames) / (FILTER_SHORT_HISTORY - 1.0),
+                                0.0, 1.0);
+    float fraction = mix(FILTER_BLUR_FRACTION_LONG, FILTER_BLUR_FRACTION_SHORT, short_history);
+    float radius = min(fraction * reflection_blur_px(roughness, dist, hit), FILTER_MAX_RADIUS);
+    if (radius < 1.0) {
         return center;
     }
     float slope = imageLoad(gb_motion, p).w;
     vec3 sum = center;
     float weight = 1.0;
-    for (int y = -radius; y <= radius; ++y) {
-        for (int x = -radius; x <= radius; ++x) {
-            ivec2 q = p + ivec2(x, y);
-            if ((x == 0 && y == 0) || !inside(q)) {
-                continue;
-            }
-            uvec2 dn = imageLoad(gb_depth_normal[pc.cur], q).xy;
-            float z_q = decode_depth(dn);
-            if (z_q <= 0.0) {
-                continue;
-            }
-            float d2 = float(x * x + y * y);
-            float w = exp(-d2 / 4.0)
-                    * normal_weight(n, decode_normal(dn), pc.phi_normal)
-                    * exp(-depth_exponent(z, z_q, slope, sqrt(d2), pc.phi_depth))
-                    * exp(-abs(roughness - imageLoad(gb_albedo, q).a) * 10.0);
-            sum += w * imageLoad(hist_specular[pc.cur], q).rgb;
-            weight += w;
+    // Rotated per pixel only: a per-frame rotation would make the output itself flicker
+    // (this filter's result is not accumulated, it goes straight to the screen).
+    float rot = 6.2831853 * ign(vec2(p));
+    float sigma2 = 0.5 * radius * radius;
+    for (int k = 0; k < FILTER_TAPS; ++k) {
+        float r = radius * sqrt((float(k) + 0.5) / float(FILTER_TAPS));
+        float a = float(k) * GOLDEN_ANGLE + rot;
+        ivec2 q = p + ivec2(round(r * vec2(cos(a), sin(a))));
+        if (q == p || !inside(q)) {
+            continue;
         }
+        uvec2 dn = imageLoad(gb_depth_normal[pc.cur], q).xy;
+        float z_q = decode_depth(dn);
+        if (z_q <= 0.0) {
+            continue;
+        }
+        vec2 d = vec2(q - p);
+        float d2 = dot(d, d);
+        float w = exp(-d2 / sigma2)
+                * normal_weight(n, decode_normal(dn), pc.phi_normal)
+                * exp(-depth_exponent(z, z_q, slope, sqrt(d2), pc.phi_depth))
+                * exp(-abs(roughness - imageLoad(gb_albedo, q).a) * 10.0);
+        sum += w * imageLoad(hist_specular[pc.cur], q).rgb;
+        weight += w;
     }
     return sum / weight;
 }
@@ -159,6 +187,15 @@ void main() {
         // The specular signal alone: direct highlights + ray traced reflections
         // (docs/learn/19), accumulated when denoising, raw otherwise. Sky: black.
         color = z > 0.0 ? tonemap_aces(specular * pc.exposure) : vec3(0.0);
+        break;
+    case VIEW_REFLECTION_HISTORY:
+        // How many frames the *specular* history averages (written by the temporal
+        // pass): red = 1 (fresh or cut short while the reflection slides), green = the
+        // full history. Grey: no traced reflection here (sky, rough, reflections off).
+        color = z > 0.0 && denoised && imageLoad(lit_specular, p).a > 0.0
+                    ? display(heat((imageLoad(lit_diffuse, p).a - 1.0)
+                                 / max(1.0 / pc.temporal_alpha - 1.0, 1.0)))
+                    : display(vec3(0.15));
         break;
     default:  // VIEW_FINAL
         color = tonemap_aces((diffuse * albedo.rgb + specular + base) * pc.exposure);

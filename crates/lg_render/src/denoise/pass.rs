@@ -52,7 +52,7 @@ pub const RASTER_DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 pub const MOMENTS_FORMAT: vk::Format = vk::Format::R32G32_SFLOAT;
 
 /// (binding, descriptor count) of the set, see `gbuffer.glsl`.
-const BINDINGS: [(u32, u32); 12] = [
+const BINDINGS: [(u32, u32); 14] = [
     (0, 2),  // gb_depth_normal[2]
     (1, 2),  // gb_object[2]
     (2, 1),  // gb_motion
@@ -65,6 +65,8 @@ const BINDINGS: [(u32, u32); 12] = [
     (9, 2),  // hist_specular[2]
     (10, 1), // final_output
     (11, 1), // gb_visibility (raster primary path)
+    (12, 1), // refl_sample (reflection ray reuse)
+    (13, 1), // refl_weight
 ];
 
 /// `filter_img` indices of the two scratch images.
@@ -73,7 +75,8 @@ pub const PONG: u32 = 3;
 
 /// Push constants of every denoiser pass (`DenoisePush` in `denoise_common.glsl`),
 /// std430: sixteen 4-byte values (64 bytes), then the camera for specular virtual
-/// motion (docs/learn/19): two matrices and the camera position, 208 bytes in all.
+/// motion (docs/learn/19): two matrices and the camera position, then the reflection
+/// parameters (pixel angle, reused rays, frame): 224 bytes in all.
 /// Above the 128 bytes Vulkan guarantees, but the trace pass already needs 220 and every
 /// ray tracing GPU we target offers 256.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -99,15 +102,22 @@ pub struct DenoisePush {
     pub inv_view_proj: Mat4,
     /// This frame's camera position (xyz; w unused, padding to 16 bytes).
     pub camera_position: [f32; 4],
+    /// Reflections (docs/learn/19, "Noise while moving"): radians one render pixel spans,
+    /// neighbor rays the resolve pass reuses (0 = off), the frame counter (rotates the
+    /// reuse pattern; as a float, kept below 2^20 so it stays exact), unused.
+    pub reflect_params: [f32; 4],
 }
 
 /// `flags` bit: ignore all history this frame.
 pub const FLAG_RESET: u32 = 1;
 /// `flags` bit (temporal pass): `src` holds the reconstructed A-SVGF gradient image.
 pub const FLAG_GRADIENT: u32 = 2;
+/// `flags` bit (temporal pass): the reflection resolve pass wrote the specular (with the
+/// reused neighbor rays) and the smoothed hit distance into `filter_img[PONG]`.
+pub const FLAG_RESOLVED: u32 = 4;
 
 impl DenoisePush {
-    pub const SIZE: u32 = 64 + 64 + 64 + 16;
+    pub const SIZE: u32 = 64 + 64 + 64 + 16 + 16;
 
     /// Serialize in the shader's layout (no `unsafe` casting, see `trace_pass.rs`).
     pub fn to_bytes(self) -> Vec<u8> {
@@ -135,7 +145,8 @@ impl DenoisePush {
             .to_cols_array()
             .into_iter()
             .chain(self.inv_view_proj.to_cols_array())
-            .chain(self.camera_position);
+            .chain(self.camera_position)
+            .chain(self.reflect_params);
         words
             .iter()
             .flat_map(|w| w.to_ne_bytes())
@@ -153,6 +164,8 @@ pub enum Pass {
     Composite = 3,
     /// A-SVGF: one à-trous pass over the temporal gradient image (one texel per stratum).
     Gradient = 4,
+    /// Reflection resolve: neighbor ray reuse with the ratio estimator (before temporal).
+    Reflect = 5,
 }
 
 /// Every image of the G-buffer and the denoiser, sized like the swapchain.
@@ -172,14 +185,18 @@ pub struct DenoiseImages {
     /// Raster path: the depth buffer of the visibility pass (not in the set; only the
     /// rasterizer uses it).
     pub raster_depth: Image,
+    /// Reflection ray reuse (docs/learn/19): each pixel's raw reflection sample and its
+    /// weight + direction (bindings 12, 13).
+    pub refl_sample: Image,
+    pub refl_weight: Image,
 }
 
 impl DenoiseImages {
     /// Create them all, move them to GENERAL and clear them to zero (blocks briefly: call
     /// on resize, with the device idle).
     ///
-    /// Memory: 152 bytes per pixel (140 MB at 1280x720, 315 MB at 1920x1080), 12 of them
-    /// for the raster path (visibility + depth).
+    /// Memory: 168 bytes per pixel (155 MB at 1280x720, 348 MB at 1920x1080), 12 of them
+    /// for the raster path (visibility + depth), 16 for reflection ray reuse.
     pub fn new(device: &Device, allocator: &GpuAllocator, extent: vk::Extent2D) -> Result<Self> {
         // STORAGE: read/written by compute shaders. TRANSFER_DST: cleared once below.
         let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST;
@@ -226,6 +243,8 @@ impl DenoiseImages {
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
                 vk::ImageAspectFlags::DEPTH,
             )?,
+            refl_sample: image("reflection sample", LIGHTING_FORMAT)?,
+            refl_weight: image("reflection weight", LIGHTING_FORMAT)?,
         };
 
         let images: Vec<vk::Image> = this.all().iter().map(|i| i.image).collect();
@@ -299,6 +318,8 @@ impl DenoiseImages {
         v.extend(&self.filter);
         v.extend(&self.specular_history);
         v.push(&self.visibility);
+        v.push(&self.refl_sample);
+        v.push(&self.refl_weight);
         v
     }
 
@@ -317,6 +338,8 @@ impl DenoiseImages {
             8 => v(&self.filter),
             9 => v(&self.specular_history),
             11 => vec![self.visibility.view],
+            12 => vec![self.refl_sample.view],
+            13 => vec![self.refl_weight.view],
             _ => vec![output],
         }
     }
@@ -329,7 +352,7 @@ pub struct Denoiser {
     pub set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     /// Indexed by [`Pass`].
-    pipelines: [vk::Pipeline; 5],
+    pipelines: [vk::Pipeline; 6],
     pool: vk::DescriptorPool,
     /// The one set (written by [`Denoiser::write_set`]).
     pub set: vk::DescriptorSet,
@@ -347,7 +370,7 @@ impl Denoiser {
             device: d.clone(),
             set_layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 5],
+            pipelines: [vk::Pipeline::null(); 6],
             pool: vk::DescriptorPool::null(),
             set: vk::DescriptorSet::null(),
         };
@@ -402,6 +425,7 @@ impl Denoiser {
             (shader::DENOISE_ATROUS_COMP, "denoise_atrous.comp"),
             (shader::DENOISE_COMPOSITE_COMP, "denoise_composite.comp"),
             (shader::DENOISE_GRADIENT_COMP, "denoise_gradient.comp"),
+            (shader::DENOISE_REFLECT_COMP, "denoise_reflect.comp"),
         ];
         for (i, (spirv, name)) in shaders.into_iter().enumerate() {
             let module = shader::create_module(d, spirv, name)?;
@@ -569,6 +593,7 @@ mod tests {
             prev_view_proj: Mat4::from_cols_array(&std::array::from_fn(|i| i as f32)),
             inv_view_proj: Mat4::from_cols_array(&std::array::from_fn(|i| 100.0 + i as f32)),
             camera_position: [7.0, 8.0, 9.0, 0.0],
+            reflect_params: [0.001, 8.0, 42.0, 0.0],
         };
         let bytes = push.to_bytes();
         assert_eq!(bytes.len(), DenoisePush::SIZE as usize);
@@ -584,12 +609,14 @@ mod tests {
         assert_eq!((f(64), f(68), f(124)), (0.0, 1.0, 15.0));
         assert_eq!((f(128), f(188)), (100.0, 115.0));
         assert_eq!((f(192), f(196), f(200)), (7.0, 8.0, 9.0));
+        // vec4 reflect_params at 208.
+        assert_eq!((f(208), f(212), f(216)), (0.001, 8.0, 42.0));
     }
 
     #[test]
     fn bindings_match_gbuffer_glsl() {
-        // 19 images in 12 bindings; binding numbers are 0..=11 in order.
-        assert_eq!(BINDINGS.iter().map(|&(_, c)| c).sum::<u32>(), 19);
+        // 21 images in 14 bindings; binding numbers are 0..=13 in order.
+        assert_eq!(BINDINGS.iter().map(|&(_, c)| c).sum::<u32>(), 21);
         for (i, &(b, _)) in BINDINGS.iter().enumerate() {
             assert_eq!(b as usize, i);
         }

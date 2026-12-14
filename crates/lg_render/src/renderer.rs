@@ -48,6 +48,7 @@ use crate::denoise::history::{
 };
 use crate::denoise::pass::{
     DEPTH_NORMAL_FORMAT, DenoiseImages, DenoisePush, Denoiser, FLAG_GRADIENT, FLAG_RESET,
+    FLAG_RESOLVED,
     MOTION_FORMAT, PING, PONG, Pass, record_compute_barrier,
 };
 use crate::denoise::{DenoiseSettings, MAX_HISTORY, MOMENTS_ALPHA, math as dmath};
@@ -1162,6 +1163,17 @@ impl Renderer {
                 prev_view_proj,
                 inv_view_proj: view_proj.inverse(),
                 camera_position: params.camera_transform.translation.extend(0.0).to_array(),
+                // Reflection ray reuse (docs/learn/19): only where rays are traced.
+                reflect_params: [
+                    push.pixel_spread,
+                    if push.reflection_cutoff > 0.0 {
+                        settings.reflection_reuse as f32
+                    } else {
+                        0.0
+                    },
+                    (self.frame_counter % (1 << 20)) as f32,
+                    0.0,
+                ],
                 ..DenoisePush::default()
             },
             traced,
@@ -1582,6 +1594,12 @@ fn frame_push_constants(
 /// a-trous 1  hist   -> PING,  2: PING -> PONG,  3: PONG -> PING,  4: PING -> PONG
 /// composite  last output (+ specular history[cur]) -> storage image
 /// ```
+// EXPERIMENT (temporary): bits passed to the temporal/composite passes.
+fn exp_flags() -> u32 {
+    static F: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("LIGHTGO_EXP").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 fn record_denoise(
     denoiser: &Denoiser,
     device: &ash::Device,
@@ -1638,10 +1656,21 @@ fn record_denoise(
             gradient_src = cur;
             mark("grad_filter");
         }
+        // Reflection resolve (docs/learn/19, "Noise while moving"): re-estimate every
+        // traced reflection from its neighbors' rays (ratio estimator) into PONG, which
+        // is free here (the gradient chain above ended in history[cur]; the variance pass
+        // writes PONG only after the temporal pass has read it).
+        let resolved = base.reflect_params[1] > 0.0;
+        if resolved {
+            denoiser.dispatch(cmd, Pass::Reflect, &base, extent);
+            record_compute_barrier(device, cmd);
+            mark("reflect");
+        }
         let push = DenoisePush {
             src: gradient_src,
             dst: PING,
-            step_size: 0,
+            step_size: exp_flags(),
+            flags: base.flags | if resolved { FLAG_RESOLVED } else { 0 },
             ..base
         };
         denoiser.dispatch(cmd, Pass::Temporal, &push, extent);
@@ -1674,6 +1703,7 @@ fn record_denoise(
     let push = DenoisePush {
         src: final_index,
         dst: cur,
+        step_size: exp_flags(),
         ..base
     };
     denoiser.dispatch(cmd, Pass::Composite, &push, extent);

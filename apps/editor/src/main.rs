@@ -965,6 +965,7 @@ fn denoise_settings(world: &World) -> lg_render::DenoiseSettings {
         temporal_alpha: s.temporal_alpha,
         debug_view: lg_render::DebugView::from_name(s.debug_view.name()).unwrap_or_default(),
         temporal_gradients: s.temporal_gradients,
+        reflection_reuse: s.reflection_reuse,
     }
 }
 

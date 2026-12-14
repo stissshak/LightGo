@@ -1,0 +1,194 @@
+// Reflection resolve (docs/learn/19, "Noise while moving"): before the temporal pass,
+// every pixel re-estimates its reflection from its own ray *and its neighbors' rays*.
+//
+// Why: one reflection ray per pixel estimates "the average light over the GGX lobe" from
+// a single direction. At mid roughness the lobe is wide and that one direction is a
+// lottery ticket (sky or wall), so the image is grainy. The temporal pass averages over
+// frames, but only as long as the history is valid, and a moving camera shortens it.
+// Neighbors traced their own rays this frame, into nearly the same lobe: reuse them, and
+// every pixel gets K+1 samples for the price of one ray (Stachowiak 2015, "Stochastic
+// Screen-Space Reflections", Frostbite/SEED).
+//
+// A neighbor's ray was drawn from *its* lobe (its normal, roughness, view direction), not
+// ours. The ratio estimator (Heitz et al. 2018, "Combining Analytic Direct Illumination
+// and Stochastic Shadows") weights each borrowed sample by how likely *our* BRDF is to
+// send light that way, divided by how likely the neighbor was to pick it:
+//
+//   w_i = f_p(v_p, l_i) (n_p . l_i) / pdf_i(l_i)          l_i = toward the i-th hit point
+//   L   = sum(w_i L_i) / sum(w_i)
+//
+// Dividing by sum(w_i) instead of the sample count makes it a *ratio*: the unknown scale
+// (the Fresnel term, the exact normalization) cancels, and the result is the lobe-average
+// radiance the split-sum weight W expects (docs/learn/19, section 1). For our own sample,
+// w = G2/G1 (~1). A neighbor on a different surface (depth, normal, roughness) is
+// skipped: its hit says nothing about our lobe.
+//
+// Taps: K points of a Vogel (golden-angle) disk, rotated per pixel and per frame, of a
+// radius that follows the reflection's own blur on screen (`reflection_blur_px`): a
+// mirror reuses nothing (radius < 1 px), a rough reflection of the far sky a lot.
+//
+// Output (filter_img[PONG], read by the temporal pass with FLAG_RESOLVED):
+//   rgb = lit_specular with the reflection part replaced by the resolved one
+//   a   = the hit distance averaged over the same samples (the temporal pass's virtual
+//         motion and parallax use it: one ray's hit distance is as noisy as its color)
+#version 460
+
+#define DENOISE_SET 0
+#include "gbuffer.glsl"
+#include "denoise_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const float PI = 3.14159265358979;
+// Must match denoise/math.rs.
+const float REUSE_BLUR_FRACTION = 0.5;  // tap radius = this * the reflection's blur (px)
+const float REUSE_MAX_RADIUS = 16.0;    // render pixels
+const float REUSE_MIN_HIT_FRACTION = 0.25;
+const float REUSE_MAX_WEIGHT = 4.0;      // firefly guard on borrowed samples
+const float REUSE_NORMAL_COS = 0.9;
+const float REUSE_PLANE_DISTANCE = 0.01; // relative to the view distance
+const float GOLDEN_ANGLE = 2.39996323;
+
+float ggx_d(float n_dot_h, float alpha) {
+    float a2 = alpha * alpha;
+    float d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+
+float ggx_g1(float n_dot_v, float alpha) {
+    float a2 = alpha * alpha;
+    return 2.0 * n_dot_v / (n_dot_v + sqrt(a2 + (1.0 - a2) * n_dot_v * n_dot_v));
+}
+
+// Height-correlated Smith visibility G2 / (4 n.v n.l).
+float smith_v(float n_dot_v, float n_dot_l, float alpha) {
+    float a2 = alpha * alpha;
+    float gv = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
+    float gl = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
+    return 0.5 / max(gv + gl, 1e-7);
+}
+
+// Density (per steradian of reflected directions) with which the shading pass picked
+// `l` for view `v` (VNDF sampling, then reflection about h): D_v(h) / (4 v.h)
+// = G1(v) D(h) / (4 n.v). CPU copy: `reflection_pdf`.
+float reflection_pdf(vec3 n, vec3 v, vec3 l, float alpha) {
+    float n_dot_v = max(dot(n, v), 1e-4);
+    vec3 h = normalize(v + l);
+    return ggx_g1(n_dot_v, alpha) * ggx_d(max(dot(n, h), 0.0), alpha) / (4.0 * n_dot_v);
+}
+
+// Our BRDF times the cosine, without Fresnel (it cancels in the ratio):
+// D(h) G2 / (4 n.v n.l) * n.l. CPU copy: `reflection_brdf_cos`.
+float brdf_cos(vec3 n, vec3 v, vec3 l, float alpha) {
+    float n_dot_l = dot(n, l);
+    if (n_dot_l <= 0.0) {
+        return 0.0;
+    }
+    float n_dot_v = max(dot(n, v), 1e-4);
+    vec3 h = normalize(v + l);
+    return ggx_d(max(dot(n, h), 0.0), alpha) * smith_v(n_dot_v, n_dot_l, alpha) * n_dot_l;
+}
+
+float ign(vec2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (!inside(p)) {
+        return;
+    }
+    uint cur = pc.cur;
+    vec4 spec = imageLoad(lit_specular, p);
+    uvec2 dn = imageLoad(gb_depth_normal[cur], p).xy;
+    float z = decode_depth(dn);
+    vec4 w_p = imageLoad(refl_weight, p);
+    // Not traced here (sky, rough, reflections off): pass the specular through.
+    if (z <= 0.0 || spec.a <= 0.0 || max(w_p.r, max(w_p.g, w_p.b)) <= 0.0) {
+        imageStore(filter_img[PONG], p, spec);
+        return;
+    }
+    vec4 s_p = imageLoad(refl_sample, p);
+    float roughness = imageLoad(gb_albedo, p).a;
+    float alpha = roughness * roughness;
+    vec3 n = decode_normal(dn);
+    float dist;
+    vec3 dir = view_ray(p, z, dist);
+    vec3 cam = pc.camera_position.xyz;
+    vec3 x_p = cam + dir * dist;
+    vec3 v = -dir;
+
+    // Own sample: weight f cos / pdf of its own direction (= G2/G1, about 1).
+    vec3 l_p = oct_decode(vec2(s_p.a, w_p.a));
+    float pdf_p = reflection_pdf(n, v, l_p, alpha);
+    float w_self = pdf_p > 0.0 ? min(brdf_cos(n, v, l_p, alpha) / pdf_p, REUSE_MAX_WEIGHT) : 1.0;
+    w_self = max(w_self, 1e-3);
+    vec3 sum = w_self * s_p.rgb;
+    float sum_w = w_self;
+    // The hit distance as the fraction f = t / (dist + t) of the virtual image's depth:
+    // what parallax and blur depend on. Averaging t itself would let one sky hit
+    // (1000 m) swamp a wall at 5 m.
+    float f_sum = w_self * spec.a / (dist + spec.a);
+
+    int samples = int(pc.reflect_params.y);
+    float hit_fraction = max(spec.a / (dist + spec.a), REUSE_MIN_HIT_FRACTION);
+    float radius = min(REUSE_BLUR_FRACTION * specular_lobe_angle(roughness) * hit_fraction
+                           / max(pc.reflect_params.x, 1e-6),
+                       REUSE_MAX_RADIUS);
+    if (samples > 0 && radius >= 1.0) {
+        // Rotate the pattern per pixel (IGN, well spread between neighbors) and per frame
+        // (golden ratio), so the leftover error is fine noise the temporal pass removes.
+        float rot = 2.0 * PI * fract(ign(vec2(p)) + pc.reflect_params.z * 0.61803399);
+        for (int k = 0; k < samples; ++k) {
+            float r = radius * sqrt((float(k) + 0.5) / float(samples));
+            float a = float(k) * GOLDEN_ANGLE + rot;
+            ivec2 q = p + ivec2(round(r * vec2(cos(a), sin(a))));
+            if (q == p || !inside(q)) {
+                continue;
+            }
+            vec4 w_q = imageLoad(refl_weight, q);
+            float t_q = imageLoad(lit_specular, q).a;
+            if (t_q <= 0.0 || max(w_q.r, max(w_q.g, w_q.b)) <= 0.0) {
+                continue;
+            }
+            uvec2 dn_q = imageLoad(gb_depth_normal[cur], q).xy;
+            float z_q = decode_depth(dn_q);
+            vec3 n_q = decode_normal(dn_q);
+            float rough_q = imageLoad(gb_albedo, q).a;
+            if (z_q <= 0.0 || dot(n, n_q) < REUSE_NORMAL_COS
+                || abs(roughness - rough_q) > 0.1) {
+                continue;
+            }
+            float dist_q;
+            vec3 dir_q = view_ray(q, z_q, dist_q);
+            vec3 x_q = cam + dir_q * dist_q;
+            // Same surface: q lies on p's tangent plane (within 1% of the distance).
+            if (abs(dot(n, x_q - x_p)) > REUSE_PLANE_DISTANCE * dist) {
+                continue;
+            }
+            vec4 s_q = imageLoad(refl_sample, q);
+            vec3 l_q = oct_decode(vec2(s_q.a, w_q.a));
+            float pdf_q = reflection_pdf(n_q, -dir_q, l_q, rough_q * rough_q);
+            if (pdf_q <= 0.0) {
+                continue;
+            }
+            // Direction from *our* surface point to the neighbor's hit point.
+            vec3 l = normalize(x_q + l_q * t_q - x_p);
+            float w = min(brdf_cos(n, v, l, alpha) / pdf_q, REUSE_MAX_WEIGHT);
+            if (w <= 0.0) {
+                continue;
+            }
+            sum += w * s_q.rgb;
+            sum_w += w;
+            // The neighbor's hit seen from here.
+            float t = length(x_q + l_q * t_q - x_p);
+            f_sum += w * t / (dist + t);
+        }
+    }
+    vec3 resolved = sum / sum_w;
+    float f = min(f_sum / sum_w, 0.999);
+    float hit = max(f * dist / (1.0 - f), 1e-3);
+    // lit_specular = direct specular + W * own sample: swap the sample for the resolved one.
+    vec3 out_spec = spec.rgb + w_p.rgb * (resolved - s_p.rgb);
+    imageStore(filter_img[PONG], p, vec4(max(out_spec, vec3(0.0)), hit));
+}

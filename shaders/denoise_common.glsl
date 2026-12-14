@@ -1,5 +1,5 @@
 // Shared by the denoiser passes (denoise_*.comp): the push constant block and helpers.
-// Include after gbuffer.glsl. Must match `DenoisePush` in `denoise/pass.rs` (208 bytes).
+// Include after gbuffer.glsl. Must match `DenoisePush` in `denoise/pass.rs` (224 bytes).
 
 layout(push_constant) uniform DenoisePush {
     uvec2 render_size;     // pixels to process, from the images' top-left (the viewport)
@@ -21,9 +21,17 @@ layout(push_constant) uniform DenoisePush {
     mat4 prev_view_proj;   // world -> clip of last frame's camera (unjittered)
     mat4 inv_view_proj;    // clip -> world of this frame's camera (unjittered)
     vec4 camera_position;  // xyz: this frame's camera position
+    // Reflections (docs/learn/19, "Noise while moving"): x = radians one render pixel
+    // spans (turns a lobe angle into pixels), y = neighbor rays the resolve pass reuses
+    // (0 = off), z = frame counter (rotates the reuse pattern), w = unused.
+    vec4 reflect_params;
 } pc;
 
 const uint FLAG_RESET = 1u;
+// Temporal pass: the reflection resolve pass ran; the resolved specular (and the
+// smoothed hit distance in .a) is in filter_img[PONG], not lit_specular.
+const uint FLAG_RESOLVED = 4u;
+const uint PONG = 3u;
 // Temporal pass: an A-SVGF gradient image (one texel per 3x3 stratum) is in
 // filter_img[pc.src]; use it to cut the history where the lighting changed.
 const uint FLAG_GRADIENT = 2u;
@@ -69,4 +77,40 @@ float depth_exponent(float z_p, float z_q, float slope, float offset_px, float p
 
 float luminance_exponent(float l_p, float l_q, float variance, float phi) {
     return abs(l_p - l_q) / (phi * sqrt(max(variance, 0.0)) + 1e-6);
+}
+
+// --- Reflections (CPU copies + tests: denoise/math.rs) ---
+
+// This pixel's view ray direction and the distance to its surface along it, from the
+// unjittered inverse view-projection (the G-buffer stores *linear* depth z, i.e. along
+// the camera axis, not along the ray).
+vec3 view_ray(ivec2 p, float z, out float distance) {
+    vec2 ndc = (vec2(p) + 0.5) / vec2(pc.render_size) * 2.0 - 1.0;
+    vec4 on_ray = pc.inv_view_proj * vec4(ndc, 0.5, 1.0);
+    vec4 on_axis = pc.inv_view_proj * vec4(0.0, 0.0, 0.5, 1.0);
+    vec3 cam = pc.camera_position.xyz;
+    vec3 dir = normalize(on_ray.xyz / on_ray.w - cam);
+    vec3 forward = normalize(on_axis.xyz / on_axis.w - cam);
+    distance = z / max(dot(dir, forward), 1e-3);
+    return dir;
+}
+
+// Angular width (radians) of the cone around the mirror direction that holds ~75% of a
+// GGX lobe's energy. GGX's half vectors satisfy P(tan^2 theta_h < x) = x / (alpha^2 + x),
+// so 75% lie within tan theta_h = sqrt(3) alpha; the reflected direction turns twice as
+// far as the half vector. Roughness 0.25 -> ~0.22 rad (12 degrees), 0.05 -> ~0.009.
+float specular_lobe_angle(float roughness) {
+    float alpha = roughness * roughness;
+    return 2.0 * atan(1.7320508 * alpha);
+}
+
+// How wide (render pixels) a reflection is blurred on screen: the lobe angle seen
+// through the mirror. The reflected point lies hit_distance behind the surface (its
+// virtual image), the lobe spreads it over angle * hit_distance there, and from the
+// camera, (surface_distance + hit_distance) away, that covers angle * hit / (dist + hit)
+// radians. Short hits (contact) are sharp, far ones (sky) blurry: the core idea of
+// NVIDIA's ReBLUR, which sizes its blur this way.
+float reflection_blur_px(float roughness, float surface_distance, float hit_distance) {
+    float f = hit_distance / max(surface_distance + hit_distance, 1e-4);
+    return specular_lobe_angle(roughness) * f / max(pc.reflect_params.x, 1e-6);
 }
