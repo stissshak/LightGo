@@ -74,7 +74,8 @@ fn detailed(o: &mut Overlay, snap: &PerfSnapshot, at: Vec2, scale: u32) -> Vec2 
         .chain(&rest)
         .map(|l| text_size(l, scale).x)
         .fold(0.0, f32::max);
-    let width = text_w.max(graph_w);
+    // The guide-line labels sit right of the graph.
+    let width = text_w.max(graph_w + 2.0 * px + text_size("60 FPS", scale).x);
     let gap = 4.0 * px;
     let height = line_h * (head.len() + rest.len()) as f32 + graph_h + 2.0 * gap;
     panel(o, at, Vec2::new(width, height), px);
@@ -110,11 +111,14 @@ pub fn graph_scale_ms(samples: &[f32]) -> f32 {
 }
 
 /// Bar color for a frame of `ms`: green (60 FPS or better), yellow (30-60), red (< 30).
+/// 5% of slack: with vsync on a 60 Hz screen frame times jitter around 16.7 ms (the
+/// timer reads when our loop wakes up, not when the display flipped), and those frames
+/// are on time.
 #[must_use]
 pub fn bar_color(ms: f32) -> Color {
-    if ms <= MS_60 {
+    if ms <= MS_60 * 1.05 {
         Color::rgb(0.3, 0.85, 0.35)
-    } else if ms <= MS_30 {
+    } else if ms <= MS_30 * 1.05 {
         Color::rgb(0.95, 0.8, 0.2)
     } else {
         Color::rgb(0.95, 0.3, 0.25)
@@ -138,8 +142,8 @@ fn graph(o: &mut Overlay, snap: &PerfSnapshot, min: Vec2, size: Vec2, scale: u32
             bar_color(ms),
         );
     }
-    // Guide lines on top of the bars, labeled at the right edge.
-    for (ms, label) in [(MS_60, "60"), (MS_30, "30")] {
+    // Guide lines on top of the bars, labeled just right of the box (off the bars).
+    for (ms, label) in [(MS_60, "60 FPS"), (MS_30, "30 FPS")] {
         let y = y_of(ms).round();
         o.rect(
             Vec2::new(min.x, y),
@@ -148,7 +152,7 @@ fn graph(o: &mut Overlay, snap: &PerfSnapshot, min: Vec2, size: Vec2, scale: u32
         );
         let label_size = text_size(label, scale);
         o.text(
-            Vec2::new(min.x + size.x - label_size.x - px, y - label_size.y - px),
+            Vec2::new(min.x + size.x + 2.0 * px, y - label_size.y / 2.0),
             label,
             scale,
             Color::WHITE.with_alpha(0.8),
@@ -215,6 +219,7 @@ mod tests {
         assert_eq!(graph_scale_ms(&[5.0, 10.0]), MS_30);
         assert!((graph_scale_ms(&[100.0]) - 110.0).abs() < 1e-4);
         assert_eq!(bar_color(10.0), Color::rgb(0.3, 0.85, 0.35));
+        assert_eq!(bar_color(17.0), Color::rgb(0.3, 0.85, 0.35), "vsync jitter");
         assert_eq!(bar_color(20.0), Color::rgb(0.95, 0.8, 0.2));
         assert_eq!(bar_color(50.0), Color::rgb(0.95, 0.3, 0.25));
     }

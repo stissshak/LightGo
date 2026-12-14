@@ -314,13 +314,20 @@ impl PerfSnapshot {
         if !c.preset.is_empty() {
             lines.push(c.preset.clone());
         }
-        // The network status is a `a | b | c` list: one part per line.
-        lines.extend(
-            c.net
-                .split(" | ")
-                .filter(|p| !p.trim().is_empty())
-                .map(str::to_owned),
-        );
+        // The network status is an `a | b | c` list: wrap it into lines of ~44 chars.
+        let mut line = String::new();
+        for part in c.net.split(" | ").filter(|p| !p.trim().is_empty()) {
+            if !line.is_empty() && line.len() + 3 + part.len() > 44 {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push_str(" | ");
+            }
+            line.push_str(part);
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
         if self.tracy {
             lines.push("Tracy: on (feature profile)".to_owned());
         }
@@ -418,7 +425,7 @@ mod tests {
                 render_res: Some((1280, 720)),
                 output_res: Some((1920, 1080)),
                 preset: "Balanced".to_owned(),
-                net: "offline".to_owned(),
+                net: "offline | tick 133 | server ~131 | rtt 22.9 ms | loss 0.0%".to_owned(),
                 waits: vec![("fence", 3.0)],
                 ..PerfCounts::default()
             },
@@ -437,9 +444,10 @@ mod tests {
             "entities 42",
             "TLAS 50",
             "render 1280x720 -> output 1920x1080\nBalanced",
-            "offline",
+            "offline | tick 133 | server ~131\nrtt 22.9 ms | loss 0.0%",
         ] {
             assert!(text.contains(needle), "{needle:?} missing in:\n{text}");
         }
+        assert!(text.lines().all(|l| l.len() <= 50), "{text}");
     }
 }
