@@ -47,8 +47,8 @@ vec3 heat(float t) {
 }
 
 // Small roughness-aware spatial filter of the accumulated specular (docs/learn/19).
-// Temporal accumulation alone leaves mid-rough reflections grainy: their history is kept
-// short (a reflection moves with the view) and clamped. A rough reflection is blurry
+// Temporal accumulation alone leaves mid-rough reflections grainy: their history is
+// clamped, and kept short while the camera moves (a reflection slides over its surface). A rough reflection is blurry
 // anyway, so a small blur hides the remaining noise without visible loss; a mirror
 // (radius 0) is left alone, and so is every pixel without a traced reflection. Taps must
 // be the same surface (normal, depth within the local slope) with a similar roughness.
@@ -57,7 +57,9 @@ vec3 heat(float t) {
 // CPU copies + tests: denoise/math.rs `specular_filter_radius`, `specular_filter_weight`.
 vec3 filtered_specular(ivec2 p, float z, vec3 n, float roughness) {
     vec3 center = imageLoad(hist_specular[pc.cur], p).rgb;
-    int radius = roughness < 0.08 ? 0 : (roughness < 0.3 ? 1 : 2);
+    // 5x5 from roughness 0.2: the 0.2-0.3 band (e.g. the test level's metal pillars at
+    // 0.25) is already noisy at one ray per pixel and kept visible grain with a 3x3.
+    int radius = roughness < 0.08 ? 0 : (roughness < 0.2 ? 1 : 2);
     // Only where a reflection ray was traced (its hit distance is in lit_specular.a, 0
     // otherwise): direct highlights alone are nearly noise-free (soft shadows aside, which
     // the history handles), and skipping them makes the filter free with reflections off

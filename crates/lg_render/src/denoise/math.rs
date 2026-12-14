@@ -246,18 +246,64 @@ pub fn history_alpha(length: f32, temporal_alpha: f32) -> f32 {
     temporal_alpha.max(1.0 / length.max(1.0))
 }
 
-/// Blend factor of the *specular* history: smooth surfaces keep less history (their
-/// highlights move with the view, which our surface motion vectors do not follow), rough
-/// ones as much as diffuse. Never below the diffuse rule.
+/// Blend factor of the *specular* history (`denoise_temporal.comp`).
+///
+/// A glossy reflection slides over its surface when the camera moves sideways, so its
+/// history goes stale quickly: it keeps only a short history (alpha
+/// [`SPECULAR_GLOSSY_ALPHA`], ~2 frames). But a short history also throws away most of
+/// the averaging, and between roughness ~0.15 and ~0.5 one reflection ray per pixel is
+/// very noisy (`docs/learn/19`, section 3): with ~2 frames that noise stays on screen.
+/// The staleness comes only from *parallax* (`reflection_parallax`, pixels per frame the
+/// reflection slid relative to the surface), so the glossy rule is applied in proportion
+/// to it: a still camera (or one that only turns) keeps the long history on every
+/// surface, a camera sliding by [`SPECULAR_PARALLAX_PX`] or more gets the old glossy
+/// rule. Rough surfaces always behave like diffuse. Never below the diffuse rule.
 #[must_use]
-pub fn specular_alpha(roughness: f32, length: f32, temporal_alpha: f32) -> f32 {
+pub fn specular_alpha(roughness: f32, parallax_px: f32, length: f32, temporal_alpha: f32) -> f32 {
     let t = smoothstep(0.15, 0.5, roughness);
-    let alpha = SPECULAR_GLOSSY_ALPHA + (temporal_alpha - SPECULAR_GLOSSY_ALPHA) * t;
+    let glossy = (1.0 - t) * (parallax_px / SPECULAR_PARALLAX_PX).clamp(0.0, 1.0);
+    let alpha = temporal_alpha + (SPECULAR_GLOSSY_ALPHA - temporal_alpha) * glossy;
     history_alpha(length, alpha.max(temporal_alpha))
 }
 
-/// Specular history blend factor for mirror-like surfaces (roughness <= 0.15).
+/// Specular history blend factor for mirror-like surfaces (roughness <= 0.15) while the
+/// reflection slides over them.
 pub const SPECULAR_GLOSSY_ALPHA: f32 = 0.5;
+
+/// Reflection parallax (pixels per frame) at which a glossy surface gets its full short
+/// history ([`specular_alpha`]). About the shift the 3x3 neighborhood clamp can still
+/// catch.
+pub const SPECULAR_PARALLAX_PX: f32 = 2.0;
+
+/// Hit distance used for the parallax of pixels without a traced reflection (direct
+/// highlights) and for sky misses: far enough to behave like a direction.
+pub const SPECULAR_FAR_HIT: f32 = 1000.0;
+
+/// How far (in pixels) a reflection slid over its surface since last frame: the distance
+/// between where last frame's camera saw the *virtual point* (the reflected object's
+/// mirror image, [`reflection_virtual_point`]) and where it saw the *surface point*.
+/// Zero for a still camera and for a camera that only rotates (both points lie on the
+/// same view ray, which rotates as a whole); grows with sideways motion and with the
+/// distance between surface and reflected object. `None` if either point was behind
+/// last frame's camera (the shader then counts the pixel as moving fast).
+#[must_use]
+pub fn reflection_parallax(
+    prev_view_proj: Mat4,
+    camera: Vec3,
+    surface: Vec3,
+    hit_distance: f32,
+    size: Vec2,
+) -> Option<f32> {
+    let hit = if hit_distance > 0.0 {
+        hit_distance
+    } else {
+        SPECULAR_FAR_HIT
+    };
+    let virtual_point = reflection_virtual_point(camera, surface, hit);
+    let (virtual_px, _) = project_to_pixel(prev_view_proj, virtual_point, size)?;
+    let (surface_px, _) = project_to_pixel(prev_view_proj, surface, size)?;
+    Some((virtual_px - surface_px).length())
+}
 
 /// How many standard deviations of the 3x3 neighborhood the specular history may lie
 /// from the neighborhood mean before it is clamped (glossy -> rough).
@@ -290,12 +336,14 @@ pub fn specular_virtual_weight(roughness: f32) -> f32 {
 /// Spatial specular filter (composite pass): tap radius in pixels for `roughness`.
 /// 0 for mirror-smooth surfaces (a sharp reflection must stay sharp: blurring it is
 /// exactly the error we want to avoid), up to 2 (a 5x5 footprint) for rough ones, whose
-/// reflection is blurry anyway, so a blur hides noise without visible loss.
+/// reflection is blurry anyway, so a blur hides noise without visible loss. The 5x5
+/// starts at 0.2 (was 0.3): the 0.2-0.3 band (the test level's metal pillars, 0.25) is
+/// already in the noisy mid-roughness range, and a 3x3 left visible grain there.
 #[must_use]
 pub fn specular_filter_radius(roughness: f32) -> i32 {
     if roughness < 0.08 {
         0
-    } else if roughness < 0.3 {
+    } else if roughness < 0.2 {
         1
     } else {
         2
@@ -717,11 +765,13 @@ mod tests {
         assert_eq!(history_alpha(2.0, 0.1), 0.5);
         assert_eq!(history_alpha(4.0, 0.1), 0.25);
         assert_eq!(history_alpha(30.0, 0.1), 0.1); // settled
-        // Specular: mirrors keep little history, rough surfaces as much as diffuse.
-        assert_eq!(specular_alpha(0.05, 30.0, 0.1), SPECULAR_GLOSSY_ALPHA);
-        assert_eq!(specular_alpha(0.9, 30.0, 0.1), 0.1);
-        assert!(specular_alpha(0.3, 30.0, 0.1) > 0.1);
-        assert_eq!(specular_alpha(0.9, 2.0, 0.1), 0.5);
+        // Specular, camera sliding: mirrors keep little history, rough surfaces as much
+        // as diffuse.
+        let fast = 2.0 * SPECULAR_PARALLAX_PX;
+        assert_eq!(specular_alpha(0.05, fast, 30.0, 0.1), SPECULAR_GLOSSY_ALPHA);
+        assert_eq!(specular_alpha(0.9, fast, 30.0, 0.1), 0.1);
+        assert!(specular_alpha(0.3, fast, 30.0, 0.1) > 0.1);
+        assert_eq!(specular_alpha(0.9, fast, 2.0, 0.1), 0.5);
         assert!(specular_clamp_sigma(0.0) < specular_clamp_sigma(1.0));
     }
 
@@ -913,6 +963,59 @@ mod tests {
     }
 
     #[test]
+    fn still_camera_keeps_the_long_specular_history() {
+        // The pillar case: metal at roughness 0.25. Nothing moves: average as long as
+        // diffuse light does, whatever the roughness (the 1-spp reflection noise needs it).
+        for roughness in [0.0, 0.1, 0.25, 0.4, 0.9] {
+            assert_eq!(
+                specular_alpha(roughness, 0.0, 30.0, 0.1),
+                0.1,
+                "{roughness}"
+            );
+        }
+        // The short glossy history returns gradually with the parallax...
+        let a = |px| specular_alpha(0.25, px, 30.0, 0.1);
+        assert!(a(0.5) > a(0.0) && a(1.0) > a(0.5) && a(2.0) > a(1.0));
+        assert_eq!(a(SPECULAR_PARALLAX_PX), a(10.0 * SPECULAR_PARALLAX_PX));
+        // ...and a fresh history is still the plain average of the frames so far.
+        assert_eq!(specular_alpha(0.25, 0.0, 2.0, 0.1), 0.5);
+    }
+
+    #[test]
+    fn reflection_parallax_is_zero_unless_the_camera_slides() {
+        let size = Vec2::new(1280.0, 720.0);
+        let look = |position: Vec3, yaw: f32| Transform {
+            translation: position,
+            rotation: Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-0.2),
+            ..Transform::IDENTITY
+        };
+        // A point on a pillar 3 m ahead, reflecting something 4 m behind it.
+        let camera = Vec3::new(0.0, 1.7, 0.0);
+        let surface = Vec3::new(0.2, 1.2, -3.0);
+        let vp = |t: &Transform| view_projection(t, 1.2, size.x / size.y);
+        let parallax =
+            |prev: &Transform| reflection_parallax(vp(prev), camera, surface, 4.0, size).unwrap();
+        // Still camera: no parallax.
+        assert!(parallax(&look(camera, 0.1)) < 1e-3);
+        // Turned since last frame (same position): the view ray turned as a whole, the
+        // surface and its virtual point stay on one ray. Still no parallax.
+        assert!(parallax(&look(camera, 0.15)) < 1e-2);
+        // Slid 5 cm sideways: the reflection slides over the surface by several pixels.
+        let slid = parallax(&look(camera - Vec3::new(0.05, 0.0, 0.0), 0.1));
+        assert!(slid > SPECULAR_PARALLAX_PX, "{slid}");
+        // A farther reflected object slides more (no traced hit = far away, like the sky).
+        let far = reflection_parallax(
+            vp(&look(camera - Vec3::new(0.05, 0.0, 0.0), 0.1)),
+            camera,
+            surface,
+            0.0,
+            size,
+        )
+        .unwrap();
+        assert!(far > slid, "{far} vs {slid}");
+    }
+
+    #[test]
     fn specular_virtual_weight_follows_roughness() {
         assert_eq!(specular_virtual_weight(0.0), 1.0);
         assert_eq!(specular_virtual_weight(1.0), 0.0);
@@ -924,7 +1027,8 @@ mod tests {
         let n = Vec3::Y;
         // Mirrors are never filtered; rough surfaces get the widest kernel.
         assert_eq!(specular_filter_radius(0.0), 0);
-        assert_eq!(specular_filter_radius(0.2), 1);
+        assert_eq!(specular_filter_radius(0.15), 1);
+        assert_eq!(specular_filter_radius(0.25), 2); // the pillars
         assert_eq!(specular_filter_radius(0.7), 2);
         let w = |o, n_q, z_q, r_q| specular_filter_weight(o, n, n_q, 5.0, z_q, 0.01, 0.5, r_q);
         // The center has weight 1; weights fall off with distance.

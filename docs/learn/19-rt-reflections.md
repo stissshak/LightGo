@@ -140,9 +140,10 @@ the denoiser, so it gets a cheaper treatment than a primary hit (`trace_reflecti
 The base (the first version): the reflection rides in the existing
 **specular history** (`14`, "Why specular is only filtered over time"): temporal
 accumulation reprojected with the *surface's* motion vector, a **roughness-scaled
-history weight** (glossy: alpha 0.5, i.e. ~2 frames; rough: the normal temporal alpha)
-and a **neighborhood clamp** (3x3 mean ± kσ, k from 1 for glossy to 3 for rough). This
-works because:
+history weight** (glossy: alpha 0.5, i.e. ~2 frames; rough: the normal temporal alpha;
+since the pillar fix below, the glossy weight applies only while the reflection slides
+over the surface) and a **neighborhood clamp** (3x3 mean ± kσ, k from 1 for glossy to 3
+for rough). This works because:
 
 - near-mirror reflections are almost noise-free (one ray is nearly exact), so they need
   little history, and the short history + tight clamp keep them from smearing when the
@@ -191,12 +192,78 @@ Vulkan only guarantees 128, but the trace pass already uses 220 and every GPU we
 
 The composite pass applies a small **roughness-aware bilateral blur** to the accumulated
 specular before adding it: radius 0 below roughness 0.08 (a mirror must stay sharp),
-3x3 up to 0.3, 5x5 above. Taps are weighted by a Gaussian of distance, the same normal
+3x3 up to 0.2, 5x5 above (the 5x5 used to start at 0.3; see the next section). Taps are weighted by a Gaussian of distance, the same normal
 and depth edge stops as the à-trous filter, and a roughness similarity term (a rough
 neighbor must not blur a glossy pixel). It runs *at read time*, so the blurred result is
 never written back into the history: blurring the history itself would blur a little
 more every frame. The à-trous filter is still not used on specular: its luminance
 edge-stop is tuned for diffuse lighting and would smear sharp reflections.
+
+### Noise on glossy metal (the pillar bug)
+
+Symptom: with TAA (Balanced), the blue metal pillars of the test level (metallic 1,
+roughness **0.25**) showed a fine, crawling grain even with the camera standing still.
+
+Finding it, one variable at a time (pillar crop, 30 frames, still camera; number = mean
+per-pixel standard deviation of luminance over time, in 8-bit levels; 0 = rock steady):
+
+| Setting | grain |
+|---------|-------|
+| Balanced (TAA + CAS 0.5) | 1.77 |
+| reflections off | 0.01 |
+| sharpen 0 | 1.51 |
+| AA off / SMAA (no sharpen) | 2.59 / 2.61 |
+| denoiser off, AA off | 16.1 |
+| primary ray traced instead of raster | 1.78 |
+| reflection cutoff 0.2 (pillar no longer traced) | 0.01 |
+| specular clamp removed (test build) | 1.67 |
+| glossy history alpha 0.5 -> 0.1 (test build) | 0.84 |
+
+So all of it is the reflection; it is already there *before* TAA (AA off is the
+noisiest); TAA averages some of it away and CAS sharpens the rest back up a bit (+17%).
+The neighborhood clamp is innocent. The culprit is the **history length**: at roughness
+0.25 the specular history weight was 0.42 (`smoothstep(0.15, 0.5, r)` puts 0.25 almost at
+the glossy end), i.e. ~4 frames, even with a still camera. An exponential average with
+weight a leaves `sqrt(a / (2 - a))` of the noise: 52% at 0.42, 23% at 0.1. Roughness 0.25
+is exactly where one ray is noisy (section 3: the lobe is wide enough to straddle the
+other pillars, the wall top and the sky), so half the noise stayed.
+
+Why was the glossy history short at all? Because a glossy reflection *slides over its
+surface* when the camera moves sideways (it moves like the virtual image behind the
+mirror), so last frame's value at this spot of the surface is stale. But that only
+happens when the camera *moves*. Standing still, or only turning (the surface point and
+its virtual point lie on one view ray, which turns as a whole), the old history is exactly
+right, whatever the roughness.
+
+The fix (`denoise_temporal.comp`, CPU copies + tests `specular_alpha`,
+`reflection_parallax` in `denoise/math.rs`): measure the **parallax**, how many pixels
+the reflection slid relative to the surface since last frame (where last frame's camera
+saw the virtual point minus where it saw the surface point; we compute the virtual point
+for virtual motion anyway), and apply the short glossy history in proportion to it:
+0 px -> the long history of rough surfaces, 2 px or more (`SPECULAR_PARALLAX_PX`) -> the old
+glossy rule. Plus the spatial filter's 5x5 now starts at roughness 0.2 instead of 0.3, so
+the 0.2-0.3 band gets the bigger footprint it needs.
+
+Result (same crop): Balanced 1.77 -> **0.61**, TAA without sharpening 1.51 -> 0.50, AA off
+2.59 -> 0.76. The grain is gone at normal viewing; with the contrast turned up 4x a faint
+fine pattern remains, and CAS still adds about 20% on top of what it sharpens. In
+pbr_demo the mid-roughness spheres lose their blotches the same way (AA off 0.53 ->
+0.28). While strafing, the parallax is above 2 px, so the pillar falls back to the short
+history as before (only the wider spatial filter helps there); TAA's motion blur hides
+most of it, and a longer history while moving would need a better reprojection than
+one hit distance per pixel.
+
+Cost (RTX 4060 Laptop, 1920x1080 TAA native, uncapped, GPU ms averaged over 10 log
+lines; before = one run, after = mean of two): looking at the pillar, composite 0.60 ->
+0.74 (the pillar fills a fifth of the screen and now gets 25 taps instead of 9),
+temporal 0.76 -> 0.77 (the parallax reuses the virtual-point math); pbr_demo and
+lights_demo spawn views unchanged within run-to-run noise (composite 0.62 -> 0.61 and
+0.52 -> 0.53, temporal 0.71 -> 0.72 and 0.62 -> 0.63).
+
+Things this does *not* cover: an object moving in a reflection while the camera stands
+still gets the long history (the clamp is what rejects its trail, as for rough
+surfaces), and if reflections at some roughness cannot be made clean, lowering
+`reflection_cutoff` drops that band back to the noise-free sky approximation.
 
 **A-SVGF gradients:** the gradient pass (`14`, "Temporal gradients") re-shades *direct*
 lighting only; reflections are excluded from it (the specular history reuses the diffuse

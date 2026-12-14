@@ -69,8 +69,10 @@ blur:
 - A highlight moves with the *viewer*, not with the surface. Motion vectors follow
   surfaces, so on a glossy floor the reprojected history is in the wrong place. A spatial
   filter would smear a sharp highlight; a long temporal average would drag it.
-- So: glossy surfaces use a short history (alpha 0.5, `SPECULAR_GLOSSY_ALPHA`), rough
-  ones the normal temporal alpha (`specular_alpha`). The history is clamped to the
+- So: glossy surfaces use a short history (alpha 0.5, `SPECULAR_GLOSSY_ALPHA`) *while
+  the reflection slides over them* (camera moving sideways; how far it slid is the
+  "parallax", see `19`, "Noise on glossy metal"), rough ones and every surface under a
+  still camera the normal temporal alpha (`specular_alpha`). The history is clamped to the
   current 3x3 neighbourhood's mean ± k·σ, with k growing from 1 (glossy) to 3 (rough)
   (`specular_clamp_sigma`). Out-of-range history (a highlight that moved) is pulled
   toward what this frame sees instead of ghosting.
