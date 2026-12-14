@@ -967,7 +967,11 @@ mod tests {
         // The pillar case: metal at roughness 0.25. Nothing moves: average as long as
         // diffuse light does, whatever the roughness (the 1-spp reflection noise needs it).
         for roughness in [0.0, 0.1, 0.25, 0.4, 0.9] {
-            assert_eq!(specular_alpha(roughness, 0.0, 30.0, 0.1), 0.1, "{roughness}");
+            assert_eq!(
+                specular_alpha(roughness, 0.0, 30.0, 0.1),
+                0.1,
+                "{roughness}"
+            );
         }
         // The short glossy history returns gradually with the parallax...
         let a = |px| specular_alpha(0.25, px, 30.0, 0.1);
@@ -989,9 +993,8 @@ mod tests {
         let camera = Vec3::new(0.0, 1.7, 0.0);
         let surface = Vec3::new(0.2, 1.2, -3.0);
         let vp = |t: &Transform| view_projection(t, 1.2, size.x / size.y);
-        let parallax = |prev: &Transform| {
-            reflection_parallax(vp(prev), camera, surface, 4.0, size).unwrap()
-        };
+        let parallax =
+            |prev: &Transform| reflection_parallax(vp(prev), camera, surface, 4.0, size).unwrap();
         // Still camera: no parallax.
         assert!(parallax(&look(camera, 0.1)) < 1e-3);
         // Turned since last frame (same position): the view ray turned as a whole, the
