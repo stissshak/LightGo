@@ -9,6 +9,8 @@ license.workspace = true
 [[bin]]
 name = "lightgo"
 path = "src/main.rs"
+# Its docs would overwrite the `lightgo` facade crate's (same name, same doc folder).
+doc = false
 
 # Only std + anyhow: the generator writes text files, it needs no engine crate. (The
 # template files are embedded with `include_str!`, so the binary works from anywhere.)
