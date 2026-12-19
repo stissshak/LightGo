@@ -315,6 +315,36 @@ pub fn load_mesh_libraries(
     }
 }
 
+/// Load every mesh again from disk (hot reload of a glTF file, see `crate::hot_reload`):
+/// the level's base glTF (`level` itself for a glTF level, [`DEFAULT_LEVEL`] for a scene
+/// level) followed by `libraries` in order, exactly as at startup. Same file list = same
+/// mesh names, so entities' `StaticMesh` names keep resolving (indices may move if a
+/// file gained or lost meshes; apps look names up each frame).
+///
+/// The caller uploads the result with `Renderer::load_scene`, which waits for the GPU to
+/// be idle before freeing the old buffers, textures and BLASes (see
+/// `docs/learn/23-prefabs-and-hot-reload.md`).
+///
+/// # Errors
+/// If the base glTF cannot be read (libraries that fail are recorded, as at startup).
+pub fn reload_meshes(
+    level: &Path,
+    libraries: &[String],
+    paths_policy: &lg_command::ScenePaths,
+) -> anyhow::Result<(SceneAsset, MeshLibrary)> {
+    use anyhow::Context;
+    let base = if is_scene_path(level) {
+        resolve_from_root(PathBuf::from(DEFAULT_LEVEL))
+    } else {
+        level.to_owned()
+    };
+    let mut meshes = lg_assets::load_gltf(&base)
+        .with_context(|| format!("failed to load {}", base.display()))?;
+    let mut library = MeshLibrary::from_scene(&meshes);
+    load_mesh_libraries(&mut meshes, &mut library, libraries, paths_policy);
+    Ok((meshes, library))
+}
+
 /// A level ready to be spawned: the mesh library (the glTF file the renderer uploads)
 /// and, for scene-file levels, the entities to spawn.
 #[derive(Debug, Clone)]

@@ -44,6 +44,9 @@ pub struct Doc {
     pub source: String,
     /// Changed since the last open/save.
     pub dirty: bool,
+    /// Hashes of scene files as we last wrote/read them: our own Ctrl+S comes back from
+    /// the file watcher as a change event, and must not reload the scene (hot reload).
+    memo: lg_game::hot_reload::ContentMemo,
 }
 
 /// [`Doc::open`] error: the scene needs mesh libraries the renderer has not loaded yet.
@@ -87,6 +90,7 @@ impl Doc {
             scene_path: None,
             source,
             dirty: false,
+            memo: lg_game::hot_reload::ContentMemo::default(),
         }
     }
 
@@ -251,8 +255,9 @@ impl Doc {
         anyhow::ensure!(!self.is_playing(), "stop play mode before saving");
         let file = self.paths.resolve(path, true)?;
         let scene = self.export()?;
-        std::fs::write(&file, scene.to_json() + "\n")
-            .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+        let text = scene.to_json() + "\n";
+        std::fs::write(&file, &text).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+        self.memo.remember(path.trim(), &text);
         self.scene_path = Some(path.trim().to_owned());
         self.dirty = false;
         log::info!(
@@ -290,7 +295,8 @@ impl Doc {
         // Like every level load: a scene without a directional light gets the default
         // sun, inside the same undo step.
         lg_game::add_default_sun(&mut scene);
-        let count = scene.entities.len();
+        let count = scene.entities.len() + scene.instances.len();
+        self.memo.remember(path.trim(), &text);
         let mut commands = self.despawn_all_commands();
         commands.push(Command::ImportScene {
             scene,
@@ -302,6 +308,52 @@ impl Doc {
         self.dirty = false;
         log::info!("Opened {} ({count} entit(y/ies))", file.display());
         Ok(count)
+    }
+
+    /// Hot reload: the scene file `path` changed on disk. If it is this document's file
+    /// and its content differs from what we last saved or opened, replace the edit
+    /// world's level with it as **one undo step** (`lg_game::reload_scene`: ids kept, so
+    /// the selection survives; the camera is not part of the world). Returns how many
+    /// entities/instances were loaded, `None` if the change is not ours to reload.
+    ///
+    /// Unsaved edits are replaced too, but they are one Ctrl+Z away.
+    ///
+    /// # Errors
+    /// Unreadable or invalid file, or refused while playing (the caller queues it).
+    pub fn reload_scene_file(&mut self, path: &str) -> Result<Option<usize>> {
+        if self.scene_path.as_deref() != Some(path) {
+            return Ok(None);
+        }
+        anyhow::ensure!(!self.is_playing(), "not while playing");
+        let file = self.paths.resolve(path, false)?;
+        let text = std::fs::read_to_string(&file)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+        if self.memo.is_echo(path, &text) {
+            return Ok(None);
+        }
+        let scene = Scene::from_json(&text)?;
+        let n = lg_game::reload_scene(&mut self.edit_world, scene, Some(&mut self.history))?;
+        self.memo.remember(path, &text);
+        self.drain_events();
+        self.dirty = false;
+        Ok(Some(n))
+    }
+
+    /// Hot reload: the prefab file `path` changed on disk. Instances in the edit world are
+    /// rebuilt from the new file, keeping their overrides (`refresh_prefab`). Not an undo
+    /// step (the file changed, not the scene); our own writes are recognized by the
+    /// prefab library's hashes and ignored. Returns whether anything changed.
+    ///
+    /// # Errors
+    /// Invalid prefab (instances keep the old one), or refused while playing.
+    pub fn reload_prefab_file(&mut self, path: &str) -> Result<bool> {
+        anyhow::ensure!(!self.is_playing(), "not while playing");
+        let events = lg_command::prefab::refresh_prefab(
+            &mut self.edit_world,
+            path,
+            lg_command::prefab::PrefabSource::Disk,
+        )?;
+        Ok(events.is_some_and(|e| !e.is_empty()))
     }
 
     /// Empty the scene (undoable).
@@ -364,6 +416,8 @@ fn collect_json(root: &Path, dir: &Path, out: &mut Vec<String>, depth: u32) {
         if path.is_dir() {
             collect_json(root, &path, out, depth + 1);
         } else if path.extension().and_then(|e| e.to_str()) == Some("json")
+            // Prefab files are not scenes (the Prefabs browser lists them).
+            && !path.to_string_lossy().ends_with(lg_command::prefab::PREFAB_SUFFIX)
             && let Ok(rel) = path.strip_prefix(root)
         {
             out.push(rel.to_string_lossy().replace('\\', "/"));

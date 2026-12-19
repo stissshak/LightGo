@@ -47,6 +47,9 @@
 //! - `LIGHTGO_EDITOR_PLAY=1`: enter play mode right after startup.
 //! - `LIGHTGO_EDITOR_IMPORT=assets/x/model.glb`: Assets > Import glTF that file on the
 //!   first frame (scripted tests of the run-time import).
+//! - `LIGHTGO_HOT_RELOAD=0`: do not watch files (hot reload is on by default in the
+//!   editor: scene, prefab and glTF/texture edits on disk show up live, see
+//!   `docs/learn/23-prefabs-and-hot-reload.md`).
 //! - `LIGHTGO_REMOTE=0` disables the endpoint; `LIGHTGO_REMOTE_PORT` / `LIGHTGO_REMOTE_TOKEN`
 //!   as for the client. `LIGHTGO_PROJECT_ROOT`: where `scenes/` and `assets/` are;
 //!   `LIGHTGO_MCP_ALLOW`: which folders File > Open/Save may use (same as lightgo-mcp).
@@ -151,6 +154,13 @@ struct Editor {
     perf: lg_profile::PerfMonitor,
     /// CPU waits per frame (fence, acquire, present), refreshed once per second.
     perf_waits: Vec<lg_profile::Timing>,
+    /// The level file loaded at startup (its base glTF is reloaded with the libraries).
+    level_path: PathBuf,
+    /// File watcher (`lg_game::hot_reload`), `None` if disabled or unavailable.
+    hot: Option<lg_game::hot_reload::HotReload>,
+    /// Scene/prefab changes seen during Play, applied when Play stops (the play world is
+    /// a copy of the edit world; reloading under a running game would be surprising).
+    hot_queue: Vec<lg_game::hot_reload::FileChange>,
 }
 
 impl Editor {
@@ -214,6 +224,9 @@ impl Editor {
             auto_play: env("LIGHTGO_EDITOR_PLAY").is_some_and(|v| v != "0"),
             perf: lg_profile::PerfMonitor::default(),
             perf_waits: Vec::new(),
+            level_path: PathBuf::new(),
+            hot: None,
+            hot_queue: Vec::new(),
         }
     }
 
@@ -429,20 +442,14 @@ impl App for Editor {
         };
         let level = lg_game::load_level(&level_path)?;
         renderer.load_scene(&level.meshes)?;
-        let mesh_bounds: HashMap<String, lg_engine::Aabb> = level
-            .meshes
-            .meshes
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| !m.local_aabb.is_empty())
-            .filter_map(|(i, m)| {
-                let name = level.library.name_of(i)?.to_owned();
-                Some((
-                    name,
-                    lg_engine::Aabb::new(m.local_aabb.min, m.local_aabb.max),
-                ))
-            })
-            .collect();
+        let mesh_bounds = mesh_bounds_of(&level.meshes, &level.library);
+        self.level_path = level_path.clone();
+        if lg_game::hot_reload::enabled(true) {
+            match lg_game::hot_reload::HotReload::for_project() {
+                Ok(h) => self.hot = Some(h),
+                Err(e) => log::warn!("Hot reload off: {e:#}"),
+            }
+        }
 
         let mut world = World::new();
         lg_engine::reflect::register_world_types(&mut world);
@@ -528,6 +535,7 @@ impl App for Editor {
             }
         }
         self.startup_actions(window);
+        self.hot_reload(now);
         self.update_camera_and_play(window, input, dt);
         if let Some(doc) = &mut self.doc {
             doc.ensure_ids();
@@ -837,7 +845,139 @@ fn frame_input(input: &InputState) -> FrameInput {
     }
 }
 
+/// Local bounds of every mesh, by name.
+fn mesh_bounds_of(
+    meshes: &lg_assets::SceneAsset,
+    library: &lg_game::MeshLibrary,
+) -> HashMap<String, lg_engine::Aabb> {
+    meshes
+        .meshes
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| !m.local_aabb.is_empty())
+        .filter_map(|(i, m)| {
+            let name = library.name_of(i)?.to_owned();
+            Some((
+                name,
+                lg_engine::Aabb::new(m.local_aabb.min, m.local_aabb.max),
+            ))
+        })
+        .collect()
+}
+
 impl Editor {
+    /// Hot reload, once a frame: apply the file changes the watcher reports.
+    ///
+    /// - scene file of this document: reloaded as one undo step, selection and camera
+    ///   kept (`Doc::reload_scene_file`); our own saves are ignored.
+    /// - prefab: its instances are rebuilt, overrides kept (`Doc::reload_prefab_file`).
+    /// - glTF / texture: every mesh and texture is loaded again and re-uploaded
+    ///   (`Renderer::load_scene` waits for the GPU first, so nothing in flight still
+    ///   uses the old buffers).
+    /// - sounds: not reloaded (play mode opens its sound bank on the first Play; restart
+    ///   it).
+    ///
+    /// During Play, scene and prefab changes wait until Play stops.
+    fn hot_reload(&mut self, now: Instant) {
+        use lg_game::hot_reload::ChangeKind;
+        let Some(hot) = &mut self.hot else { return };
+        let mut changes = hot.poll(now);
+        let playing = self.doc.as_ref().is_some_and(Doc::is_playing);
+        if !playing && !self.hot_queue.is_empty() {
+            changes.splice(0..0, self.hot_queue.drain(..));
+        }
+        let mut reload_assets = false;
+        for change in changes {
+            match change.kind {
+                ChangeKind::Scene | ChangeKind::Prefab if playing => {
+                    if !self.hot_queue.contains(&change) {
+                        log::info!(
+                            "Hot reload: {} changed, applied when Play stops",
+                            change.path
+                        );
+                        self.hot_queue.push(change);
+                    }
+                }
+                ChangeKind::Scene => {
+                    let Some(doc) = &mut self.doc else { continue };
+                    match doc.reload_scene_file(&change.path) {
+                        Ok(Some(n)) => {
+                            // Ids are kept: the selection still points at the same entity
+                            // if the file kept it (else it is cleared).
+                            if let Some(id) = self.ui.selected
+                                && lg_command::identity::find_by_id(doc.world(), id).is_none()
+                            {
+                                self.ui.select(None);
+                            }
+                            self.ui.message(
+                                format!("Reloaded {} ({n} entities, Ctrl+Z undoes)", change.path),
+                                false,
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(e) => self
+                            .ui
+                            .message(format!("Reload of {} failed: {e:#}", change.path), true),
+                    }
+                }
+                ChangeKind::Prefab => {
+                    let Some(doc) = &mut self.doc else { continue };
+                    match doc.reload_prefab_file(&change.path) {
+                        Ok(true) => self
+                            .ui
+                            .message(format!("Prefab {} reloaded", change.path), false),
+                        Ok(false) => {}
+                        Err(e) => self
+                            .ui
+                            .message(format!("Prefab {}: {e}", change.path), true),
+                    }
+                }
+                ChangeKind::Asset => reload_assets = true,
+                ChangeKind::Sound => {
+                    log::info!(
+                        "{} changed: sounds reload when Play starts again",
+                        change.path
+                    );
+                }
+            }
+        }
+        if reload_assets {
+            match self.reload_meshes() {
+                Ok(n) => self
+                    .ui
+                    .message(format!("Reloaded meshes and textures ({n} meshes)"), false),
+                Err(e) => self.ui.message(format!("Mesh reload failed: {e:#}"), true),
+            }
+        }
+    }
+
+    /// Load every glTF of the document again (the level's base file + its mesh
+    /// libraries, runtime imports included) and replace the renderer's meshes, BLASes and
+    /// textures. Entities keep working: they name meshes, and the names are the same.
+    fn reload_meshes(&mut self) -> Result<usize> {
+        let (Some(doc), Some(renderer)) = (self.doc.as_mut(), self.renderer.as_mut()) else {
+            anyhow::bail!("not initialized");
+        };
+        let libraries: Vec<String> = doc
+            .library
+            .libraries()
+            .iter()
+            .map(|l| l.path.clone())
+            .collect();
+        let (meshes, library) = lg_game::reload_meshes(&self.level_path, &libraries, &doc.paths)?;
+        // Waits for the GPU to finish every frame in flight, then frees the old scene
+        // (vertex/index buffers, BLASes, TLAS, textures) and uploads the new one.
+        renderer.load_scene(&meshes)?;
+        doc.mesh_bounds = mesh_bounds_of(&meshes, &library);
+        doc.library = library.clone();
+        self.hooks.library = library;
+        // Every mesh index may have moved: drop the per-mesh warnings and force a
+        // history reset (the denoiser's history refers to the old geometry).
+        self.warned_meshes.clear();
+        self.camera_cut = true;
+        Ok(meshes.meshes.len())
+    }
+
     /// Assets > "Import glTF": load `path` (project-relative, allowed folders only) as a
     /// mesh library *while running*: decode its textures, upload meshes, BLASes and
     /// textures (`Renderer::append_library`), and make its meshes spawnable. The scene
