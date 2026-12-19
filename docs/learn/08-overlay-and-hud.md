@@ -222,6 +222,55 @@ kills top-right, a dimmed "You died / Respawn in N" screen, and the FPS/net line
 top-left. Gameplay will fill `HudState` from the simulation; today the client shows the
 crosshair and status line.
 
+## 9. The pause menu and the mouse (`crates/lg_client/src/menu.rs`)
+
+Escape opens the pause menu, drawn into the same overlay on top of the HUD. It can be
+used with the keyboard (arrows / WASD, Enter, Escape) or the mouse, and both move **one
+shared selection**: hovering a row highlights it, the arrow keys move on from there.
+
+**Two kinds of mouse movement.** `lg_platform::InputState` reports the mouse twice:
+
+- `mouse_delta()`: raw relative motion (`DeviceEvent::MouseMotion`). No OS pointer
+  acceleration, and it keeps arriving while the cursor is locked. Aiming uses only this:
+  the same hand movement must always turn the camera by the same angle.
+- `cursor_position()`: the absolute cursor position in physical pixels
+  (`WindowEvent::CursorMoved`), `None` outside the window. A menu needs this: "which row is
+  under the arrow?" is a question about a pixel, and adding up raw deltas would drift away
+  from where the OS draws the cursor. The overlay is in the same physical pixels (the
+  swapchain size), so no conversion is needed.
+
+Plus `was_button_released()` (a click is press + release) and `scroll()` (wheel lines).
+
+**Grab and release.** Opening the menu releases the grab and shows the cursor; closing it
+(Resume, Escape) grabs and hides it again. The frame that re-grabs is not gameplay: its
+input, including the raw mouse delta that piled up while you moved the free cursor around
+the menu, is dropped, so the camera does not jump. A left button still held after a menu
+click (or after the click that captures the mouse) does not fire until it is released.
+
+**One layout for drawing and clicking.** `layout(page, screen)` returns a `MenuLayout`:
+the panel, each row's rectangle and, on value rows, the `<` arrow, the `>` arrow and the
+value area between them (a slider's track). `Menu::draw` draws those rectangles and
+`MenuLayout::hit(p)` tests the cursor against the very same ones, so they cannot disagree.
+Every size is a multiple of the integer UI scale (`screen height / 540`, like the HUD), so
+at 4K the targets are twice as large as at 1080p.
+
+**The mouse as a small state machine** (`MenuInput::Hover / Press / Release / Scroll`):
+
+| input | does |
+|---|---|
+| cursor moves onto a row | selects it (a *resting* cursor does not steal the selection back from the keys; the first position after opening is only remembered, so Resume stays selected) |
+| press + release on the same button row | activates it (slide off before releasing = cancelled, like desktop buttons) |
+| press on `<` / `>` | one step down / up at once |
+| press on a slider track, then move | sets the value from the x position while held (volumes, sharpen, sensitivity, FOV) |
+| click on a list value | next entry (preset, AA, render scale, perf overlay mode) |
+| wheel over a value row | one step per line (touchpad fractions add up) |
+
+Tests drive this without a window: `mouse_events(MouseFrame)` turns one frame of plain
+mouse data into the ordered events, and `menu.rs` tests hit-testing at several UI scales,
+hover/click, arrows, dragging and the wheel. For a screenshot with a hovered row,
+`LIGHTGO_MENU_OPEN=settings LIGHTGO_MENU_HOVER=4` puts a pretend cursor on row 4's `>`
+arrow (an automated run cannot move the real mouse).
+
 ## Checking your work
 
 - `LIGHTGO_HUD_DEMO=1 LIGHTGO_SCREENSHOT=/tmp/hud.png cargo run -p client`: every HUD

@@ -26,7 +26,9 @@
 //! TAA), F6 the render scale (100, 83, 67, 50%); the choice is saved (`settings.rs`).
 //! Escape opens the pause menu (`menu.rs`): Resume, Settings (quality preset, AA, render
 //! scale, sharpening, volumes, mouse sensitivity, FOV, perf overlay) and Quit. The mouse is
-//! released and game input ignored while it is open; offline the simulation pauses,
+//! released (cursor shown) and game input ignored while it is open: hover selects a row,
+//! click activates, `<` / `>` step a value, slider tracks drag, the wheel steps the value
+//! under the cursor; closing grabs the mouse again without a camera jump; offline the simulation pauses,
 //! online it keeps running (the server does not wait for us).
 //!
 //! Environment variables:
@@ -93,7 +95,8 @@
 //!   feed, hit marker) for screenshots; `LIGHTGO_HUD_DEMO=dead` shows the death screen.
 //!   F3 cycles the perf overlay.
 //! - `LIGHTGO_MENU_OPEN=1` starts with the pause menu open (`=settings`: on the settings
-//!   page), for screenshots of the menu.
+//!   page), for screenshots of the menu. `LIGHTGO_MENU_HOVER=4` adds a pretend cursor
+//!   over row 4 (its `>` arrow) while the real cursor is outside the window.
 //! - `LIGHTGO_NETSIM="latency=40,jitter=5,loss=2"` (network mode) simulates a bad network
 //!   on our socket (see `docs/learn/06-netcode.md`).
 //! - Sound (`audio.rs`, `docs/learn/17-audio.md`): `LIGHTGO_MUTE=1` opens no audio device
@@ -144,7 +147,7 @@ use crate::bots::Bots;
 use crate::effects::EffectMeshes;
 use crate::game::Game;
 use crate::hud::Hud;
-use crate::menu::{Menu, MenuAction, MenuInput, MenuValues};
+use crate::menu::{Menu, MenuAction, MenuInput, MenuValues, MouseFrame};
 use crate::net_game::NetGame;
 use crate::players::{PlayerMeshes, player_tint};
 use crate::remote::{ClientHooks, ClientRemote};
@@ -194,6 +197,10 @@ struct Client {
     frames_since: u32,
     /// Whether the mouse was captured last frame (to notice when we lose it).
     was_captured: bool,
+    /// The left button went down while it was not gameplay (a menu click, the click that
+    /// captured the mouse): don't fire until it is released, or holding it a frame
+    /// longer than the capture would shoot.
+    hold_fire: bool,
     /// Set from `LIGHTGO_SMOKE_TEST_SECS`: run this long, then exit.
     smoke_test: Option<SmokeTest>,
     /// Set from `LIGHTGO_SCREENSHOT`: where to save one screenshot; taken (`None`) once
@@ -251,6 +258,7 @@ impl Client {
             stats_since: now,
             frames_since: 0,
             was_captured: false,
+            hold_fire: false,
             smoke_test: std::env::var("LIGHTGO_SMOKE_TEST_SECS")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
@@ -374,11 +382,18 @@ impl App for Client {
         let mut just_captured = false;
         match self.menu_frame(window, input) {
             MenuAction::Quit => return Ok(AppControl::Exit),
+            // Closing the menu grabs and hides the cursor again. `just_captured` makes this
+            // frame not gameplay: the raw mouse delta that piled up while the cursor was
+            // free (moving it around the menu) is dropped, so the camera does not jump.
             MenuAction::Resume => just_captured = window.set_cursor_captured(true),
             MenuAction::None | MenuAction::Changed => {}
         }
+        if self.menu.is_open() || just_captured {
+            self.hold_fire |= input.is_button_down(MouseButton::Left);
+        }
         if self.menu.is_open() {
-            // The menu owns keyboard and mouse: release the cursor so it can be used.
+            // The menu owns keyboard and mouse: release the cursor (ungrab + show) so it
+            // can point at rows.
             if window.is_cursor_captured() {
                 window.set_cursor_captured(false);
             }
@@ -388,6 +403,7 @@ impl App for Client {
         {
             // This click only captures the mouse; it must not also fire a weapon.
             just_captured = window.set_cursor_captured(true);
+            self.hold_fire = true;
         }
         // The capturing click's frame is not gameplay yet (no shot, no mouse jump).
         let captured = window.is_cursor_captured() && !just_captured;
@@ -449,6 +465,13 @@ impl App for Client {
         } else {
             FrameInput::default()
         };
+        if self.hold_fire {
+            if input.is_button_down(MouseButton::Left) {
+                frame_input.fire = false;
+            } else {
+                self.hold_fire = false;
+            }
+        }
         if let Some(period) = self.auto_strafe {
             // Scripted test input (wall clock is fine: it only replaces the keyboard).
             let leg = (self.start.elapsed().as_secs_f32() / period) as u32;
@@ -707,9 +730,12 @@ impl Client {
             self.perf.mode(),
         );
         let before = values;
-        // Keys -> abstract menu inputs (see `MenuInput`). The mouse can't point yet:
-        // `lg_platform::InputState` has no cursor position (only raw deltas for aiming),
-        // so `Hover`/`Click` are wired in the menu but not fed from here.
+        // Hit-testing happens in the overlay's pixels: the renderer's surface size, the
+        // same physical pixels as `InputState::cursor_position`.
+        if let Some(renderer) = &self.renderer {
+            self.menu.set_screen(renderer.surface_size());
+        }
+        // Keys and the mouse -> abstract menu inputs (see `MenuInput`), keys first.
         let keys = [
             (KeyCode::ArrowUp, MenuInput::Up),
             (KeyCode::KeyW, MenuInput::Up),
@@ -724,11 +750,21 @@ impl Client {
             (KeyCode::Space, MenuInput::Enter),
             (KeyCode::Escape, MenuInput::Back),
         ];
+        let mouse = MouseFrame {
+            cursor: input
+                .cursor_position()
+                .map(|(x, y)| Vec2::new(x as f32, y as f32))
+                .or_else(|| self.menu.demo_cursor()),
+            left_pressed: input.was_button_pressed(MouseButton::Left),
+            left_released: input.was_button_released(MouseButton::Left),
+            scroll: input.scroll().1,
+        };
+        let key_events = keys
+            .into_iter()
+            .filter(|&(key, _)| input.was_key_pressed(key))
+            .map(|(_, event)| event);
         let mut result = MenuAction::None;
-        for (key, event) in keys {
-            if !input.was_key_pressed(key) {
-                continue;
-            }
+        for event in key_events.chain(menu::mouse_events(mouse)) {
             match self.menu.handle(event, &mut values) {
                 MenuAction::None => {}
                 MenuAction::Changed => result = MenuAction::Changed,
