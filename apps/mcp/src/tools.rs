@@ -215,7 +215,7 @@ const COMMAND_TOOLS: &[(&str, &str, &str, bool)] = &[
         "Write entities as a new prefab file (the first one is the root; prefab space = its \
       position and rotation) and replace them by an instance of it. Use it once you built \
       one copy of a repeated thing (pillar, crate stack, doorway), then instantiate_prefab \
-      the rest. Undoable (the file is removed again).",
+      the rest. Undoable (the entities come back; the file stays).",
         false,
     ),
     (
