@@ -54,11 +54,11 @@ merge gate. Keep `Cargo.lock` committed and current (`--locked`).
 | `crates/lg_math` | glam re-export + `Transform` | no |
 | `crates/lg_ecs` | archetype ECS (`World`, queries, resources, `Schedule`); contains `unsafe` | no |
 | `crates/lg_reflect`, `lg_reflect_derive` | `#[derive(Reflect)]`, `Value`, JSON Schema, `TypeRegistry` | no |
-| `crates/lg_command` | Command API: ids/names, commands, undo `History`, scene files, schemas, type catalog | no |
+| `crates/lg_command` | Command API: ids/names, commands, undo `History`, scene files (`format_version` + migrations), prefabs (`prefab.rs`), schemas, type catalog | no |
 | `crates/lg_engine` | `App` + fixed 64 Hz loop, deterministic movement, combat, level components, lights (`lights.rs`: entities + `Environment`), `sim_math` | no |
 | `crates/lg_assets` | glTF loading into CPU data: meshes (UVs, MikkTSpace tangents), PBR materials, images kept encoded (`decode` feature: renderer only) | no |
 | `crates/lg_net` | UDP transport, snapshots, prediction, interpolation | no |
-| `crates/lg_game` | game rules shared by server and client: level loading, spawns, combat, server/client loops, bots | no |
+| `crates/lg_game` | game rules shared by server and client: level loading (prefabs expanded), spawns, combat, server/client loops, bots, `hot_reload` (file watcher) | no |
 | `crates/lg_remote` | loopback TCP endpoint so tools drive a running app | no |
 | `crates/lg_profile` | profiling: `zone!` (Tracy with `--features profile`, nothing otherwise), frame-time stats (percentiles, 1% low), `PerfMonitor` for the overlay/panel, benchmark reports + `bench_compare` example (docs/learn/22) | no |
 | `crates/lg_audio` | sound effects (kira/cpal): silent fallback without a device, own 3D attenuation/panning, footstep tracker, generator of `assets/sounds/*.wav` (`committed_files_match_the_generator`); client and editor only, never the server | no |
@@ -265,6 +265,28 @@ the client's weapon prediction (no corrections). Players spawn with `Loadout::de
 --target-env=vulkan1.3 -Werror` into `OUT_DIR`, and the renderer embeds it with
 `include_bytes!` (`crates/lg_render/src/vulkan/shader.rs`). Shared code goes in `.glsl`
 include files. `GLSLC=/path/to/glslc` overrides the compiler.
+
+**Scene format / prefabs / hot reload** (`docs/learn/23-prefabs-and-hot-reload.md`):
+- Changing the scene file format: bump `SCENE_FORMAT_VERSION` in
+  `crates/lg_command/src/scene.rs`, append a `fn(&mut serde_json::Value)` migration to
+  `MIGRATIONS` (raw JSON, old version -> new), update `scene_schema` in `schema.rs` and
+  the `v1_scenes_migrate...`/`every_checked_in_scene...` tests in `prefab_tests.rs`. Never
+  edit an old migration. Prefab files have their own `PREFAB_FORMAT_VERSION`.
+- Prefabs: `prefabs/*.prefab.json` (`Prefab`), instances in scenes (`InstanceRecord`:
+  prefab, placement, overrides by field path, added/removed components, removed members).
+  In a World an instance is expanded (`PrefabInstance` on the root, `PrefabMember` on every
+  entity; derived ids `(instance << 32) | key`); `export_scene` collapses it again by
+  diffing against the prefab (`prefab::collapse`). Ops: `instantiate_prefab`,
+  `create_prefab_from_entities`, `apply_overrides_to_prefab`, `revert_override`,
+  `unpack_prefab`, `save_prefab`, `get_prefab`, `get_instance`, `list_prefabs`. A World
+  that loads scenes with instances needs a `PrefabLibrary` resource (`spawn_level` adds
+  one with `project::scene_paths()`; tests use `PrefabLibrary::new(ScenePaths::new(dir))`
+  or `in_memory()`).
+- Hot reload: `lg_game::hot_reload` (notify watcher + pure `Debouncer` + `ContentMemo`
+  for self-writes). Editor: on by default (`LIGHTGO_HOT_RELOAD=0` disables); client and
+  server: `LIGHTGO_HOT_RELOAD=1`. Mesh/texture reload = `lg_game::reload_meshes` +
+  `Renderer::load_scene` (waits for the GPU to be idle; re-add meshes added later, like
+  the client's player/effect meshes).
 
 **Game projects** (`docs/learn/21-game-projects.md`, LLM steps in
 `docs/llm/game-projects.md`): `cargo run -p lightgo-cli -- new ../my_game [--name N]

@@ -78,6 +78,15 @@ One entity per box: `Transform` + `StaticMesh` + `BoxCollider`, with a unique na
 - Rotation: leave it at identity. Collision is axis-aligned; a 90° turn about Y is exact,
   any other angle makes the collider the (bigger) box around the rotated box.
 
+## Repeated pieces: prefabs
+
+Anything that appears more than twice (pillars, crate stacks, doorways) should be a
+**prefab** (`prefabs/<name>.prefab.json`): build one copy, `create_prefab_from_entities`,
+then `instantiate_prefab` the others (guide section 4.12). Edit one instance and
+`apply_overrides_to_prefab` to change all of them. Instance entities are named
+`<instance>/<member>` and follow the same rules as any piece (collider, mesh, placement);
+move a whole instance by its root's `Transform`.
+
 ## Rules for a playable level
 
 1. **Floor top at y = 0**, covering the whole play area, at least 0.2 m thick

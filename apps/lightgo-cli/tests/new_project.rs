@@ -42,6 +42,7 @@ fn generates_a_complete_project() {
         "README.md",
         "src/main.rs",
         "scenes/main.json",
+        "prefabs/lamp_post.prefab.json",
         "assets/README.md",
     ] {
         assert!(files.contains(&dir.join(rel)), "{rel} not written");
@@ -92,8 +93,19 @@ fn template_scene_loads_with_the_engine() {
     lg_engine::reflect::register_world_types(&mut world);
     world.registry_mut().register::<Spinner>();
     let scene = lg_command::Scene::from_json(lightgo_cli::T_SCENE).expect("valid scene");
+    // The scene places the template's prefab (as the game would read it from prefabs/).
+    let mut prefabs = lg_command::PrefabLibrary::in_memory();
+    prefabs
+        .insert(
+            "prefabs/lamp_post.prefab.json",
+            lg_command::Prefab::from_json(lightgo_cli::T_PREFAB).expect("valid prefab"),
+        )
+        .unwrap();
+    world.insert_resource(prefabs);
     lg_command::load_scene(&mut world, &scene).expect("loads");
-    assert_eq!(world.query::<&lg_engine::StaticMesh>().count(), 8);
+    assert_eq!(scene.instances.len(), 4);
+    assert_eq!(world.query::<&lg_engine::StaticMesh>().count(), 8 + 4 * 2);
+    assert_eq!(world.query::<&lg_engine::PointLight>().count(), 4);
     assert_eq!(world.query::<&lg_engine::DirectionalLight>().count(), 1);
     let spin: Vec<f32> = world
         .query::<&Spinner>()
