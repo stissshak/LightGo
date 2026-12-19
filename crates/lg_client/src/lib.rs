@@ -51,7 +51,8 @@
 //!   the hybrid raster path or a primary ray, docs/learn/18), `LIGHTGO_REFLECTIONS=on|off`
 //!   or a roughness cutoff like `0.4` (ray traced reflections, docs/learn/19),
 //!   `LIGHTGO_REFLECTION_REUSE=8` (neighbor reflection rays reused per pixel, 0..16;
-//!   0 = off),
+//!   0 = off), `LIGHTGO_REFLECTION_BIAS=0.5` (reflection rays pulled toward the mirror
+//!   direction, 0..0.95; 0 = the exact lobe),
 //!   `LIGHTGO_GI=ddgi|off` (global illumination probes, docs/learn/20),
 //!   `LIGHTGO_GI_RAYS=64` (rays per probe, 16..256), `LIGHTGO_GI_PROBES=1` (draw the
 //!   probes; the `gi` debug view shows the GI alone). The saved choice lives in `client_settings.json`
@@ -964,6 +965,9 @@ fn init_render_settings(world: &mut World) -> settings::Graphics {
     if let Some(n) = env("LIGHTGO_REFLECTION_REUSE").and_then(|v| v.trim().parse::<u32>().ok()) {
         settings.reflection_reuse = n.min(16);
     }
+    if let Some(b) = env("LIGHTGO_REFLECTION_BIAS").and_then(|v| v.trim().parse::<f32>().ok()) {
+        settings.reflection_bias = b.clamp(0.0, 0.95);
+    }
     if let Ok(v) = std::env::var("LIGHTGO_TEMPORAL_GRADIENTS") {
         settings.temporal_gradients = !matches!(v.trim(), "0" | "false" | "off" | "no");
     }
@@ -1021,6 +1025,7 @@ fn post_settings(world: &World) -> lg_render::PostSettings {
         },
         reflections: s.reflections,
         reflection_cutoff: s.reflection_cutoff,
+        reflection_bias: s.reflection_bias,
     }
 }
 

@@ -71,10 +71,16 @@ float smith_v(float n_dot_v, float n_dot_l, float alpha) {
 // Density (per steradian of reflected directions) with which the shading pass picked
 // `l` for view `v` (VNDF sampling, then reflection about h): D_v(h) / (4 v.h)
 // = G1(v) D(h) / (4 n.v). CPU copy: `reflection_pdf`.
+// With the sample bias (scene_shading.glsl, docs/learn/19 "Round 2") the shading pass
+// samples only the inner 1 - bias of the disk of visible normals, uniformly: inside it the
+// density is 1 / (1 - bias) times the VNDF's (CPU copy + test: pbr.rs `biased_pdf_scale`).
+// Every pixel uses the same bias, so the factor cancels in the ratio; it is kept so the
+// weights are true densities.
 float reflection_pdf(vec3 n, vec3 v, vec3 l, float alpha) {
     float n_dot_v = max(dot(n, v), 1e-4);
     vec3 h = normalize(v + l);
-    return ggx_g1(n_dot_v, alpha) * ggx_d(max(dot(n, h), 0.0), alpha) / (4.0 * n_dot_v);
+    return ggx_g1(n_dot_v, alpha) * ggx_d(max(dot(n, h), 0.0), alpha) / (4.0 * n_dot_v)
+         / (1.0 - pc.reflect_params.w);
 }
 
 // Our BRDF times the cosine, without Fresnel (it cancels in the ratio):

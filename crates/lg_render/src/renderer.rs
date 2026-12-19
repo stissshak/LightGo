@@ -1073,7 +1073,7 @@ impl Renderer {
         push.jitter = jitter.to_array();
         push.lod_bias = pmath::texture_lod_bias(temporal, traced.height, output.height);
         push.reflection_cutoff = post_settings.reflection_cutoff();
-        push.reflection_bias = exp_env("LIGHTGO_EXP_BIAS", 0.0);
+        push.reflection_bias = post_settings.reflection_bias;
         let raster_primary = post_settings.primary == PrimaryVisibility::Raster;
         if let Some(timer) = &mut self.gpu_timer {
             timer.record_start(cmd, self.frame_index);
@@ -1215,7 +1215,8 @@ impl Renderer {
                         0.0
                     },
                     (self.frame_counter % (1 << 20)) as f32,
-                    exp_env("LIGHTGO_EXP", 0.0),
+                    // The resolve pass divides the sample densities by 1 - bias.
+                    push.reflection_bias,
                 ],
                 ..DenoisePush::default()
             },
@@ -2157,9 +2158,4 @@ mod tests {
         // Empty or outside: still at least one pixel inside the image.
         assert_eq!(v(900, 0, 0, 10).clamped(800, 600), v(799, 0, 1, 10));
     }
-}
-
-// TEMPORARY experiment knobs (removed before merge).
-fn exp_env(name: &str, default: f32) -> f32 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }

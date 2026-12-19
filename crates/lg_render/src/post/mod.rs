@@ -107,10 +107,17 @@ pub struct PostSettings {
     /// Surfaces with a roughness below this trace a reflection ray (0.05..=1; blended
     /// to the sky approximation over the last 0.1 below it).
     pub reflection_cutoff: f32,
+    /// How far each reflection ray is pulled toward the mirror direction, 0..=0.95
+    /// (`pbr::biased_vndf_u`; docs/learn/19, "Round 2"): 0 = the true GGX lobe, higher =
+    /// less noise and a slightly sharper reflection.
+    pub reflection_bias: f32,
 }
 
 /// The default [`PostSettings::reflection_cutoff`].
 pub const DEFAULT_REFLECTION_CUTOFF: f32 = 0.6;
+
+/// The default [`PostSettings::reflection_bias`].
+pub const DEFAULT_REFLECTION_BIAS: f32 = 0.5;
 
 /// How the renderer finds the surface each pixel sees (docs/learn/18-hybrid-rendering.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -153,6 +160,7 @@ impl Default for PostSettings {
             primary: PrimaryVisibility::Raster,
             reflections: false,
             reflection_cutoff: DEFAULT_REFLECTION_CUTOFF,
+            reflection_bias: DEFAULT_REFLECTION_BIAS,
         }
     }
 }
@@ -183,6 +191,12 @@ impl PostSettings {
                 self.reflection_cutoff.clamp(0.05, 1.0)
             } else {
                 DEFAULT_REFLECTION_CUTOFF
+            },
+            reflection_bias: if self.reflection_bias.is_finite() {
+                self.reflection_bias
+                    .clamp(0.0, crate::pbr::MAX_REFLECTION_BIAS)
+            } else {
+                DEFAULT_REFLECTION_BIAS
             },
             ..self
         }
@@ -271,6 +285,7 @@ mod tests {
             primary: PrimaryVisibility::Raster,
             reflections: true,
             reflection_cutoff: 3.0,
+            reflection_bias: 2.0,
         }
         .sanitized();
         assert_eq!(
@@ -282,6 +297,7 @@ mod tests {
                 primary: PrimaryVisibility::Raster,
                 reflections: true,
                 reflection_cutoff: 1.0,
+                reflection_bias: crate::pbr::MAX_REFLECTION_BIAS,
             }
         );
         let nan = PostSettings {

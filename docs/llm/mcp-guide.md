@@ -316,7 +316,9 @@ only the GPU cost differs.
 Reflections (docs/learn/19): `RenderSettings.reflections` (bool, on in Balanced),
 `reflection_cutoff` (0.05..1: surfaces smoother than this trace a reflection ray) and
 `reflection_reuse` (0..16, default 4: how many neighbors' reflection rays each pixel also
-uses; less grain on mid-rough metals, especially while moving; 0 = off).
+uses; less grain on mid-rough metals, especially while moving; 0 = off) and
+`reflection_bias` (0..0.95, default 0.5: pulls reflection rays toward the mirror
+direction; less noise, slightly sharper reflections; 0 = the exact GGX lobe).
 `debug_view` `"Reflections"` shows the specular signal alone, `"ReflectionHistory"` how
 many frames the reflection history averages (red = few, green = many).
 

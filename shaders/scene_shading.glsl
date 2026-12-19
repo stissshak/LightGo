@@ -1248,8 +1248,12 @@ void main() {
             vec3 ve = vec3(dot(v, rt), dot(v, rb), dot(v, s.n));
             // Blue-noise-like random numbers per pixel and frame (the shadow rays' IGN +
             // golden-ratio sequence, at a "light index" no light uses).
-            vec2 u = pc.reflection_bias < 0.0 ? shadow_base_sample(pixel, 1031u) : stbn_sample(pixel, 0u);
-            u.x *= 1.0 - abs(pc.reflection_bias);
+            vec2 u = stbn_sample(pixel, 0u);
+            // Pulled toward the mirror direction (Stachowiak 2015's "BRDF bias"): u.x is
+            // the squared radius on the disk of visible normals, 0 = the mirror direction.
+            // Only the lobe's core is sampled; its rare tail directions are what makes a
+            // glossy reflection grainy. CPU copy + tests: pbr.rs `biased_vndf_u`.
+            u.x *= 1.0 - pc.reflection_bias;
             vec3 h_local = sample_ggx_vndf(ve, s.roughness * s.roughness, u);
             vec3 h = rt * h_local.x + rb * h_local.y + s.n * h_local.z;
             vec3 rdir = reflect(dir, h);

@@ -97,7 +97,7 @@ void accumulate_specular_tap(ivec2 q, ivec2 p, float z, vec3 n, float roughness,
 vec3 filtered_specular(ivec2 p, float z, vec3 n, float roughness) {
     vec3 center = imageLoad(hist_specular[pc.cur], p).rgb;
     float hit = imageLoad(lit_specular, p).a;
-    if (z <= 0.0 || hit <= 0.0 || (uint(pc.reflect_params.w) & 2u) != 0u) {
+    if (z <= 0.0 || hit <= 0.0) {
         return center;
     }
     float frames = imageLoad(lit_diffuse, p).a;
