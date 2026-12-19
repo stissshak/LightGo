@@ -24,7 +24,7 @@ pub fn game() -> Game {
         // The box-only test level; `LIGHTGO_LEVEL=scenes/arena_demo.json` for the arena
         // demo with jump pads, teleporters and pickups.
         .with_default_level(DEFAULT_LEVEL)
-        .with_scene_folders(["assets", "scenes"])
+        .with_scene_folders(["assets", "scenes", "prefabs"])
         // Rifle only: the rocket launcher is a pickup (Quake style).
         .with_loadout(Loadout::default())
 }

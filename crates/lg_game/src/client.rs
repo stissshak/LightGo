@@ -182,6 +182,12 @@ impl NetSession {
         }
     }
 
+    /// Replace the level collision used for prediction (hot reload of the level file).
+    /// Must match the server's (it reloads the same file), or prediction disagrees.
+    pub fn set_level(&mut self, world: AabbWorld) {
+        self.world = world;
+    }
+
     /// Use the level's gameplay volumes for prediction. Must be the server's (both sides
     /// call [`crate::level_simulation`] on the same level file), or every jump pad use is
     /// a misprediction.

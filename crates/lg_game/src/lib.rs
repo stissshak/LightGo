@@ -52,6 +52,7 @@ pub mod client;
 pub mod client_combat;
 pub mod combat;
 pub mod gameplay;
+pub mod hot_reload;
 pub mod hud;
 pub mod lagcomp;
 pub mod level;
@@ -75,7 +76,7 @@ pub use hud::{CombatHud, DamageTaken, HitMarker, KillFeedEntry};
 pub use level::{
     DEFAULT_SUN_NAME, LibraryInfo, LoadedLevel, MeshLibrary, add_default_sun, collision_from_scene,
     ensure_default_lighting, is_scene_path, level_path, load_level, load_level_with,
-    load_mesh_libraries, project_root, spawn_gltf_nodes, spawn_level,
+    load_mesh_libraries, project_root, reload_meshes, reload_scene, spawn_gltf_nodes, spawn_level,
 };
 pub use local::LocalHost;
 pub use pickups::{PickupTaken, ServerPickups};

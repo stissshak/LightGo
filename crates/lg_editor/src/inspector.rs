@@ -51,6 +51,80 @@ pub enum InspectorAction {
     Rename {
         name: Option<String>,
     },
+    /// Prefab instance: put `component` (all of the entity's overrides if `None`) or one
+    /// field (`path`) back to the prefab's value.
+    RevertOverride {
+        component: Option<String>,
+        path: String,
+    },
+}
+
+/// Overridden-field marker color (the "this differs from the prefab" convention of other
+/// engines: bold + colored).
+const OVERRIDE_COLOR: egui::Color32 = egui::Color32::from_rgb(90, 170, 255);
+
+/// What the inspector shows about the prefab instance an entity belongs to.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PrefabView {
+    /// The prefab file.
+    pub prefab: String,
+    /// The instance root's id (the entity that carries the placement).
+    pub root: u64,
+    /// The inspected entity is the root.
+    pub is_root: bool,
+    /// Overridden field paths of the inspected entity, by component (`""` = whole
+    /// component: added, or a value with no finer path).
+    pub fields: std::collections::BTreeMap<String, Vec<String>>,
+    /// Components the prefab has but this entity lost.
+    pub removed: Vec<String>,
+    /// Overrides of the whole instance (all entities).
+    pub total: usize,
+}
+
+/// The prefab facts of `e`, if it is part of an instance: compares the instance with its
+/// prefab (`lg_command::prefab::collapse`, the same diff saving uses).
+#[must_use]
+pub fn prefab_view(world: &World, e: Entity) -> Option<PrefabView> {
+    use lg_command::prefab;
+    let member = world.get::<lg_command::PrefabMember>(e)?;
+    let (root, root_id) = prefab::instance_of(world, e)?;
+    let registry = world.registry()?;
+    // A copy of the cache: `collapse` may load the prefab file into it.
+    let mut lib = world
+        .resource::<lg_command::PrefabLibrary>()
+        .cloned()
+        .unwrap_or_default();
+    let record = prefab::collapse(world, registry, &mut lib, root).ok()?;
+    let mut view = PrefabView {
+        prefab: record.prefab.clone(),
+        root: root_id,
+        is_root: root == e,
+        ..PrefabView::default()
+    };
+    let key = member.local;
+    for o in record.overrides.iter().filter(|o| o.entity == key) {
+        view.fields
+            .entry(o.component.clone())
+            .or_default()
+            .push(o.path.clone());
+    }
+    for a in record.added.iter().filter(|a| a.entity == key) {
+        view.fields
+            .entry(a.component.clone())
+            .or_default()
+            .push(String::new());
+    }
+    view.removed = record
+        .removed
+        .iter()
+        .filter(|r| r.entity == key)
+        .map(|r| r.component.clone())
+        .collect();
+    view.total = record.overrides.len()
+        + record.added.len()
+        + record.removed.len()
+        + record.removed_entities.len();
+    Some(view)
 }
 
 /// The command for an action on entity `id`.
@@ -93,6 +167,11 @@ pub fn action_command(id: u64, action: &InspectorAction) -> Command {
         InspectorAction::Rename { name } => Command::Rename {
             entity,
             name: name.clone(),
+        },
+        InspectorAction::RevertOverride { component, path } => Command::RevertOverride {
+            entity,
+            component: component.clone(),
+            path: path.clone(),
         },
     }
 }
@@ -235,11 +314,25 @@ struct Cx<'a> {
     component: &'a str,
     meshes: &'a [String],
     readonly: bool,
+    /// Overridden paths of this component (prefab instances), `""` = all of it.
+    overridden: &'a [String],
 }
 
 impl Cx<'_> {
     fn key(&self, path: &str) -> String {
         format!("{}/{path}", self.key)
+    }
+
+    /// Does the field at `path` differ from the prefab? (It, a part of it, or the
+    /// whole value it is in was overridden.)
+    fn is_overridden(&self, path: &str) -> bool {
+        self.overridden.iter().any(|o| {
+            o.is_empty()
+                || o == path
+                || o.starts_with(&format!("{path}."))
+                || o.starts_with(&format!("{path}["))
+                || path.starts_with(&format!("{o}."))
+        })
     }
 }
 
@@ -251,6 +344,7 @@ pub fn inspector_ui(
     id: u64,
     state: &mut InspectorState,
     meshes: &[String],
+    prefab: Option<&PrefabView>,
 ) -> Vec<InspectorAction> {
     let mut actions = Vec::new();
     let Some(registry) = world.registry() else {
@@ -271,15 +365,52 @@ pub fn inspector_ui(
         }
     });
     ui.label(egui::RichText::new(format!("id {id}")).weak());
+    if let Some(p) = prefab
+        && !p.removed.is_empty()
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!("Removed from the prefab: {}", p.removed.join(", ")))
+                    .color(OVERRIDE_COLOR),
+            );
+            for c in &p.removed {
+                if ui
+                    .small_button(format!("Restore {c}"))
+                    .on_hover_text("Add the component back with the prefab's value")
+                    .clicked()
+                {
+                    actions.push(InspectorAction::RevertOverride {
+                        component: Some(c.clone()),
+                        path: String::new(),
+                    });
+                }
+            }
+        });
+    }
     ui.separator();
 
     let components = registry.components_of(world, e).unwrap_or_default();
+    let no_overrides: Vec<String> = Vec::new();
     for (cname, value) in &components {
         let Some(reg) = registry.get(cname) else {
             continue;
         };
+        // The instance bookkeeping is shown by the prefab header instead.
+        if lg_command::prefab::BOOKKEEPING.contains(&cname.as_str()) {
+            continue;
+        }
         let schema = reg.schema();
-        let header = egui::CollapsingHeader::new(egui::RichText::new(cname).strong())
+        let overridden = prefab
+            .and_then(|p| p.fields.get(cname))
+            .unwrap_or(&no_overrides);
+        let title = if overridden.is_empty() {
+            egui::RichText::new(cname).strong()
+        } else {
+            egui::RichText::new(format!("{cname}  (overridden)"))
+                .strong()
+                .color(OVERRIDE_COLOR)
+        };
+        let header = egui::CollapsingHeader::new(title)
             .id_salt(("component", id, cname))
             .default_open(true)
             .show(ui, |ui| {
@@ -289,12 +420,34 @@ pub fn inspector_ui(
                     ui.label(egui::RichText::new(first_sentence(docs)).weak().small())
                         .on_hover_text(docs.replace("**", "").replace('`', ""));
                 }
+                if !overridden.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for path in overridden {
+                            let shown = if path.is_empty() {
+                                "whole component"
+                            } else {
+                                path
+                            };
+                            if ui
+                                .small_button(format!("Revert {shown}"))
+                                .on_hover_text("Back to the prefab's value (undoable)")
+                                .clicked()
+                            {
+                                actions.push(InspectorAction::RevertOverride {
+                                    component: Some(cname.clone()),
+                                    path: path.clone(),
+                                });
+                            }
+                        }
+                    });
+                }
                 let mut cx = Cx {
                     state,
                     key: format!("{id}/{cname}"),
                     component: cname,
                     meshes,
                     readonly: false,
+                    overridden,
                 };
                 let mut edited = value.clone();
                 if let Some(changed) = struct_body(ui, &mut cx, schema, &mut edited, "") {
@@ -346,7 +499,12 @@ pub fn inspector_ui(
 
     ui.separator();
     let present: Vec<&str> = components.iter().map(|(n, _)| n.as_str()).collect();
-    let mut addable: Vec<&str> = registry.names().filter(|n| !present.contains(n)).collect();
+    let mut addable: Vec<&str> = registry
+        .names()
+        .filter(|n| !present.contains(n))
+        // Prefab bookkeeping is managed by the prefab commands only.
+        .filter(|n| !lg_command::prefab::BOOKKEEPING.contains(n))
+        .collect();
     addable.sort_unstable();
     ui.add_enabled_ui(!addable.is_empty(), |ui| {
         ui.menu_button("Add component", |ui| {
@@ -404,6 +562,7 @@ pub fn resource_ui(
         component: resource,
         meshes: &[],
         readonly: false,
+        overridden: &[],
     };
     let mut edited = value;
     let changed = struct_body(ui, &mut cx, schema, &mut edited, "")?;
@@ -475,17 +634,23 @@ fn value_ui(
     let hover = field
         .and_then(|f| f.docs.as_deref())
         .or(schema.docs.as_deref());
+    // Overridden fields of a prefab instance: bold, colored label.
+    let shown = if cx.is_overridden(path) {
+        egui::RichText::new(label).strong().color(OVERRIDE_COLOR)
+    } else {
+        egui::RichText::new(label)
+    };
     let mut out = None;
     ui.add_enabled_ui(!readonly, |ui| {
         out = match &schema.kind {
             SchemaKind::Struct { .. } if schema.name == "Quat" => {
-                row(ui, label, hover, |ui| quat_ui(ui, cx, value, path))
+                row(ui, shown.clone(), hover, |ui| quat_ui(ui, cx, value, path))
             }
             SchemaKind::Struct { fields, .. }
                 if matches!(schema.name.as_str(), "Vec2" | "Vec3" | "Vec4") =>
             {
                 let is_color = is_color_field(label, &schema.name);
-                row(ui, label, hover, |ui| {
+                row(ui, shown.clone(), hover, |ui| {
                     if is_color {
                         color_ui(ui, value, path)
                     } else {
@@ -495,13 +660,13 @@ fn value_ui(
             }
             SchemaKind::Struct { .. } => {
                 let mut r = None;
-                egui::CollapsingHeader::new(label)
+                egui::CollapsingHeader::new(shown.clone())
                     .id_salt(cx.key(path))
                     .default_open(true)
                     .show(ui, |ui| r = struct_body(ui, cx, schema, value, path));
                 r
             }
-            SchemaKind::Bool => row(ui, label, hover, |ui| {
+            SchemaKind::Bool => row(ui, shown.clone(), hover, |ui| {
                 let mut b = matches!(value, Value::Bool(true));
                 ui.checkbox(&mut b, "").changed().then(|| {
                     *value = Value::Bool(b);
@@ -512,7 +677,7 @@ fn value_ui(
                 let (lo, hi) = field
                     .and_then(|f| f.range)
                     .map_or_else(|| int_bounds(*signed, *bits), |r| (r.min, r.max));
-                row(ui, label, hover, |ui| {
+                row(ui, shown.clone(), hover, |ui| {
                     let mut n = value.as_f64().unwrap_or(0.0) as i64;
                     let r = ui.add(egui::DragValue::new(&mut n).range(lo as i64..=hi as i64));
                     r.changed().then(|| {
@@ -523,7 +688,7 @@ fn value_ui(
             }
             SchemaKind::Float { .. } => {
                 let range = field.and_then(|f| f.range);
-                row(ui, label, hover, |ui| {
+                row(ui, shown.clone(), hover, |ui| {
                     let mut x = value.as_f64().unwrap_or(0.0);
                     let mut drag = egui::DragValue::new(&mut x).max_decimals(4);
                     drag = match range {
@@ -537,9 +702,11 @@ fn value_ui(
                 })
             }
             SchemaKind::String if cx.component == "StaticMesh" && path == "mesh" => {
-                row(ui, label, hover, |ui| mesh_combo(ui, cx, value, path))
+                row(ui, shown.clone(), hover, |ui| {
+                    mesh_combo(ui, cx, value, path)
+                })
             }
-            SchemaKind::String => row(ui, label, hover, |ui| {
+            SchemaKind::String => row(ui, shown.clone(), hover, |ui| {
                 let current = value.as_str().unwrap_or("").to_owned();
                 text_field(ui, cx.state, &cx.key(path), &current).map(|s| {
                     *value = Value::String(s);
@@ -597,7 +764,7 @@ fn value_ui(
 /// `label: [widgets]` on one line.
 fn row<R>(
     ui: &mut egui::Ui,
-    label: &str,
+    label: impl Into<egui::WidgetText>,
     hover: Option<&str>,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {

@@ -1,0 +1,259 @@
+{
+  "format": "lightgo.scene",
+  "format_version": 2,
+  "entities": [
+    {
+      "id": 1,
+      "name": "floor",
+      "components": {
+        "Transform": {
+          "translation": [
+            0,
+            -0.25,
+            0
+          ],
+          "scale": [
+            30,
+            0.5,
+            30
+          ]
+        },
+        "StaticMesh": {
+          "mesh": "floor_cube/0"
+        },
+        "BoxCollider": {}
+      }
+    },
+    {
+      "id": 2,
+      "name": "wall_north",
+      "components": {
+        "Transform": {
+          "translation": [
+            0,
+            2,
+            -15.25
+          ],
+          "scale": [
+            31,
+            4,
+            0.5
+          ]
+        },
+        "StaticMesh": {
+          "mesh": "wall_cube/0"
+        },
+        "BoxCollider": {}
+      }
+    },
+    {
+      "id": 3,
+      "name": "wall_south",
+      "components": {
+        "Transform": {
+          "translation": [
+            0,
+            2,
+            15.25
+          ],
+          "scale": [
+            31,
+            4,
+            0.5
+          ]
+        },
+        "StaticMesh": {
+          "mesh": "wall_cube/0"
+        },
+        "BoxCollider": {}
+      }
+    },
+    {
+      "id": 4,
+      "name": "wall_east",
+      "components": {
+        "Transform": {
+          "translation": [
+            15.25,
+            2,
+            0
+          ],
+          "scale": [
+            0.5,
+            4,
+            30
+          ]
+        },
+        "StaticMesh": {
+          "mesh": "wall_cube/0"
+        },
+        "BoxCollider": {}
+      }
+    },
+    {
+      "id": 5,
+      "name": "wall_west",
+      "components": {
+        "Transform": {
+          "translation": [
+            -15.25,
+            2,
+            0
+          ],
+          "scale": [
+            0.5,
+            4,
+            30
+          ]
+        },
+        "StaticMesh": {
+          "mesh": "wall_cube/0"
+        },
+        "BoxCollider": {}
+      }
+    }
+  ],
+  "instances": [
+    {
+      "id": 10,
+      "name": "pillar_1",
+      "prefab": "prefabs/pillar.prefab.json",
+      "transform": {
+        "translation": [
+          -10.5,
+          0,
+          -9
+        ]
+      }
+    },
+    {
+      "id": 11,
+      "name": "pillar_2",
+      "prefab": "prefabs/pillar.prefab.json",
+      "transform": {
+        "translation": [
+          -7.5,
+          0,
+          -9
+        ]
+      }
+    },
+    {
+      "id": 12,
+      "name": "pillar_3",
+      "prefab": "prefabs/pillar.prefab.json",
+      "transform": {
+        "translation": [
+          -4.5,
+          0,
+          -9
+        ]
+      },
+      "overrides": [
+        {
+          "entity": 3,
+          "component": "MaterialOverride",
+          "path": "base_color",
+          "value": {
+            "x": 0.9,
+            "y": 0.25,
+            "z": 0.2,
+            "w": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "name": "pillar_4",
+      "prefab": "prefabs/pillar.prefab.json",
+      "transform": {
+        "translation": [
+          -1.5,
+          0,
+          -9
+        ]
+      }
+    },
+    {
+      "id": 14,
+      "name": "pillar_5",
+      "prefab": "prefabs/pillar.prefab.json",
+      "transform": {
+        "translation": [
+          1.5,
+          0,
+          -9
+        ]
+      }
+    },
+    {
+      "id": 15,
+      "name": "pillar_6",
+      "prefab": "prefabs/pillar.prefab.json",
+      "transform": {
+        "translation": [
+          4.5,
+          0,
+          -9
+        ]
+      },
+      "overrides": [
+        {
+          "entity": 2,
+          "component": "Transform",
+          "path": "scale",
+          "value": {
+            "x": 0.6,
+            "y": 2.0,
+            "z": 0.6
+          }
+        },
+        {
+          "entity": 2,
+          "component": "Transform",
+          "path": "translation",
+          "value": {
+            "x": 0.0,
+            "y": 1.3,
+            "z": 0.0
+          }
+        },
+        {
+          "entity": 3,
+          "component": "Transform",
+          "path": "translation",
+          "value": {
+            "x": 0.0,
+            "y": 2.45,
+            "z": 0.0
+          }
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "name": "pillar_7",
+      "prefab": "prefabs/pillar.prefab.json",
+      "transform": {
+        "translation": [
+          7.5,
+          0,
+          -9
+        ]
+      }
+    },
+    {
+      "id": 17,
+      "name": "pillar_8",
+      "prefab": "prefabs/pillar.prefab.json",
+      "transform": {
+        "translation": [
+          10.5,
+          0,
+          -9
+        ]
+      }
+    }
+  ]
+}

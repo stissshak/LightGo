@@ -110,6 +110,16 @@ pub trait Session {
     /// is the server's availability bitset; the default (offline: no pickup rules run)
     /// shows every `Pickup` entity of the world as available, so level designers see
     /// where items are.
+    /// Hot reload: the level file (or a prefab it uses) changed. Replace the level's
+    /// entities (and collision, gameplay volumes, pickups) with `level`'s; players keep
+    /// their state. Default: not supported.
+    ///
+    /// # Errors
+    /// If the session cannot reload, or the new level does not load.
+    fn reload_level(&mut self, _level: &lg_game::LoadedLevel) -> anyhow::Result<()> {
+        anyhow::bail!("this session cannot reload its level")
+    }
+
     fn pickups(&self) -> Vec<(lg_engine::PickupItem, bool)> {
         lg_engine::PickupItems::from_world(self.world(), lg_game::TICK_RATE_HZ)
             .items

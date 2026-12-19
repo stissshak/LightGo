@@ -29,12 +29,14 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
   field paths, `TypeRegistry` (component name -> vtable). Headless.
 - `crates/lg_command`: Command API shared by the editor and the LLM/MCP front-end: stable
   `EntityId`/`Name`, JSON commands, undo/redo `History`, change events, JSON scene files,
-  resource commands, Command JSON Schema, `ScenePaths` file allowlist.
+  resource commands, Command JSON Schema, `ScenePaths` file allowlist, scene `format_version`
+  + migrations, prefabs (`prefabs/*.prefab.json`, instances with overrides). docs/learn/23.
 - `crates/lg_remote`: loopback TCP control endpoint any app can host (`pump` once per frame;
   `RemoteHost` hooks), blocking `RemoteClient`, `demo` headless reference host.
 - `crates/lg_game`: rules shared by client and server (level collision, spawns, server
   combat + lag compensation, client weapon prediction/effects/HUD data, aim bot) + the
-  `GameServer` tick and `NetSession` client frame. Headless; same libm `clippy.toml` guard.
+  `GameServer` tick and `NetSession` client frame, `hot_reload` (file watcher: editor on by
+  default, client/server with `LIGHTGO_HOT_RELOAD=1`). Headless; same libm `clippy.toml` guard.
 - `crates/lg_client`: the game client as a library (`run(game, args)`; `game.rs` = simple
   local simulation, `net_game.rs` = local/online play, `lib.rs` = window glue).
 - `crates/lg_editor`: the editor as a library (`run(game, args)`).

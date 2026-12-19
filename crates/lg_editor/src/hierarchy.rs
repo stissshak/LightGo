@@ -90,8 +90,29 @@ pub fn taken_names(world: &World) -> HashSet<String> {
 /// moved 1 m along +X so the copy is visible next to the original (and clickable).
 #[must_use]
 pub fn duplicate_command(world: &World, e: Entity) -> Option<Command> {
+    // An instance root duplicates as a new instance of the same prefab, 1 m along +X
+    // (its overrides are not copied: Apply them to the prefab first to share them).
+    if let (Some(inst), Some(t)) = (
+        world.get::<lg_command::PrefabInstance>(e),
+        world.get::<Transform>(e),
+    ) {
+        let moved = Transform {
+            translation: t.translation + Vec3::X,
+            ..*t
+        };
+        return Some(Command::InstantiatePrefab {
+            prefab: inst.prefab.clone(),
+            name: None,
+            id: None,
+            transform: Some(moved.to_value()),
+        });
+    }
     let registry = world.registry()?;
     let mut components: Map = registry.components_of(world, e)?.into_iter().collect();
+    // A member of an instance duplicates as a plain entity.
+    for b in lg_command::prefab::BOOKKEEPING {
+        components.remove(b);
+    }
     if let Some(t) = world.get::<Transform>(e) {
         let moved = Transform {
             translation: t.translation + Vec3::X,

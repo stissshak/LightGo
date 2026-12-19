@@ -200,6 +200,75 @@ const COMMAND_TOOLS: &[(&str, &str, &str, bool)] = &[
       assigns fresh ids, to import the same scene twice.",
         false,
     ),
+    (
+        "instantiate_prefab",
+        "Place a prefab",
+        "Place an instance of a prefab file (prefabs/*.prefab.json) at transform (the root's \
+      world placement). Its entities are spawned with derived ids and names \
+      \"<instance>/<member>\"; move/rotate the instance by setting the root's Transform. Edit \
+      members like any entity: differences from the prefab are saved as overrides. Undoable.",
+        false,
+    ),
+    (
+        "create_prefab_from_entities",
+        "Create a prefab",
+        "Write entities as a new prefab file (the first one is the root; prefab space = its \
+      position and rotation) and replace them by an instance of it. Use it once you built \
+      one copy of a repeated thing (pillar, crate stack, doorway), then instantiate_prefab \
+      the rest. Undoable (the entities come back; the file stays).",
+        false,
+    ),
+    (
+        "apply_overrides_to_prefab",
+        "Apply overrides to prefab",
+        "Write an instance's overrides into its prefab file: every other instance updates \
+      (keeping its own overrides). This is how to edit a prefab: change one instance, then \
+      apply. Undoable (the old file comes back).",
+        false,
+    ),
+    (
+        "revert_override",
+        "Revert override",
+        "Put an instance entity back to the prefab: one field (component + path), a whole \
+      component, or everything (no component; on the root: the whole instance, deleted \
+      members included). The root's placement is not an override. Undoable.",
+        false,
+    ),
+    (
+        "unpack_prefab",
+        "Unpack prefab instance",
+        "Turn an instance into plain entities (same ids, names and values, no link to the \
+      prefab file any more). Undoable.",
+        false,
+    ),
+    (
+        "save_prefab",
+        "Write a prefab file",
+        "Write a whole prefab document to path (create or replace); every instance of it in the \
+      world updates, keeping its overrides. Prefer create_prefab_from_entities + \
+      apply_overrides_to_prefab; use this for prefabs built from JSON. Undoable.",
+        false,
+    ),
+    (
+        "get_prefab",
+        "Read a prefab",
+        "A prefab file's document: its entities (prefab-local ids, root first) and nested \
+      prefab instances.",
+        true,
+    ),
+    (
+        "get_instance",
+        "Inspect a prefab instance",
+        "An instance (any of its entities) as saved: prefab path, placement, overrides, \
+      added/removed components, removed members, plus its entities' ids and names.",
+        true,
+    ),
+    (
+        "list_prefabs",
+        "List prefabs",
+        "Every prefab file in the allowed folders, with how many instances the world has.",
+        true,
+    ),
 ];
 
 /// The full catalogue, in the order `tools/list` shows it.

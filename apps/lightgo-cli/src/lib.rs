@@ -17,7 +17,8 @@
 //!   .gitignore
 //!   README.md
 //!   src/main.rs           the Game (name, folder, first level) + a plugin with a component
-//!   scenes/main.json      floor, walls, sun, spawn pad, a spinning beacon
+//!   scenes/main.json      floor, walls, sun, spawn pad, a spinning beacon, 4 lamp posts
+//!   prefabs/lamp_post.prefab.json   the lamp post prefab (placed 4 times by the scene)
 //!   assets/README.md
 //! ```
 //!
@@ -66,6 +67,8 @@ const T_GITIGNORE: &str = include_str!("../template/gitignore");
 const T_ASSETS_README: &str = include_str!("../template/assets_README.md");
 /// The first level (also used by this crate's tests).
 pub const T_SCENE: &str = include_str!("../template/scenes/main.json");
+/// The example prefab the template's scene places (`prefabs/lamp_post.prefab.json`).
+pub const T_PREFAB: &str = include_str!("../template/prefabs/lamp_post.prefab.json");
 /// The engine's own toolchain file: games build with the compiler the engine is tested on.
 const T_TOOLCHAIN: &str = include_str!("../../../rust-toolchain.toml");
 /// The engine's lock file, so a new game resolves to the dependency versions the engine
@@ -224,7 +227,7 @@ pub fn generate(req: &NewProject) -> Result<Vec<PathBuf>> {
             .replace("{{REFLECT_DEP}}", &reflect)
             .replace("{{ENGINE_SOURCE}}", &source)
     };
-    let files: [(&str, String); 8] = [
+    let files: [(&str, String); 9] = [
         ("Cargo.toml", fill(T_CARGO)),
         ("Cargo.lock", T_LOCK.to_owned()),
         ("rust-toolchain.toml", T_TOOLCHAIN.to_owned()),
@@ -232,6 +235,7 @@ pub fn generate(req: &NewProject) -> Result<Vec<PathBuf>> {
         ("README.md", fill(T_README)),
         ("src/main.rs", fill(T_MAIN)),
         ("scenes/main.json", T_SCENE.to_owned()),
+        ("prefabs/lamp_post.prefab.json", T_PREFAB.to_owned()),
         ("assets/README.md", T_ASSETS_README.to_owned()),
     ];
     let mut written = Vec::new();

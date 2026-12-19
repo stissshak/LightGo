@@ -52,6 +52,11 @@ impl Bots {
         Self { count, meshes }
     }
 
+    /// The player meshes were uploaded again (hot reload of the level's meshes).
+    pub fn set_meshes(&mut self, meshes: PlayerMeshes) {
+        self.meshes = meshes;
+    }
+
     /// Append the instances to draw at render time `time` (seconds): two per bot (body,
     /// visor), sharing one transform.
     pub fn push_instances(&self, time: f32, out: &mut Vec<DynamicInstance>) {
