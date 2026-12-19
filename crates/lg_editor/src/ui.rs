@@ -1433,6 +1433,14 @@ fn anti_aliasing_menu(ui: &mut egui::Ui, s: &mut RenderSettings) {
             .fixed_decimals(2),
     )
     .on_hover_text("Surfaces rougher than this keep the cheap sky-only reflection");
+    ui.add_enabled(
+        s.reflections,
+        egui::Slider::new(&mut s.reflection_reuse, 0..=16).text("Reflection ray reuse"),
+    )
+    .on_hover_text(
+        "Each pixel also uses this many neighbors' reflection rays (weighted by its own \
+         BRDF): much less grain on mid-rough metals, also while moving. 0 = off",
+    );
     ui.separator();
     ui.add(
         egui::Slider::new(&mut s.render_scale, 0.5..=1.0)

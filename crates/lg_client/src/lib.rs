@@ -48,6 +48,8 @@
 //!   `LIGHTGO_SHARPEN=0.5` (CAS, 0..1), `LIGHTGO_PRIMARY=raster|rt` (primary visibility:
 //!   the hybrid raster path or a primary ray, docs/learn/18), `LIGHTGO_REFLECTIONS=on|off`
 //!   or a roughness cutoff like `0.4` (ray traced reflections, docs/learn/19),
+//!   `LIGHTGO_REFLECTION_REUSE=8` (neighbor reflection rays reused per pixel, 0..16;
+//!   0 = off),
 //!   `LIGHTGO_GI=ddgi|off` (global illumination probes, docs/learn/20),
 //!   `LIGHTGO_GI_RAYS=64` (rays per probe, 16..256), `LIGHTGO_GI_PROBES=1` (draw the
 //!   probes; the `gi` debug view shows the GI alone). The saved choice lives in `client_settings.json`
@@ -63,6 +65,11 @@
 //! - `--features profile` records Tracy zones (docs/learn/22-profiling.md).
 //! - `LIGHTGO_AUTO_STRAFE=1.5` (offline) holds strafe right/left, switching direction
 //!   every 1.5 s: a scripted moving camera for screenshots of the denoiser's ghosting.
+//! - `LIGHTGO_CAMERA_PATH="strafe pos=-3.5,1.65,-1 yaw=50 speed=4 amp=0.6"` replaces the
+//!   camera with a path that depends only on the rendered frame number (`still`, `strafe`,
+//!   `walk`); `LIGHTGO_CAPTURE=dir` + `LIGHTGO_CAPTURE_FRAMES=120:30` saves those frames
+//!   (no HUD) and exits, `LIGHTGO_CAPTURE_HOLD=48` holds each pose 48 frames first (a
+//!   converged reference of the same poses). See `camera_path.rs`.
 //! - `LIGHTGO_LEVEL=path/to/level.glb` loads another glTF/GLB file;
 //!   `LIGHTGO_LEVEL=scenes/foo.json` loads a scene file (e.g. saved with the MCP
 //!   `save_scene` tool) whose meshes come from the default test level. Online, the server
@@ -100,6 +107,7 @@
 
 mod audio;
 mod bots;
+mod camera_path;
 mod effects;
 mod game;
 mod hud;
@@ -195,6 +203,9 @@ struct Client {
     screenshot_delay: Duration,
     /// `LIGHTGO_AUTO_STRAFE`: seconds between strafe direction changes (scripted input).
     auto_strafe: Option<f32>,
+    /// `LIGHTGO_CAMERA_PATH` / `LIGHTGO_CAPTURE*`: a frame-indexed scripted camera and
+    /// frame captures for measurements (`camera_path.rs`).
+    script: camera_path::CameraScript,
     /// The graphics options as last loaded or saved: when the world's differ (F4-F6, a
     /// tool), they are saved.
     graphics_saved: settings::Graphics,
@@ -257,6 +268,7 @@ impl Client {
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|s| *s > 0.0),
+            script: camera_path::CameraScript::from_env(),
             graphics_saved: settings::Graphics::default(),
             audio: None,
             menu: Menu::from_env(),
@@ -470,6 +482,13 @@ impl App for Client {
         lg_game::project::update_plugins(session.world_mut(), plugin_dt);
         // The player's FOV choice (the sessions use the engine's default camera FOV).
         view.fov_y = self.input_settings.fov_deg.to_radians();
+        // Scripted camera / captures (debug hook): replaces only what is drawn.
+        let scripted = self.script.active();
+        let script_time = self.script.render_time();
+        let (script_camera, capture_file, capture_done) = self.script.next();
+        if let Some(camera) = script_camera {
+            view.camera = camera;
+        }
         // Benchmark camera path: a turn on the spot, on top of the (idle) player's view.
         if let Some(turn) = self.perf.bench_rotation(now) {
             view.camera.rotation = turn * view.camera.rotation;
@@ -502,10 +521,15 @@ impl App for Client {
             &mut self.warned_meshes,
         );
         // Pickup items: cosmetic level instances on top (see `push_pickup_instances`).
+        let decoration_time = if scripted {
+            script_time
+        } else {
+            self.start.elapsed().as_secs_f32()
+        };
         push_pickup_instances(
             &session.pickups(),
             &self.library,
-            self.start.elapsed().as_secs_f32(),
+            decoration_time,
             &mut self.level_instances,
         );
         renderer.set_level_instances(&self.level_instances)?;
@@ -573,8 +597,16 @@ impl App for Client {
         if let Some(path) = self.screenshot.take_if(|_| running >= delay) {
             renderer.request_screenshot(path);
         }
+        if let Some(path) = capture_file {
+            renderer.request_screenshot(path);
+        }
         // Rendering (not gameplay) may use wall-clock time: it only animates visuals.
-        let time = running.as_secs_f32();
+        // Scripted runs use the frame clock so every run animates alike.
+        let time = if scripted {
+            script_time
+        } else {
+            running.as_secs_f32()
+        };
         self.instances.clear();
         if let Some(bots) = &self.bots {
             bots.push_instances(time, &mut self.instances);
@@ -616,7 +648,12 @@ impl App for Client {
             fov_y: view.fov_y,
             time,
             instances: &self.instances,
-            overlay: Some(&overlay),
+            // Captures measure the 3D image: no HUD on top.
+            overlay: if self.script.capture.is_some() {
+                None
+            } else {
+                Some(&overlay)
+            },
             ..FrameParams::new(view.camera, view.fov_y)
         })?;
         let facts = perf::FrameFacts {
@@ -638,6 +675,10 @@ impl App for Client {
         };
         if self.perf.after_render(renderer, session.world(), facts) {
             log::info!("Benchmark finished, exiting");
+            return Ok(AppControl::Exit);
+        }
+        if capture_done {
+            log::info!("Capture finished, exiting");
             return Ok(AppControl::Exit);
         }
         Ok(AppControl::Continue)
@@ -884,6 +925,9 @@ fn init_render_settings(world: &mut World) -> settings::Graphics {
     if let Ok(v) = std::env::var("LIGHTGO_DENOISE") {
         settings.denoiser = !matches!(v.trim(), "0" | "false" | "off" | "no");
     }
+    if let Some(n) = env("LIGHTGO_REFLECTION_REUSE").and_then(|v| v.trim().parse::<u32>().ok()) {
+        settings.reflection_reuse = n.min(16);
+    }
     if let Ok(v) = std::env::var("LIGHTGO_TEMPORAL_GRADIENTS") {
         settings.temporal_gradients = !matches!(v.trim(), "0" | "false" | "off" | "no");
     }
@@ -920,6 +964,7 @@ fn denoise_settings(world: &World) -> lg_render::DenoiseSettings {
         temporal_alpha: s.temporal_alpha,
         debug_view: lg_render::DebugView::from_name(s.debug_view.name()).unwrap_or_default(),
         temporal_gradients: s.temporal_gradients,
+        reflection_reuse: s.reflection_reuse,
     }
 }
 
