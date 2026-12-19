@@ -124,7 +124,11 @@ impl GameServer {
 
     /// Run one simulation tick at wall/fake time `now`. Returns the tick just simulated.
     pub fn tick(&mut self, now: Instant) -> Tick {
+        // Profiler zones (`lg_profile`): one per part of the tick, so a Tracy capture of
+        // the server shows where a slow tick went. Free unless built with `profile`.
+        let _tick_zone = lg_profile::zone!("server tick");
         // 1. Network in.
+        let net_in = lg_profile::zone!("server: net receive");
         self.transport.update(now);
 
         // 2. Acks -> delta baselines.
@@ -172,15 +176,26 @@ impl GameServer {
             }
         }
 
+        lg_profile::end(net_in);
+
         // 4 + 5 + 6. Simulate: respawns, movement, combat.
         let mut out = CombatOutbox::default();
         let next = self.replication.current_tick().next();
+        let zone = lg_profile::zone!("server: combat before tick (respawns)");
         self.combat
             .before_tick(next, &mut self.replication, &self.world, &mut out);
+        lg_profile::end(zone);
+        let zone = lg_profile::zone!("server: movement");
         let tick = self.replication.tick(&self.world);
+        lg_profile::end(zone);
+        // Hits, lag compensation (rewinding the other players to what the shooter saw),
+        // projectiles.
+        let zone = lg_profile::zone!("server: combat + lag compensation");
         self.combat
             .after_tick(tick, &mut self.replication, &self.world, &mut out);
+        lg_profile::end(zone);
         // 6b. Pickups, with everyone's position after this tick's movement.
+        let pickups_zone = lg_profile::zone!("server: pickups + reliable messages");
         let players: Vec<(u32, lg_math::Vec3, bool)> = self
             .replication
             .client_ids()
@@ -211,8 +226,11 @@ impl GameServer {
             }
         }
 
+        lg_profile::end(pickups_zone);
+
         // 7. Snapshots.
         if self.replication.is_snapshot_tick() {
+            let _zone = lg_profile::zone!("server: build + send snapshots");
             for (&id, book) in &mut self.books {
                 let Some((snap_tick, bytes)) = self.replication.build_snapshot(player_id(id))
                 else {
@@ -231,6 +249,7 @@ impl GameServer {
         }
 
         // 8. Network out.
+        let _zone = lg_profile::zone!("server: net send");
         self.transport.flush(now);
         tick
     }

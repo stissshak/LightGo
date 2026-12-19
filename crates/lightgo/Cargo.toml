@@ -20,6 +20,9 @@ license.workspace = true
 [features]
 client = ["dep:lg_client"]
 editor = ["dep:lg_editor"]
+# Tracy zones (server tick, ECS systems; plus the client/editor ones when those features
+# are on). Off by default. See docs/learn/22-profiling.md.
+profile = ["lg_profile/profile", "lg_client?/profile", "lg_editor?/profile"]
 
 [dependencies]
 lg_core.workspace = true
@@ -35,6 +38,8 @@ log.workspace = true
 anyhow.workspace = true
 # Ctrl+C / SIGTERM handler for the dedicated server (clean shutdown: send disconnects).
 ctrlc.workspace = true
+# Profiling: Tracy init and a frame mark per server tick (no-ops without `profile`).
+lg_profile.workspace = true
 lg_client = { workspace = true, optional = true }
 lg_editor = { workspace = true, optional = true }
 

@@ -222,8 +222,12 @@ impl App {
         // next tick" we are. Rendering shows the state that far between prev and current.
         self.world.insert_resource(FrameAlpha(self.clock.alpha()));
         self.world.insert_resource(FrameDt(frame_dt));
-        self.update.run(&mut self.world);
+        {
+            let _zone = lg_profile::zone!("Stage::Update");
+            self.update.run(&mut self.world);
+        }
         if extract {
+            let _zone = lg_profile::zone!("Stage::Extract");
             self.extract.run(&mut self.world);
         }
         ticks
@@ -241,6 +245,7 @@ impl App {
         self.world.insert_resource(FixedDt(self.clock.dt()));
 
         // 3. Simulate.
+        let _zone = lg_profile::zone!("Stage::FixedUpdate (tick)");
         self.fixed_update.run(&mut self.world);
     }
 

@@ -58,6 +58,7 @@ mod gizmo;
 mod hierarchy;
 mod inspector;
 mod lights;
+mod perf_panel;
 mod picking;
 mod play;
 mod play_audio;
@@ -146,6 +147,10 @@ struct Editor {
     /// `LIGHTGO_EDITOR_IMPORT`: glTF to import (Assets > Import glTF) on the first frame.
     pending_import: Option<String>,
     auto_play: bool,
+    /// Frame statistics for View > Performance (`perf_panel.rs`, `lg_profile`).
+    perf: lg_profile::PerfMonitor,
+    /// CPU waits per frame (fence, acquire, present), refreshed once per second.
+    perf_waits: Vec<lg_profile::Timing>,
 }
 
 impl Editor {
@@ -161,6 +166,8 @@ impl Editor {
             ui: {
                 let mut ui = EditorUi::default();
                 ui.settings = settings::EditorSettings::load();
+                // `LIGHTGO_EDITOR_PERF=1`: start with View > Performance open.
+                ui.show_performance = env("LIGHTGO_EDITOR_PERF").is_some_and(|v| v != "0");
                 if let Some(v) = env("LIGHTGO_EDITOR_GIZMO") {
                     match gizmo::GizmoMode::from_name(&v) {
                         Some(mode) => ui.gizmo.mode = mode,
@@ -205,6 +212,8 @@ impl Editor {
             preselect: env("LIGHTGO_EDITOR_SELECT"),
             pending_import: env("LIGHTGO_EDITOR_IMPORT"),
             auto_play: env("LIGHTGO_EDITOR_PLAY").is_some_and(|v| v != "0"),
+            perf: lg_profile::PerfMonitor::default(),
+            perf_waits: Vec::new(),
         }
     }
 
@@ -501,6 +510,9 @@ impl App for Editor {
 
     fn frame(&mut self, window: &Window, input: &InputState) -> Result<AppControl> {
         let now = Instant::now();
+        // Frame time + Tracy frame mark, then CPU phases (View > Performance).
+        self.perf.begin_frame(now);
+        self.perf.phase("camera");
         let dt = now - self.last_frame;
         self.last_frame = now;
         let running = now - self.start;
@@ -522,6 +534,7 @@ impl App for Editor {
         }
 
         // ---- UI ----------------------------------------------------------------------
+        self.perf.phase("ui");
         let (Some(egui_input), Some(doc)) = (&mut self.egui_input, &mut self.doc) else {
             return Ok(AppControl::Continue);
         };
@@ -548,8 +561,12 @@ impl App for Editor {
         // Play mode: the game's HUD data (health, ammo, death timer, kill feed) as text in
         // the viewport's top-left corner, from the in-process server session.
         let hud = doc.play().map(play::PlaySession::hud_lines);
+        let perf_snapshot = ui_state.show_performance.then(|| self.perf.snapshot());
         let output = self.egui_ctx.run_ui(raw, |ui| {
             requests = ui_state.show(ui, doc, &info);
+            if let Some(snap) = &perf_snapshot {
+                perf_panel::performance_window(ui.ctx(), &mut ui_state.show_performance, snap);
+            }
             if let Some(lines) = &hud {
                 let at = ui_state.viewport.rect.left_top() + egui::vec2(8.0, 8.0);
                 egui::Area::new(egui::Id::new("play_hud"))
@@ -639,6 +656,7 @@ impl App for Editor {
         }
 
         // ---- remote tools, then events -------------------------------------------------
+        self.perf.phase("tools");
         self.pump_remote();
         self.apply_sim_requests(window);
         let screenshot_requests = std::mem::take(&mut self.hooks.screenshots);
@@ -649,6 +667,7 @@ impl App for Editor {
         let (Some(renderer), Some(doc)) = (&mut self.renderer, &self.doc) else {
             return Ok(AppControl::Continue);
         };
+        self.perf.phase("scene");
         for reply in screenshot_requests {
             renderer.request_screenshot_png(move |shot| match shot {
                 Ok(shot) => reply.png(&shot.png, shot.width, shot.height),
@@ -674,6 +693,15 @@ impl App for Editor {
             self.fps = (f64::from(self.frames_since) / elapsed.as_secs_f64()) as f32;
             self.frames_since = 0;
             self.stats_since = now;
+            // Where the CPU waited, per frame, for the Performance panel.
+            let waits = renderer.take_wait_stats();
+            let per_frame =
+                |d: Duration| (d.as_secs_f64() * 1e3 / f64::from(waits.frames.max(1))) as f32;
+            self.perf_waits = vec![
+                ("fence", per_frame(waits.fence)),
+                ("acquire", per_frame(waits.acquire)),
+                ("present", per_frame(waits.present)),
+            ];
         }
         if let Some((path, _)) = self.screenshot.take_if(|(_, delay)| running >= *delay) {
             renderer.request_screenshot(path);
@@ -703,12 +731,43 @@ impl App for Editor {
             &mut self.camera_cut_due,
             std::mem::take(&mut self.camera_cut) | self.ui.take_camera_cut(),
         );
+        self.perf.phase("render");
         renderer.render_frame(&FrameParams {
             time: running.as_secs_f32(),
             viewport: viewport_pixels(self.ui.viewport.rect, ppp),
             reset_history: cut,
             ..FrameParams::new(view.transform, view.fov_y)
         })?;
+        self.perf.end_phases();
+        if let Some(gpu) = renderer.last_gpu_frame() {
+            self.perf.gpu_frame(gpu);
+        }
+        let (tlas_instances, raster_draws) = renderer.frame_counts();
+        let resolution = renderer.resolution();
+        let settings = doc
+            .world()
+            .resource::<RenderSettings>()
+            .copied()
+            .unwrap_or_default();
+        self.perf.set_counts(lg_profile::PerfCounts {
+            entities: doc.world().len(),
+            level_instances: self.level_instances.len(),
+            dynamic_instances: 0,
+            tlas_instances,
+            raster_draws,
+            render_res: resolution.map(|(r, _)| r),
+            output_res: resolution.map(|(_, o)| o),
+            preset: settings
+                .preset()
+                .map_or_else(|| "custom settings".to_owned(), |p| p.label().to_owned()),
+            net: if doc.is_playing() {
+                "playing"
+            } else {
+                "editing"
+            }
+            .to_owned(),
+            waits: self.perf_waits.clone(),
+        });
         Ok(AppControl::Continue)
     }
 }
@@ -1068,6 +1127,8 @@ fn parse_args(cli: Vec<String>) -> Result<Args> {
 /// Bad arguments, or a failure to start (no Vulkan device, level file missing, ...).
 pub fn run(game: lg_game::Game, args: Vec<String>) -> Result<()> {
     lg_core::log_init::init();
+    // Tracy (only with `--features profile`; a no-op otherwise).
+    lg_profile::init("editor");
     let game = lg_game::project::install(game);
     let args = parse_args(args)?;
     let config = WindowConfig {

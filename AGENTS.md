@@ -15,6 +15,8 @@ cargo clippy --all-targets -- -D warnings      # lints are errors
 cargo fmt --check                              # rustfmt.toml: max_width = 100
 cargo doc --no-deps --workspace                # must build without warnings
 cargo +nightly miri test -p lg_ecs             # when lg_ecs (or any storage `unsafe`) changes
+cargo run -p client --features profile         # Tracy zones (viewer 0.15.0), docs/learn/22
+LIGHTGO_BENCH=20 cargo run --release -p client # benchmark report in target/bench/
 cargo test -p <crate> <name> -- --nocapture    # one test with output
 ```
 
@@ -58,6 +60,7 @@ merge gate. Keep `Cargo.lock` committed and current (`--locked`).
 | `crates/lg_net` | UDP transport, snapshots, prediction, interpolation | no |
 | `crates/lg_game` | game rules shared by server and client: level loading, spawns, combat, server/client loops, bots | no |
 | `crates/lg_remote` | loopback TCP endpoint so tools drive a running app | no |
+| `crates/lg_profile` | profiling: `zone!` (Tracy with `--features profile`, nothing otherwise), frame-time stats (percentiles, 1% low), `PerfMonitor` for the overlay/panel, benchmark reports + `bench_compare` example (docs/learn/22) | no |
 | `crates/lg_audio` | sound effects (kira/cpal): silent fallback without a device, own 3D attenuation/panning, footstep tracker, generator of `assets/sounds/*.wav` (`committed_files_match_the_generator`); client and editor only, never the server | no |
 | `crates/lg_platform` | winit window + input as plain data | yes (is platform) |
 | `crates/lg_render` | Vulkan renderer (ray traced scene, overlay/HUD) | yes (is render) |

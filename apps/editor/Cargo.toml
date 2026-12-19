@@ -18,5 +18,10 @@ lg_editor.workspace = true
 arena.workspace = true
 anyhow.workspace = true
 
+[features]
+# `cargo run -p editor --features profile`: CPU and GPU zones in the Tracy profiler (see
+# docs/learn/22-profiling.md). Off by default.
+profile = ["lg_editor/profile"]
+
 [lints]
 workspace = true

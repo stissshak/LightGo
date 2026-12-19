@@ -17,5 +17,10 @@ lg_client.workspace = true
 arena.workspace = true
 anyhow.workspace = true
 
+[features]
+# `cargo run -p client --features profile`: CPU and GPU zones in the Tracy profiler (see
+# docs/learn/22-profiling.md). Off by default: no Tracy code in the binary.
+profile = ["lg_client/profile"]
+
 [lints]
 workspace = true

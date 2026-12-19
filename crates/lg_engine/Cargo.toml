@@ -16,6 +16,8 @@ lg_ecs.workspace = true
 lg_reflect.workspace = true
 log.workspace = true
 libm.workspace = true
+# Profiler zones per stage (compiled out unless an app enables `lg_profile/profile`).
+lg_profile.workspace = true
 
 [lints]
 workspace = true

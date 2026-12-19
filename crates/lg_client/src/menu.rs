@@ -5,7 +5,7 @@
 //!   [`Menu::handle`] takes one abstract [`MenuInput`] (Up, Left, Enter, a click at a
 //!   pixel, ...) and returns what the client must do ([`MenuAction`]).
 //! - [`MenuValues`] is the data the settings page edits (a copy of the graphics options,
-//!   volumes, mouse/FOV, the F3 toggle). The menu changes the copy; the client applies it
+//!   volumes, mouse/FOV, the F3 perf overlay mode). The menu changes the copy; the client applies it
 //!   (renderer, audio, session) and saves it, so this file never touches the world.
 //! - [`layout`] places the panel and rows in screen pixels. Drawing ([`Menu::draw`]) and
 //!   mouse hit-testing ([`Menu::row_at`]) both use it, so what you see is what you click.
@@ -86,7 +86,8 @@ impl SettingRow {
             Self::SfxVolume => "SFX volume",
             Self::Sensitivity => "Mouse sensitivity",
             Self::Fov => "FOV (vertical)",
-            Self::ShowFps => "Show FPS (F3)",
+            // Off / FPS / Detailed (`lg_profile::OverlayMode`); was the Show FPS toggle.
+            Self::ShowFps => "Perf overlay (F3)",
             Self::Back => "Back",
         }
     }
@@ -99,7 +100,8 @@ pub struct MenuValues {
     pub render: RenderSettings,
     pub volumes: Volumes,
     pub input: Input,
-    pub show_fps: bool,
+    /// The perf overlay (F3): off, the FPS line, or the detailed panel.
+    pub perf_overlay: lg_profile::OverlayMode,
 }
 
 impl MenuValues {
@@ -121,7 +123,7 @@ impl MenuValues {
             SettingRow::SfxVolume => percent(self.volumes.sfx),
             SettingRow::Sensitivity => format!("{:.3}", self.input.sensitivity_deg),
             SettingRow::Fov => format!("{:.0}", self.input.fov_deg),
-            SettingRow::ShowFps => if self.show_fps { "On" } else { "Off" }.to_owned(),
+            SettingRow::ShowFps => self.perf_overlay.label().to_owned(),
             SettingRow::Back => String::new(),
         }
     }
@@ -172,7 +174,13 @@ impl MenuValues {
                 self.input.fov_deg =
                     add(self.input.fov_deg, dir, 5.0, Input::FOV_MIN, Input::FOV_MAX);
             }
-            SettingRow::ShowFps => self.show_fps = !self.show_fps,
+            SettingRow::ShowFps => {
+                self.perf_overlay = if up {
+                    self.perf_overlay.next()
+                } else {
+                    self.perf_overlay.prev()
+                };
+            }
             SettingRow::Back => {}
         }
         *self != before
@@ -383,7 +391,7 @@ impl Menu {
             },
             Page::Settings => match SettingRow::ALL[self.selected] {
                 SettingRow::Back => self.back(),
-                // Enter on a value steps it forward (cycles lists, toggles Show FPS).
+                // Enter on a value steps it forward (cycles lists and the perf overlay mode).
                 _ => self.adjust(values, 1),
             },
         }
@@ -540,7 +548,7 @@ mod tests {
             render: RenderSettings::from_preset(QualityPreset::DEFAULT),
             volumes: Volumes::default(),
             input: Input::default(),
-            show_fps: true,
+            perf_overlay: lg_profile::OverlayMode::Fps,
         }
     }
 
@@ -640,8 +648,15 @@ mod tests {
         assert_eq!(v.text(SettingRow::Sharpen), "Off");
         assert!(v.step(SettingRow::Sharpen, 1));
         assert_eq!(v.text(SettingRow::Sharpen), "0.1");
+        // The perf overlay row cycles Off / FPS / Detailed both ways.
+        assert_eq!(v.text(SettingRow::ShowFps), "FPS");
         assert!(v.step(SettingRow::ShowFps, 1));
-        assert!(!v.show_fps);
+        assert_eq!(v.perf_overlay, lg_profile::OverlayMode::Detailed);
+        assert_eq!(v.text(SettingRow::ShowFps), "Detailed");
+        assert!(v.step(SettingRow::ShowFps, 1));
+        assert_eq!(v.perf_overlay, lg_profile::OverlayMode::Off);
+        assert!(v.step(SettingRow::ShowFps, -1));
+        assert_eq!(v.perf_overlay, lg_profile::OverlayMode::Detailed);
     }
 
     #[test]

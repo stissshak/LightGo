@@ -22,9 +22,16 @@ lg_remote.workspace = true
 # Play-mode footsteps (opened on the first Play).
 lg_audio.workspace = true
 egui.workspace = true
+# The Performance panel's statistics; Tracy zones with the `profile` feature.
+lg_profile.workspace = true
 serde_json.workspace = true
 log.workspace = true
 anyhow.workspace = true
+
+[features]
+# CPU and GPU zones in the Tracy profiler (`cargo run -p editor --features profile`, see
+# docs/learn/22-profiling.md). Off by default.
+profile = ["lg_profile/profile"]
 
 [lints]
 workspace = true

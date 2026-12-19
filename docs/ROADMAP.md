@@ -3,6 +3,60 @@
 Agreed with the owner. Order can change; each item becomes one or more agent tasks.
 Status as of 2026-12-14.
 
+## The bigger plan (agreed 2026-12-14)
+
+This supersedes the stage order below where they differ; the stage sections remain as the record of what is done.
+
+### Where we are
+- Rendering is strong: hybrid raster+RT, GI, reflections, denoisers, AA, and a profiler.
+- Most other systems are thin: physics is boxes only, there is no animation, no prefabs, a fixed weapon table, one map format, and a single-threaded frame.
+
+### Missing architecture foundations (the "bigger" part)
+1. **Job system + parallel ECS:** run systems on all cores; workers for assets, culling and netcode.
+2. **Render graph:** passes declare their inputs and outputs, and the graph handles barriers, resource aliasing and async compute. New effects then don't need manual sync.
+3. **Asset pipeline:**
+   - an import → cook → pack database with GUIDs and dependency tracking
+   - hot reload of assets
+   - BC7 textures, LODs at import time
+4. **Prefabs / scene nesting:** reusable objects, overrides, and versioned scene files with migrations.
+5. **World streaming:** big maps in cells, loading and unloading in the background (render + collision + net relevance).
+6. **Physics:** a real character controller on meshes, plus rigid bodies (Rapier, or our own deterministic one for gameplay).
+7. **Animation:** skeletons and skinning, blend trees, first-person view model, server-side hitboxes from poses.
+8. **Gameplay framework:**
+   - data-driven weapons/abilities/rules
+   - server hooks and game modes
+   - replicated components declared with `#[derive(Replicate)]` instead of hand-written snapshots
+9. **Networking at scale:**
+   - interest management
+   - dedicated server builds, master server / server browser, relay/NAT
+   - 32–64 players
+   - replays and killcam from the snapshot stream
+10. **UI framework:** a retained game UI (menus, HUD, scoreboard) that games can style, plus mouse and gamepad.
+11. **Hot patching (Rust) and WASM mods** at plugin boundaries.
+12. **Editor at scale:**
+    - asset browser, prefab editing, multi-select
+    - terrain/brush tools, lightmap-free lighting preview
+    - editor plugins
+13. **Platforms and shipping:** Windows/Linux packaging, crash reporter, settings/key binding UI, Steam integration later.
+
+### Proposed order (game-maker features first)
+- A: asset pipeline + prefabs + hot reload (scenes, assets, then Rust patching).
+- B: gameplay framework: data-driven weapons/rules, server hooks, game modes, `#[derive(Replicate)]`.
+- C: editor for makers: asset browser, prefab editing, multi-select, editor plugins, packaging button.
+- D: game UI framework (menus/HUD/scoreboard games can style) + key binding settings.
+- E: animation + physics upgrade (character controller on meshes, rigid bodies).
+- F: under the hood when needed: job system + render graph, then streaming, net scale, LOD/culling.
+
+### Decided
+- "Bigger" first means more features for game makers (2026-12-14).
+
+### Questions for you
+- Should the engine stay shooter-focused, or become general-purpose like Godot?
+  - You lean general-purpose. My suggestion: a general 3D core (no shooter code in the engine crates, shooter parts become an optional "fps kit" plugin), but keep "best-in-class multiplayer + RT" as the identity. Skip 2D and mobile: RTX-only rules out mobile anyway, and a focused engine gets finished.
+- Is a target "real game" and date useful, to drive priorities?
+  - Answer: no fixed game or date; engine first, games later. A big goal is that LLMs can build games in LightGo, so every feature also ships its MCP tools, a schema/catalog entry and docs in docs/llm (as today).
+  - Suggestion: after each stage, a test where an LLM builds a small game through MCP alone; whatever it struggles with becomes the next fix.
+
 ## Stage 2: visuals (almost done)
 Done: lights, PBR, SVGF denoiser + A-SVGF, AA options (FXAA/SMAA/TAA/TAAU, CAS, presets),
 hybrid raster visibility buffer, RT reflections with reflection denoising.
@@ -43,8 +97,13 @@ Mechanics an engine for other people needs so big levels stay fast. Order to be 
 most need the profiler first.
 
 **Measure first**
-- CPU + GPU profiler (e.g. Tracy integration; we already have labeled GPU timer scopes),
-  an in-game perf overlay, and repeatable benchmark scenes in CI-able headless form.
+- Done (docs/learn/22-profiling.md): Tracy CPU + GPU zones behind `--features profile`
+  (`lg_profile`), the in-game perf overlay (F3: Off / FPS / Detailed, saved) and the
+  editor's View > Performance panel, benchmark mode (`LIGHTGO_BENCH`, JSON/CSV reports,
+  `bench_compare`, `scripts/bench_baselines.sh`) with first baselines.
+- Next: calibrated GPU timestamps (`VK_EXT_calibrated_timestamps`) for exact GPU zone
+  placement in Tracy; a headless benchmark for the simulation/server (no GPU) that CI can
+  run.
 
 **Geometry**
 - Mesh LODs: automatic simplification on import (meshoptimizer), LOD selection by screen

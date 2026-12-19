@@ -50,6 +50,8 @@ const SHUTDOWN_LINGER: Duration = Duration::from_millis(200);
 /// Bad arguments, a level that cannot be loaded, or a port that cannot be bound.
 pub fn run_server(game: Game, args: Vec<String>) -> Result<()> {
     lg_core::log_init::init();
+    // Tracy (only with `--features profile`; a no-op otherwise).
+    lg_profile::init("server");
     let game = lg_game::project::install(game);
     let port = port_from_args(args)?;
     log::info!("{} dedicated server", game.name);
@@ -142,6 +144,9 @@ fn run(server: &mut GameServer, stop: &AtomicBool) {
             next = now;
         }
         server.tick(now);
+        // One Tracy "frame" per tick: the frame graph then shows tick durations, and a
+        // tick that overran its 15.6 ms budget stands out.
+        lg_profile::frame_mark();
         ticks_since_report += 1;
         next += tick_len;
 

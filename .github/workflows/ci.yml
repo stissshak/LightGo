@@ -168,6 +168,18 @@ jobs:
       - name: cargo clippy (lightgo facade with client + editor)
         run: cargo clippy -p lightgo --features client,editor --locked -- -D warnings
 
+      # Profiling builds (`--features profile`, docs/learn/22-profiling.md) link the Tracy
+      # client: C++ that `tracy-client-sys` compiles with the `cc` crate. The runner's
+      # stock g++ is enough (no extra system package). The default build has no Tracy at
+      # all (`crates/lg_profile/tests/default_build_has_no_tracy.rs` checks), so this is
+      # the only place the `profile` code paths are compiled. Linux only: the Windows
+      # build of the same C++ is MSVC's and adds minutes for little extra coverage.
+      - name: cargo check --features profile (Linux)
+        if: runner.os == 'Linux'
+        run: >-
+          cargo check --locked --all-targets --features profile
+          -p lg_profile -p lg_client -p lg_editor -p client -p server -p editor
+
       # The API docs must build without warnings (broken intra-doc links, bad code
       # blocks...). `RUSTDOCFLAGS` passes `-D warnings` to rustdoc only. Docs are the same
       # on every OS, so Linux alone is enough.
