@@ -349,6 +349,15 @@ impl GameServer {
         out
     }
 
+    /// Replace the level's collision (hot reload of the level file, see
+    /// `crate::hot_reload`). Players keep their state; anyone standing inside new geometry
+    /// is pushed out by the next movement step like after a teleport. Clients predict
+    /// with their own copy of the level, so they must reload the same file (offline/local
+    /// play does; remote clients see corrections until they do).
+    pub fn set_level(&mut self, world: AabbWorld) {
+        self.world = world;
+    }
+
     /// Use the level's gameplay volumes (jump pads, teleporters; see
     /// [`crate::level_simulation`]). Clients must get the same ones from the same file.
     pub fn set_volumes(&mut self, volumes: lg_engine::GameplayVolumes) {
