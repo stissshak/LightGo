@@ -38,6 +38,9 @@ pub const DENOISE_ATROUS_COMP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/denoise_atrous.comp.spv"));
 pub const DENOISE_GRADIENT_COMP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/denoise_gradient.comp.spv"));
+/// The reflection resolve pass (neighbor ray reuse, docs/learn/19).
+pub const DENOISE_REFLECT_COMP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/denoise_reflect.comp.spv"));
 pub const DENOISE_COMPOSITE_COMP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/denoise_composite.comp.spv"));
 /// SPIR-V of the anti-aliasing / upscaling / sharpening passes (`shaders/post_*.comp`,
@@ -93,6 +96,7 @@ mod tests {
             DENOISE_ATROUS_COMP,
             DENOISE_COMPOSITE_COMP,
             DENOISE_GRADIENT_COMP,
+            DENOISE_REFLECT_COMP,
             POST_TAA_COMP,
             POST_FXAA_COMP,
             POST_SMAA_EDGES_COMP,

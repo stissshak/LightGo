@@ -70,15 +70,17 @@ blur:
   surfaces, so on a glossy floor the reprojected history is in the wrong place. A spatial
   filter would smear a sharp highlight; a long temporal average would drag it.
 - So: glossy surfaces use a short history (alpha 0.5, `SPECULAR_GLOSSY_ALPHA`) *while
-  the reflection slides over them* (camera moving sideways; how far it slid is the
-  "parallax", see `19`, "Noise on glossy metal"), rough ones and every surface under a
+  the reflection slides over them* by a good part of its own blur width (camera moving
+  sideways; how far it slid is the "parallax", see `19`, "Noise on glossy metal" and
+  "Noise while moving"), rough ones and every surface under a
   still camera the normal temporal alpha (`specular_alpha`). The history is clamped to the
   current 3x3 neighbourhood's mean ± k·σ, with k growing from 1 (glossy) to 3 (rough)
   (`specular_clamp_sigma`). Out-of-range history (a highlight that moved) is pulled
   toward what this frame sees instead of ghosting.
 
-Proper specular denoising (reflections, M7b) needs the *virtual* motion of the
-reflected image and a roughness-driven spatial filter. Not needed for direct highlights.
+Reflections (M7c-M7e, `19`) add the *virtual* motion of the reflected image, a reflection
+resolve pass that reuses neighbors' rays (`denoise_reflect.comp`) and a spatial filter
+sized by the reflection's blur (hit distance). Direct highlights alone skip those.
 
 ## 3. The G-buffer interface
 
@@ -101,6 +103,7 @@ same images from a raster visibility pass and the denoiser does not notice (bind
 | 9 | `hist_specular[2]` | RGBA16F | specular history, history length in a |
 | 10 | `final_output` | RGBA16F | the tonemapped image the renderer blits to the swapchain |
 | 11 | `gb_visibility` | RG32UI | raster path only: instance id + 1, triangle index (docs/learn/18) |
+| 12, 13 | `refl_sample`, `refl_weight` | RGBA16F | each pixel's raw reflection ray: radiance, weight, direction (docs/learn/19, "Noise while moving") |
 
 The `[2]` arrays are double-buffered: this frame writes index `parity`, reads last
 frame's `1 - parity`. Indexing an image array with a push constant needs the device

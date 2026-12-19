@@ -963,6 +963,7 @@ vec3 trace_reflection(vec3 origin, vec3 rdir, float cone_width, float cone_sprea
 void write_probe_sphere(ivec2 pixel, vec3 p, float view_depth, vec3 n, vec3 color) {
     imageStore(lit_diffuse, pixel, vec4(0.0));
     imageStore(lit_specular, pixel, vec4(0.0));
+    imageStore(refl_weight, pixel, vec4(0.0));
     imageStore(lit_base, pixel, vec4(color, 1.0));
     imageStore(gb_albedo, pixel, vec4(0.0, 0.0, 0.0, 1.0));
     imageStore(gb_depth_normal[pc.parity], pixel, uvec4(encode_depth_normal(view_depth, n), 0u, 0u));
@@ -1215,6 +1216,10 @@ void main() {
         vec3 reflection = vec3(0.0);
         // 0 = "no traced reflection here": the denoiser then uses the surface's motion.
         float reflection_distance = 0.0;
+        // The raw sample for neighbor reuse (refl_sample / refl_weight in gbuffer.glsl).
+        vec3 reflection_incoming = vec3(0.0);
+        vec3 reflection_weight = vec3(0.0);
+        vec3 reflection_dir = vec3(0.0, 0.0, 1.0);
         if (blend > 0.0) {
             // Tangent frame around the shading normal; the view direction in it.
             vec3 rt, rb;
@@ -1244,6 +1249,9 @@ void main() {
             // Same split-sum weight as the sky approximation (pre-integrated F * G over
             // the lobe): the ray only replaces *what* is reflected, not how much.
             reflection = incoming * spec_weight * occlusion * blend;
+            reflection_incoming = incoming;
+            reflection_weight = spec_weight * occlusion * blend;
+            reflection_dir = rdir;
         }
         // Where does GI enter the denoiser? Into lit_base, the *unfiltered* part (with
         // the albedo already multiplied in). The probes are smooth in space (8 probes,
@@ -1260,6 +1268,7 @@ void main() {
             direct_specular = vec3(0.0);
             reflection = vec3(0.0);
             reflection_distance = 0.0;
+            reflection_weight = vec3(0.0);
             ambient = indirect;
             emissive = vec3(0.0);
         }
@@ -1269,6 +1278,15 @@ void main() {
         // Alpha carries the reflection's hit distance (was an unused 1.0): the temporal
         // pass reprojects specular history through the *mirror image* of the scene.
         imageStore(lit_specular, pixel, vec4(direct_specular + reflection, reflection_distance));
+        // The same ray once more, unweighted, for the reflection resolve pass: a pixel's
+        // neighbors re-weight it with *their* BRDF (ratio estimator, docs/learn/19).
+        // Skipped with reflections off (the resolve pass does not run then, and it only
+        // trusts pixels whose lit_specular.a says a ray was traced this frame).
+        if (pc.reflection_cutoff > 0.0) {
+            vec2 dir_oct = oct_encode(reflection_dir);
+            imageStore(refl_sample, pixel, vec4(reflection_incoming, dir_oct.x));
+            imageStore(refl_weight, pixel, vec4(reflection_weight, dir_oct.y));
+        }
         imageStore(lit_base, pixel, vec4(ambient + emissive, 1.0));
         imageStore(gb_albedo, pixel, vec4(s.base_color * (1.0 - s.metallic), s.roughness));
         // Linear view depth (distance along the camera's forward axis, not along the ray):
@@ -1302,6 +1320,7 @@ void main() {
         // Sky: only the base color; the G-buffer says "nothing here" (depth 0, id 0).
         imageStore(lit_diffuse, pixel, vec4(0.0));
         imageStore(lit_specular, pixel, vec4(0.0));
+        imageStore(refl_weight, pixel, vec4(0.0));
         imageStore(lit_base, pixel, vec4(sky(dir), 1.0));
         imageStore(gb_albedo, pixel, vec4(0.0));
         imageStore(gb_depth_normal[pc.parity], pixel, uvec4(0u));

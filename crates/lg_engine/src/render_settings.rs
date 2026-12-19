@@ -57,6 +57,12 @@ pub struct RenderSettings {
     /// sky approximation over the last 0.1 below it). Lower = cheaper, fewer surfaces.
     #[reflect(range(0.05, 1.0))]
     pub reflection_cutoff: f32,
+    /// Reflection ray reuse, 0..16: how many neighbors' reflection rays each pixel
+    /// borrows (weighted by its own BRDF, a "ratio estimator"), so mid-rough reflections
+    /// stay clean while the camera moves. 0 = off (one ray per pixel, grainier). Costs
+    /// ~0.1-0.3 ms at 1080p. See docs/learn/19-rt-reflections.md, "Noise while moving".
+    #[reflect(range(0, 16))]
+    pub reflection_reuse: u32,
     /// Dynamic diffuse global illumination (bounce light, docs/learn/20): Off = the flat
     /// hemisphere ambient of `Environment`; Ddgi = a grid of ray traced light probes (the
     /// level's `GiVolume`, or one fitted around the level). Set by the quality preset.
@@ -121,6 +127,10 @@ impl GiMode {
 /// The default [`RenderSettings::reflection_cutoff`] (same as
 /// `lg_render::DEFAULT_REFLECTION_CUTOFF`).
 pub const DEFAULT_REFLECTION_CUTOFF: f32 = 0.6;
+
+/// The default [`RenderSettings::reflection_reuse`] (same as
+/// `lg_render::DEFAULT_REFLECTION_REUSE`).
+pub const DEFAULT_REFLECTION_REUSE: u32 = 4;
 
 /// How the renderer finds the surface each pixel sees (same variants as
 /// `lg_render::PrimaryVisibility`). See `docs/learn/18-hybrid-rendering.md`.
@@ -198,6 +208,7 @@ impl RenderSettings {
             primary: PrimaryVisibility::Raster,
             reflections: preset.reflections(),
             reflection_cutoff: DEFAULT_REFLECTION_CUTOFF,
+            reflection_reuse: DEFAULT_REFLECTION_REUSE,
             gi: preset.gi(),
             gi_rays_per_probe: preset.gi_rays_per_probe(),
             gi_probes: false,
@@ -397,11 +408,15 @@ pub enum DebugView {
     /// The diffuse global illumination alone: the irradiance the probes give each pixel,
     /// without textures (white surfaces). Black where GI is off.
     GiIrradiance,
+    /// How many frames the specular (reflection) history averages: red = 1 (fresh, or
+    /// cut short because the reflection slides over its surface), green = the full
+    /// history. Grey where no reflection ray is traced (docs/learn/19).
+    ReflectionHistory,
 }
 
 impl DebugView {
     /// Every view, in menu order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Final,
         Self::Noisy,
         Self::Lighting,
@@ -413,6 +428,7 @@ impl DebugView {
         Self::Gradient,
         Self::Reflections,
         Self::GiIrradiance,
+        Self::ReflectionHistory,
     ];
 
     /// Menu label.
@@ -430,6 +446,7 @@ impl DebugView {
             Self::Gradient => "Temporal gradient",
             Self::Reflections => "Reflections",
             Self::GiIrradiance => "GI irradiance",
+            Self::ReflectionHistory => "Reflection history",
         }
     }
 
@@ -449,6 +466,7 @@ impl DebugView {
             Self::Gradient => "gradient",
             Self::Reflections => "reflections",
             Self::GiIrradiance => "gi",
+            Self::ReflectionHistory => "reflection_history",
         }
     }
 
@@ -566,6 +584,21 @@ mod tests {
         );
         assert!(
             r.set_path(&mut world, "reflection_cutoff", Value::Float(0.0))
+                .is_err()
+        );
+        // Reflection ray reuse: 8 by default, 0..16.
+        assert_eq!(
+            RenderSettings::default().reflection_reuse,
+            DEFAULT_REFLECTION_REUSE
+        );
+        r.set_path(&mut world, "reflection_reuse", Value::Int(0))
+            .unwrap();
+        assert_eq!(
+            world.resource::<RenderSettings>().unwrap().reflection_reuse,
+            0
+        );
+        assert!(
+            r.set_path(&mut world, "reflection_reuse", Value::Int(17))
                 .is_err()
         );
         let built: RenderSettings = lg_reflect::from_json(r#"{"primary": "RayTraced"}"#).unwrap();
