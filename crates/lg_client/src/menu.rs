@@ -371,6 +371,9 @@ pub struct Menu {
     pressed: Option<Hit>,
     /// Wheel lines not yet turned into whole steps (touchpads scroll in small fractions).
     scroll_rest: f32,
+    /// `LIGHTGO_MENU_HOVER=<row>`: a pretend cursor on that row (screenshots of the hover
+    /// look; an automated run cannot move the real mouse).
+    demo_hover: Option<usize>,
 }
 
 impl Default for Menu {
@@ -384,6 +387,7 @@ impl Default for Menu {
             cursor_known: false,
             pressed: None,
             scroll_rest: 0.0,
+            demo_hover: None,
         }
     }
 }
@@ -402,7 +406,23 @@ impl Menu {
             }
             Ok(_) => menu.open(),
         }
+        if let Some(row) = std::env::var("LIGHTGO_MENU_HOVER")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            menu.demo_hover = Some(row);
+            // Let the pretend cursor's first position hover right away.
+            menu.cursor_known = true;
+        }
         menu
+    }
+
+    /// The pretend cursor of `LIGHTGO_MENU_HOVER`: on the row's `>` arrow if it has one,
+    /// else its center (`None` without the variable or past the last row).
+    #[must_use]
+    pub fn demo_cursor(&self) -> Option<Vec2> {
+        let row = *layout(self.page, self.screen).rows.get(self.demo_hover?)?;
+        Some(row.value.map_or(row.rect, |v| v.inc).center())
     }
 
     #[must_use]
@@ -776,7 +796,6 @@ impl Rect {
             && p.y < self.min.y + self.size.y
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn center(self) -> Vec2 {
         self.min + self.size / 2.0
@@ -1068,43 +1087,305 @@ mod tests {
         assert_eq!(v.render.aa, before);
     }
 
-    #[test]
-    fn mouse_hover_and_click_use_the_drawn_layout() {
+    const HD: (u32, u32) = (1920, 1080);
+
+    /// An open menu on a 1080p screen whose cursor the menu has already seen once (the
+    /// first position after opening only counts as "known", see `Menu::cursor_known`).
+    fn opened_hd() -> Menu {
         let mut m = opened();
-        m.set_screen((1920, 1080));
+        m.set_screen(HD);
+        m.handle(MenuInput::Hover(None), &mut values());
+        m
+    }
+
+    fn row_of(r: SettingRow) -> usize {
+        SettingRow::ALL.iter().position(|&x| x == r).unwrap()
+    }
+
+    /// Open the settings page with a mouse click on "Settings".
+    fn settings_hd(v: &mut MenuValues) -> Menu {
+        let mut m = opened_hd();
+        let p = layout(Page::Main, HD).rows[1].rect.center();
+        m.handle(MenuInput::Press(p), v);
+        m.handle(MenuInput::Release, v);
+        assert_eq!(m.page(), Page::Settings);
+        m
+    }
+
+    fn value(l: &MenuLayout, r: SettingRow) -> ValueLayout {
+        l.rows[row_of(r)].value.unwrap()
+    }
+
+    #[test]
+    fn hit_testing_uses_the_drawn_layout() {
+        let l = layout(Page::Settings, HD);
+        // Every rectangle of the layout maps back to itself.
+        for (i, row) in l.rows.iter().enumerate() {
+            match row.value {
+                Some(v) => {
+                    assert_eq!(l.hit(v.dec.center()), Some(Hit::Dec(i)));
+                    assert_eq!(l.hit(v.inc.center()), Some(Hit::Inc(i)));
+                    assert_eq!(l.hit(v.value.center()), Some(Hit::Value(i)));
+                    // The label side of the row is the row.
+                    let label = row.rect.min + Vec2::new(4.0, row.rect.size.y / 2.0);
+                    assert_eq!(l.hit(label), Some(Hit::Row(i)));
+                    // The arrows sit inside the row and do not overlap the value.
+                    assert!(v.dec.min.x + v.dec.size.x <= v.value.min.x);
+                    assert!(v.value.min.x + v.value.size.x <= v.inc.min.x);
+                }
+                None => assert_eq!(l.hit(row.rect.center()), Some(Hit::Row(i))),
+            }
+        }
+        // Outside the panel, and the half-open edges: the pixel just past a row's
+        // bottom belongs to the next row, not to both.
+        assert_eq!(l.hit(Vec2::ZERO), None);
+        let r0 = l.rows[0].rect;
+        let edge = Vec2::new(r0.min.x + 2.0, r0.min.y + r0.size.y);
+        assert_eq!(l.hit(edge).map(Hit::row), Some(1));
+        // Only the settings page has value columns; Back has none.
+        assert!(l.rows[row_of(SettingRow::Back)].value.is_none());
+        assert!(
+            layout(Page::Main, HD)
+                .rows
+                .iter()
+                .all(|r| r.value.is_none())
+        );
+    }
+
+    #[test]
+    fn layout_follows_the_ui_scale() {
+        // 1080p is UI scale 2, 4K is 4: twice the size, same relative places, so the
+        // cursor hits the same thing at the same relative position.
+        let a = layout(Page::Settings, (1920, 1080));
+        let b = layout(Page::Settings, (3840, 2160));
+        assert_eq!((a.ui, b.ui), (2, 4));
+        assert_eq!(b.panel.size, a.panel.size * 2.0);
+        let (va, vb) = (value(&a, SettingRow::Fov), value(&b, SettingRow::Fov));
+        assert_eq!(vb.inc.size, va.inc.size * 2.0);
+        assert_eq!(vb.value.size, va.value.size * 2.0);
+        for (l, v) in [(&a, va), (&b, vb)] {
+            assert_eq!(
+                l.hit(v.inc.center()),
+                Some(Hit::Inc(row_of(SettingRow::Fov)))
+            );
+        }
+        // A point that is on the arrow at 4K but would be at the 1080p position is not.
+        let small = layout(Page::Settings, (960, 540));
+        assert_eq!(small.ui, 1);
+        assert_ne!(
+            b.hit(value(&small, SettingRow::Fov).inc.center()),
+            Some(Hit::Inc(row_of(SettingRow::Fov)))
+        );
+    }
+
+    #[test]
+    fn hover_selects_only_when_the_cursor_moves() {
+        let mut m = opened();
+        m.set_screen(HD);
         let mut v = values();
-        let l = layout(Page::Main, (1920, 1080));
-        let center = |(min, size): (Vec2, Vec2)| min + size / 2.0;
-        m.handle(MenuInput::Hover(center(l.rows[2])), &mut v);
+        let l = layout(Page::Main, HD);
+        let quit = l.rows[2].rect.center();
+        // The first position after opening is only remembered: Resume stays selected.
+        m.handle(MenuInput::Hover(Some(quit)), &mut v);
+        assert_eq!(m.selected(), 0);
+        let settings = l.rows[1].rect.center();
+        m.handle(MenuInput::Hover(Some(settings)), &mut v);
+        assert_eq!(MainItem::ALL[m.selected()], MainItem::Settings);
+        // Keyboard moves the shared selection; the resting mouse does not take it back.
+        m.handle(MenuInput::Down, &mut v);
+        m.handle(MenuInput::Hover(Some(settings)), &mut v);
         assert_eq!(MainItem::ALL[m.selected()], MainItem::Quit);
-        // Outside the panel: selection stays, clicks do nothing.
-        m.handle(MenuInput::Hover(Vec2::ZERO), &mut v);
-        assert_eq!(m.selected(), 2);
+        // Moving off the panel (or out of the window) keeps the selection.
+        m.handle(MenuInput::Hover(Some(Vec2::ZERO)), &mut v);
+        m.handle(MenuInput::Hover(None), &mut v);
+        assert_eq!(MainItem::ALL[m.selected()], MainItem::Quit);
+        // Reopening forgets the cursor again.
+        m.close();
+        m.open();
+        m.handle(MenuInput::Hover(Some(quit)), &mut v);
+        assert_eq!(m.selected(), 0);
+    }
+
+    #[test]
+    fn click_is_press_and_release_on_the_same_row() {
+        let mut m = opened_hd();
+        let mut v = values();
+        let l = layout(Page::Main, HD);
+        let (resume, quit) = (l.rows[0].rect.center(), l.rows[2].rect.center());
+        // Press on Quit selects it but does nothing yet.
+        assert_eq!(m.handle(MenuInput::Press(quit), &mut v), MenuAction::None);
+        assert_eq!(MainItem::ALL[m.selected()], MainItem::Quit);
+        // Slide off to Resume and release: cancelled (no quit, no resume).
+        m.handle(MenuInput::Hover(Some(resume)), &mut v);
+        assert_eq!(m.handle(MenuInput::Release, &mut v), MenuAction::None);
+        assert!(m.is_open());
+        // A release with no press before it (the press was outside) does nothing.
+        assert_eq!(m.handle(MenuInput::Release, &mut v), MenuAction::None);
         assert_eq!(
-            m.handle(MenuInput::Click(Vec2::ZERO), &mut v),
+            m.handle(MenuInput::Press(Vec2::ZERO), &mut v),
             MenuAction::None
         );
-        // Click Settings, then the left / right half of the FOV value.
-        m.handle(MenuInput::Click(center(l.rows[1])), &mut v);
-        assert_eq!(m.page(), Page::Settings);
-        let l = layout(Page::Settings, (1920, 1080));
-        let fov = SettingRow::ALL
-            .iter()
-            .position(|&r| r == SettingRow::Fov)
-            .unwrap();
-        let (min, size) = l.rows[fov];
-        let y = min.y + size.y / 2.0;
+        assert_eq!(m.handle(MenuInput::Release, &mut v), MenuAction::None);
+        // A real click on Resume closes the menu.
+        m.handle(MenuInput::Press(resume), &mut v);
+        assert_eq!(m.handle(MenuInput::Release, &mut v), MenuAction::Resume);
+        assert!(!m.is_open());
+        // ... and one on Quit quits.
+        let mut m = opened_hd();
+        m.handle(MenuInput::Press(quit), &mut v);
+        assert_eq!(m.handle(MenuInput::Release, &mut v), MenuAction::Quit);
+    }
+
+    #[test]
+    fn arrows_step_values_and_lists_toggle_on_click() {
+        let mut v = values();
+        let mut m = settings_hd(&mut v);
+        let l = layout(Page::Settings, HD);
+        // `<` / `>` act on press; each click is one step.
+        let fov = value(&l, SettingRow::Fov);
         let start = v.input.fov_deg;
-        let right = Vec2::new(l.value_x + l.value_w * 0.9, y);
         assert_eq!(
-            m.handle(MenuInput::Click(right), &mut v),
+            m.handle(MenuInput::Press(fov.inc.center()), &mut v),
             MenuAction::Changed
         );
+        m.handle(MenuInput::Release, &mut v);
         assert_eq!(v.input.fov_deg, start + 5.0);
-        let left = Vec2::new(l.value_x + l.value_w * 0.1, y);
-        m.handle(MenuInput::Click(left), &mut v);
-        m.handle(MenuInput::Click(left), &mut v);
+        assert_eq!(SettingRow::ALL[m.selected()], SettingRow::Fov);
+        for _ in 0..2 {
+            m.handle(MenuInput::Press(fov.dec.center()), &mut v);
+            m.handle(MenuInput::Release, &mut v);
+        }
         assert_eq!(v.input.fov_deg, start - 5.0);
+        // A list's value (the perf overlay mode, F3) cycles on click, like Enter.
+        let perf = value(&l, SettingRow::ShowFps);
+        m.handle(MenuInput::Press(perf.value.center()), &mut v);
+        assert_eq!(
+            v.perf_overlay,
+            lg_profile::OverlayMode::Fps,
+            "acts on release"
+        );
+        assert_eq!(m.handle(MenuInput::Release, &mut v), MenuAction::Changed);
+        assert_eq!(v.perf_overlay, lg_profile::OverlayMode::Detailed);
+        m.handle(MenuInput::Press(perf.dec.center()), &mut v);
+        assert_eq!(v.perf_overlay, lg_profile::OverlayMode::Fps);
+        m.handle(MenuInput::Release, &mut v);
+        // Preset via its arrows.
+        let preset = value(&l, SettingRow::Preset);
+        m.handle(MenuInput::Press(preset.inc.center()), &mut v);
+        m.handle(MenuInput::Release, &mut v);
+        assert_ne!(v.render.preset(), Some(QualityPreset::DEFAULT));
+        // A slider's label only selects: a click on "FOV" leaves the FOV alone.
+        let before = v;
+        let label = l.rows[row_of(SettingRow::Fov)].rect.min + Vec2::new(10.0, 10.0);
+        m.handle(MenuInput::Press(label), &mut v);
+        assert_eq!(m.handle(MenuInput::Release, &mut v), MenuAction::None);
+        assert_eq!(v, before);
+        // Back goes back to the main page, onto "Settings".
+        let back = l.rows[row_of(SettingRow::Back)].rect.center();
+        m.handle(MenuInput::Press(back), &mut v);
+        m.handle(MenuInput::Release, &mut v);
+        assert_eq!(m.page(), Page::Main);
+        assert_eq!(MainItem::ALL[m.selected()], MainItem::Settings);
+    }
+
+    #[test]
+    fn dragging_a_slider_sets_its_value() {
+        let mut v = values();
+        let mut m = settings_hd(&mut v);
+        let l = layout(Page::Settings, HD);
+        let vol = value(&l, SettingRow::MasterVolume).value;
+        let at = |t: f32| Vec2::new(vol.min.x + vol.size.x * t, vol.center().y);
+        // Press on the track jumps there.
+        assert_eq!(
+            m.handle(MenuInput::Press(at(0.3)), &mut v),
+            MenuAction::Changed
+        );
+        assert!((v.volumes.master - 0.3).abs() < 1e-6);
+        // Moving while held drags, also off the row (only x counts) and past the end.
+        m.handle(MenuInput::Hover(Some(at(0.71) + Vec2::Y * 200.0)), &mut v);
+        assert!((v.volumes.master - 0.7).abs() < 1e-6);
+        m.handle(MenuInput::Hover(Some(at(-0.5))), &mut v);
+        assert_eq!(v.volumes.master, 0.0);
+        m.handle(MenuInput::Hover(Some(at(1.5))), &mut v);
+        assert_eq!(v.volumes.master, 1.0);
+        // Released: moving no longer changes it, only hovers.
+        m.handle(MenuInput::Release, &mut v);
+        m.handle(MenuInput::Hover(Some(at(0.2))), &mut v);
+        assert_eq!(v.volumes.master, 1.0);
+        // Sensitivity: the ends are exact even off the step grid.
+        let sens = value(&l, SettingRow::Sensitivity).value;
+        m.handle(MenuInput::Press(sens.min), &mut v);
+        assert_eq!(v.input.sensitivity_deg, Input::SENSITIVITY_MIN);
+        m.handle(MenuInput::Release, &mut v);
+        // List rows have no track: a press there does not drag.
+        let aa = value(&l, SettingRow::Aa).value;
+        let before = v.render.aa;
+        m.handle(MenuInput::Press(aa.min), &mut v);
+        m.handle(MenuInput::Hover(Some(aa.min + Vec2::X * 30.0)), &mut v);
+        assert_eq!(v.render.aa, before);
+    }
+
+    #[test]
+    fn wheel_steps_the_value_under_the_cursor() {
+        let mut v = values();
+        let mut m = settings_hd(&mut v);
+        let l = layout(Page::Settings, HD);
+        let fov_row = l.rows[row_of(SettingRow::Fov)].rect.center();
+        let start = v.input.fov_deg;
+        assert_eq!(
+            m.handle(MenuInput::Scroll(fov_row, 1.0), &mut v),
+            MenuAction::Changed
+        );
+        assert_eq!(SettingRow::ALL[m.selected()], SettingRow::Fov);
+        assert_eq!(v.input.fov_deg, start + 5.0);
+        m.handle(MenuInput::Scroll(fov_row, -2.0), &mut v);
+        assert_eq!(v.input.fov_deg, start - 5.0);
+        // Touchpad fractions add up to whole steps.
+        assert_eq!(
+            m.handle(MenuInput::Scroll(fov_row, 0.6), &mut v),
+            MenuAction::None
+        );
+        m.handle(MenuInput::Scroll(fov_row, 0.6), &mut v);
+        assert_eq!(v.input.fov_deg, start);
+        // Over the perf overlay row it cycles the mode; over Back or outside: nothing.
+        let perf = l.rows[row_of(SettingRow::ShowFps)].rect.center();
+        m.handle(MenuInput::Scroll(perf, 1.0), &mut v);
+        assert_eq!(v.perf_overlay, lg_profile::OverlayMode::Detailed);
+        let before = v;
+        let back = l.rows[row_of(SettingRow::Back)].rect.center();
+        m.handle(MenuInput::Scroll(back, 1.0), &mut v);
+        m.handle(MenuInput::Scroll(Vec2::ZERO, 1.0), &mut v);
+        assert_eq!(v, before);
+    }
+
+    #[test]
+    fn mouse_frame_becomes_ordered_events() {
+        let p = Vec2::new(10.0, 20.0);
+        let all = MouseFrame {
+            cursor: Some(p),
+            left_pressed: true,
+            left_released: true,
+            scroll: 1.0,
+        };
+        assert_eq!(
+            mouse_events(all),
+            vec![
+                MenuInput::Hover(Some(p)),
+                MenuInput::Press(p),
+                MenuInput::Scroll(p, 1.0),
+                MenuInput::Release,
+            ]
+        );
+        // Outside the window there is nothing to press or scroll, but a release still
+        // ends a drag.
+        let outside = MouseFrame {
+            cursor: None,
+            ..all
+        };
+        assert_eq!(
+            mouse_events(outside),
+            vec![MenuInput::Hover(None), MenuInput::Release]
+        );
     }
 
     #[test]
@@ -1112,14 +1393,17 @@ mod tests {
         for size in [(960, 540), (1280, 720), (1920, 1080), (3840, 2160)] {
             for page in [Page::Main, Page::Settings] {
                 let l = layout(page, size);
-                let max = l.panel_min + l.panel_size;
+                let max = l.panel.min + l.panel.size;
                 assert!(
                     max.x <= size.0 as f32 && max.y <= size.1 as f32,
                     "{size:?} {page:?}"
                 );
-                // Rows don't overlap.
+                // Rows don't overlap, and the longest values fit between the arrows.
                 for w in l.rows.windows(2) {
-                    assert!(w[0].0.y + w[0].1.y <= w[1].0.y + 0.01);
+                    assert!(w[0].rect.min.y + w[0].rect.size.y <= w[1].rect.min.y + 0.01);
+                }
+                for v in l.rows.iter().filter_map(|r| r.value) {
+                    assert!(text_size("Performance", l.ui).x <= v.value.size.x);
                 }
             }
         }
