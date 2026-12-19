@@ -155,12 +155,14 @@ struct Offline {
 }
 
 impl Offline {
-    fn new() -> Self {
+    fn new(paths: &ScenePaths) -> Self {
         let mut world = World::new();
         lg_engine::reflect::register_world_types(&mut world);
         // Registered resources should be present so they can be inspected and tuned
         // (and saved into the offline session's mental model of the game).
         world.insert_resource(MoveConfig::default());
+        // Prefab files are read from (and written to) the same allowed folders as scenes.
+        world.insert_resource(lg_command::PrefabLibrary::new(paths.clone()));
         Self {
             world,
             history: History::new(),
@@ -185,7 +187,7 @@ impl McpServer {
     pub fn new(config: ServerConfig) -> Self {
         let meshes = load_mesh_library(&config.scene_paths, &[]);
         let mut server = Self {
-            offline: Offline::new(),
+            offline: Offline::new(&config.scene_paths),
             meshes,
             live: None,
             tools: tools::tools(),
@@ -626,7 +628,9 @@ impl McpServer {
             .map_err(|e| ToolError::new("bad_reply", format!("export returned no scene: {e}")))?;
         std::fs::write(&file, scene.to_json() + "\n")
             .map_err(|e| ToolError::new("io_error", format!("{}: {e}", file.display())))?;
-        Ok(json!({"saved": path, "entities": scene.entities.len()}))
+        Ok(
+            json!({"saved": path, "entities": scene.entities.len(), "prefab_instances": scene.instances.len()}),
+        )
     }
 
     fn load_scene(&mut self, args: &Value) -> Result<Value, ToolError> {
@@ -639,7 +643,7 @@ impl McpServer {
         let text = std::fs::read_to_string(&file)
             .map_err(|e| ToolError::new("io_error", format!("{path}: {e}")))?;
         let scene = Scene::from_json(&text)?;
-        let count = scene.entities.len();
+        let count = scene.entities.len() + scene.instances.len();
         // Offline, the scene's extra glTF mesh libraries define which StaticMesh names are
         // valid: load their mesh names (geometry only, no textures) like the client would.
         // A library missing on this machine is listed in `status` as not loaded; its
@@ -659,7 +663,7 @@ impl McpServer {
             }
             // Like opening a file: fresh world and history; the old one is dropped only if
             // the load succeeds.
-            let mut fresh = Offline::new();
+            let mut fresh = Offline::new(&self.config.scene_paths);
             let meshes = self.meshes.as_ref();
             fresh
                 .history

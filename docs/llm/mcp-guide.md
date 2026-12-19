@@ -400,6 +400,61 @@ number the items in entity order from the same scene file, so edit the scene fil
 one machine. In the editor: Create > Pickup > (Health, Mega Health, Armor, Rocket
 Launcher, Rifle Ammo, Rockets).
 
+### 4.12 Repeated pieces: prefabs (build once, place 8 times, edit once)
+
+A **prefab** is a file (`prefabs/<name>.prefab.json`) holding a small group of entities.
+An **instance** places that group in the scene; its entities exist in the world like any
+other (ids, names `"<instance>/<member>"`, collision) and are edited the same way. The
+scene file stores only *prefab path + placement + overrides* (what differs from the
+prefab), so editing the prefab updates every instance and keeps each instance's own
+changes. Use one for anything that repeats: pillars, crate stacks, doorways, lamp posts.
+
+- `create_prefab_from_entities`: the **first** entity is the root (prefab space = its
+  position and rotation); the entities are replaced by an instance named like the root.
+- `instantiate_prefab`: `transform` is the root's world placement.
+- Move/rotate an instance by setting the **root's** `Transform`: members follow.
+- Change one instance: edit its member entities (`set_field`, `add_component`, ...).
+  Those changes are **overrides**; `get_instance` lists them, `revert_override` removes.
+- Change **every** instance: edit one, then `apply_overrides_to_prefab` on it.
+- `unpack_prefab` turns an instance into plain entities.
+
+Eight pillars along the south wall (x -9..9, z 9), one recolored, then made taller once:
+
+```json recipe=prefab_pillars
+{"name": "batch", "arguments": {"commands": [
+  {"op": "spawn", "name": "pillar", "components": {
+    "Transform": {"translation": [-9, 0.1, 9], "scale": [1, 0.2, 1]},
+    "StaticMesh": {"mesh": "crate_cube/0"}, "BoxCollider": {}}},
+  {"op": "spawn", "name": "shaft", "components": {
+    "Transform": {"translation": [-9, 1.5, 9], "scale": [0.5, 2.6, 0.5]},
+    "StaticMesh": {"mesh": "wall_cube/0"}, "BoxCollider": {}}}
+]}}
+{"name": "create_prefab_from_entities", "arguments": {"entities": ["pillar", "shaft"], "path": "prefabs/pillar.prefab.json"}}
+{"name": "batch", "arguments": {"commands": [
+  {"op": "instantiate_prefab", "prefab": "prefabs/pillar.prefab.json", "name": "pillar_2", "transform": {"translation": [-6.5, 0.1, 9]}},
+  {"op": "instantiate_prefab", "prefab": "prefabs/pillar.prefab.json", "name": "pillar_3", "transform": {"translation": [-4, 0.1, 9]}},
+  {"op": "instantiate_prefab", "prefab": "prefabs/pillar.prefab.json", "name": "pillar_4", "transform": {"translation": [-1.5, 0.1, 9]}},
+  {"op": "instantiate_prefab", "prefab": "prefabs/pillar.prefab.json", "name": "pillar_5", "transform": {"translation": [1.5, 0.1, 9]}},
+  {"op": "instantiate_prefab", "prefab": "prefabs/pillar.prefab.json", "name": "pillar_6", "transform": {"translation": [4, 0.1, 9]}},
+  {"op": "instantiate_prefab", "prefab": "prefabs/pillar.prefab.json", "name": "pillar_7", "transform": {"translation": [6.5, 0.1, 9]}},
+  {"op": "instantiate_prefab", "prefab": "prefabs/pillar.prefab.json", "name": "pillar_8", "transform": {"translation": [9, 0.1, 9]}}
+]}}
+{"name": "add_component", "arguments": {"entity": "pillar_4/shaft", "component": "MaterialOverride", "value": {"base_color": [0.8, 0.2, 0.2, 1]}}}
+{"name": "batch", "arguments": {"commands": [
+  {"op": "set_field", "entity": "pillar/shaft", "component": "Transform", "path": "scale.y", "value": 3.4},
+  {"op": "set_field", "entity": "pillar/shaft", "component": "Transform", "path": "translation.y", "value": 1.9}
+]}}
+{"name": "apply_overrides_to_prefab", "arguments": {"entity": "pillar"}}
+{"name": "get_instance", "arguments": {"entity": "pillar_4"}}
+{"name": "save_scene", "arguments": {"path": "scenes/llm_prefabs.json"}}
+```
+
+-> every shaft is now 3.4 m tall; `get_instance` on `pillar_4` still lists its
+`MaterialOverride` (an added component). The saved scene holds 8 `instances` entries, not
+16 entities. Tools always show and take **world** values (`set_field` above moved the
+shaft to world y 1.9); the prefab file stores them relative to the root. Prefabs can
+contain instances of other prefabs (a "gate" made of two pillars); a prefab cannot contain itself.
+
 ## 5. Troubleshooting
 
 Tool failures come back as `error (<kind>): <message>`; the message says what would be
@@ -421,6 +476,8 @@ valid. Nothing changed when a call fails.
 | `path_not_allowed` | scene path outside `scenes/`/`assets/` or not `.json` | e.g. `scenes/my_level.json` |
 | `id_taken` / "already exists" on `load_scene` | the file's ids are in use | `keep_ids: false`, or offline `replace: true` |
 | `not_paused` | `step` while running | `pause` first |
+| "is part of a prefab instance" | `create_prefab_from_entities` on an instance's members | pass the instance root (it nests the prefab), or `unpack_prefab` first |
+| "prefab cycle" | a prefab would contain itself | nest a different prefab |
 | `nothing_to_undo` | history empty (after `replace` loads too) | nothing to revert |
 | screenshot timeout | the game window is minimized (nothing renders) | ask the human to restore the window |
 
