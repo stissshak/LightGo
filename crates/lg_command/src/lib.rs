@@ -16,7 +16,9 @@
 //!   handles are meaningless outside the process and change on undo/reload).
 //! - [`execute`]: run one command (all-or-nothing). [`History`]: the same with
 //!   undo/redo (each mutation records its inverse command) and [`ChangeEvent`]s.
-//! - [`scene`]: JSON scene files with a version field; loading = a batch of spawns.
+//! - [`scene`]: JSON scene files with a format version and migrations; loading = a batch
+//!   of spawns.
+//! - [`prefab`]: prefab files, instances with overrides, nested prefabs, refresh on edit.
 //!   [`ScenePaths`] confines file access by tools to allowed project folders.
 //! - [`schema`]: JSON Schema of every command (tool input schemas for the MCP server).
 //! - [`catalog`]: every registered type with its schema and example values (read-only).
@@ -65,6 +67,7 @@ mod event;
 mod exec;
 mod history;
 pub mod identity;
+pub mod prefab;
 pub mod scene;
 pub mod schema;
 
@@ -73,11 +76,12 @@ mod tests;
 
 pub use command::{
     Command, CompareOp, ComponentTypeInfo, EntityFilter, EntityInfo, EntityRef, FieldCondition,
-    Outcome, ResourceInfo, Response,
+    MemberInfo, Outcome, PrefabInfo, ResourceInfo, Response,
 };
 pub use error::CommandError;
 pub use event::ChangeEvent;
 pub use exec::{execute, execute_with_events};
 pub use history::History;
 pub use identity::{EntityId, Name};
+pub use prefab::{InstanceRecord, Prefab, PrefabInstance, PrefabLibrary, PrefabMember};
 pub use scene::{MeshLibraries, Scene, SceneEntity, ScenePaths, load_scene, save_scene};

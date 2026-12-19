@@ -506,6 +506,8 @@ fn queries() {
             "Pickup",
             "Player",
             "PointLight",
+            "PrefabInstance",
+            "PrefabMember",
             "PreviousTransform",
             "SpotLight",
             "StaticMesh",
@@ -550,7 +552,7 @@ fn error_messages_guide_the_caller() {
             &mut w,
             r#"{"op": "get_field", "entity": "Crate", "component": "Transfrom"}"#
         ),
-        "unknown component type `Transfrom` (did you mean `Transform`?); registered types: BoxCollider, Camera, DirectionalLight, Enemy, GiVolume, JumpPad, MaterialOverride, MoveState, Pickup, Player, PointLight, PreviousTransform, SpotLight, StaticMesh, Teleporter, Transform, TriggerVolume"
+        "unknown component type `Transfrom` (did you mean `Transform`?); registered types: BoxCollider, Camera, DirectionalLight, Enemy, GiVolume, JumpPad, MaterialOverride, MoveState, Pickup, Player, PointLight, PrefabInstance, PrefabMember, PreviousTransform, SpotLight, StaticMesh, Teleporter, Transform, TriggerVolume"
     );
     assert_eq!(
         msg(
@@ -655,7 +657,7 @@ fn scene_round_trip_through_json() {
     let scene = save_scene(&mut w, &EntityFilter::default()).unwrap();
     let json = scene.to_json();
     assert!(json.contains("\"format\": \"lightgo.scene\""));
-    assert!(json.contains("\"version\": 1"));
+    assert!(json.contains("\"format_version\": 2"));
     assert!(!json.contains("CurrentInput"));
 
     let mut w2 = world();
@@ -718,12 +720,13 @@ fn scene_round_trip_through_json() {
 #[test]
 fn scene_version_and_format_are_checked() {
     let e = Scene::from_json(
-        r#"{"format": "lightgo.scene", "version": 2, "entities": [], "layers": []}"#,
+        r#"{"format": "lightgo.scene", "format_version": 3, "entities": [], "layers": []}"#,
     )
     .unwrap_err();
     assert_eq!(
         e.to_string(),
-        "invalid scene: unsupported version 2 (this build reads version 1)"
+        "invalid scene: unsupported format_version 3: written by a newer LightGo (this build \
+         reads versions 1 to 2)"
     );
     let e = Scene::from_json(r#"{"version": 1, "entities": []}"#).unwrap_err();
     assert!(e.to_string().contains("format is \"<missing>\""), "{e}");
