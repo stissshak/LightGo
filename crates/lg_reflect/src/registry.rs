@@ -38,6 +38,7 @@ pub struct ComponentRegistration {
     set_path: fn(&mut World, Entity, &str, Value) -> Result<Value, ReflectError>,
     remove: fn(&mut World, Entity) -> bool,
     contains: fn(&World, Entity) -> bool,
+    normalize: fn(&Value) -> Result<Value, ReflectError>,
 }
 
 // The generic functions the vtable points to. One copy of each is compiled per registered
@@ -92,6 +93,10 @@ fn contains_impl<T: Component>(world: &World, e: Entity) -> bool {
     world.contains::<T>(e)
 }
 
+fn normalize_impl<T: Reflect>(v: &Value) -> Result<Value, ReflectError> {
+    T::from_value(v).map(|t| t.to_value())
+}
+
 impl ComponentRegistration {
     fn of<T: Reflect + Component + Clone>(name: String) -> Self {
         Self {
@@ -105,6 +110,7 @@ impl ComponentRegistration {
             set_path: set_path_impl::<T>,
             remove: remove_impl::<T>,
             contains: contains_impl::<T>,
+            normalize: normalize_impl::<T>,
         }
     }
 
@@ -128,6 +134,17 @@ impl ComponentRegistration {
     #[must_use]
     pub fn schema(&self) -> &Schema {
         &self.schema
+    }
+
+    /// `value` in canonical form: built into the type (defaults filled in, shorthands like
+    /// `[x, y, z]` expanded, ranges checked) and converted back. Two values that build the
+    /// same component normalize to the same tree, so they can be compared field by field
+    /// (prefab overrides do).
+    ///
+    /// # Errors
+    /// If the value does not fit the type.
+    pub fn normalize(&self, value: &Value) -> Result<Value, ReflectError> {
+        (self.normalize)(value)
     }
 
     /// The entity's component as a value, `None` if dead or absent.

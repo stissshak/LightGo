@@ -72,6 +72,8 @@ pub mod scene;
 pub mod schema;
 
 #[cfg(test)]
+mod prefab_tests;
+#[cfg(test)]
 mod tests;
 
 pub use command::{

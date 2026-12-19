@@ -171,7 +171,7 @@ fn apply_inner(
             let spawns = prefab::with_library(world, |_, lib| {
                 records
                     .iter()
-                    .map(|r| prefab::spawn_commands(lib, r))
+                    .map(|r| prefab::spawn_commands(reg, lib, r))
                     .collect::<Result<Vec<_>, _>>()
             })?;
             commands.extend(spawns.into_iter().flatten());
@@ -941,12 +941,12 @@ fn instantiate(
         return Err(CommandError::IdTaken { id });
     }
     // Load (and validate) before allocating anything.
-    prefab::with_library(world, |_, lib| lib.flatten(&p))?;
+    prefab::with_library(world, |_, lib| lib.flatten(reg, &p))?;
     let name =
         name.unwrap_or_else(|| prefab::unique_instance_name(world, &prefab::prefab_stem(&p)));
     let id = take_id(world, id).0;
     let record = InstanceRecord::new(id, Some(name.clone()), &p, &placement);
-    let commands = prefab::with_library(world, |_, lib| prefab::spawn_commands(lib, &record))?;
+    let commands = prefab::with_library(world, |_, lib| prefab::spawn_commands(reg, lib, &record))?;
     let applied = batch(world, reg, &commands)?;
     let members = commands
         .iter()
@@ -1049,7 +1049,9 @@ fn create_prefab(
     // Validate (cycles, ids) with the document cached but not yet written.
     prefab::with_library(world, |_, lib| {
         lib.insert(&p, doc.clone())?;
-        lib.flatten(&p).map(|_| ()).inspect_err(|_| lib.forget(&p))
+        lib.flatten(reg, &p)
+            .map(|_| ())
+            .inspect_err(|_| lib.forget(&p))
     })?;
     let mut commands: Vec<Command> = picked
         .iter()
@@ -1111,8 +1113,8 @@ fn apply_to_prefab(
     let (record, old_doc, new_doc) = prefab::with_library(world, |w, lib| {
         let record = prefab::collapse(w, reg, lib, root)?;
         let old_doc = lib.get(&record.prefab)?.clone();
-        let flat = lib.flatten(&record.prefab)?;
-        let new_doc = prefab::apply_record_to_doc(lib, &old_doc, &flat, &record)?;
+        let flat = lib.flatten(reg, &record.prefab)?;
+        let new_doc = prefab::apply_record_to_doc(reg, lib, &old_doc, &flat, &record)?;
         Ok::<_, CommandError>((record, old_doc, new_doc))
     })?;
     if record.is_pristine() {
@@ -1209,7 +1211,7 @@ fn revert_override(
                 entity: EntityRef::Id(id),
             }];
             commands.extend(prefab::with_library(world, |_, lib| {
-                prefab::spawn_commands(lib, &record)
+                prefab::spawn_commands(reg, lib, &record)
             })?);
             commands
         }
@@ -1273,7 +1275,7 @@ fn revert_component(
     field: &str,
 ) -> Result<Vec<Command>, CommandError> {
     let cr = component_reg(reg, c)?;
-    let expected = prefab::with_library(world, |w, lib| prefab::prefab_value(w, lib, e, c))?;
+    let expected = prefab::with_library(world, |w, lib| prefab::prefab_value(w, reg, lib, e, c))?;
     let has = cr.contains(world, e);
     let entity = EntityRef::Id(eid);
     let component = c.to_owned();

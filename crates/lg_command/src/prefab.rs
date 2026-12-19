@@ -709,13 +709,19 @@ impl PrefabLibrary {
     ///
     /// # Errors
     /// Missing/invalid files, a root without Transform, bad ids, or a nesting cycle.
-    pub fn flatten(&mut self, p: &str) -> Result<FlatPrefab, CommandError> {
+    ///
+    /// Component values are normalized through `reg` (defaults filled in, `[x, y, z]`
+    /// shorthands expanded), so overrides can address any field and diffs compare like
+    /// with like. Components `reg` does not know are kept as written (spawning them
+    /// reports the unknown type).
+    pub fn flatten(&mut self, reg: &TypeRegistry, p: &str) -> Result<FlatPrefab, CommandError> {
         let mut stack = Vec::new();
-        self.flatten_inner(p, &mut stack)
+        self.flatten_inner(reg, p, &mut stack)
     }
 
     fn flatten_inner(
         &mut self,
+        reg: &TypeRegistry,
         p: &str,
         stack: &mut Vec<String>,
     ) -> Result<FlatPrefab, CommandError> {
@@ -735,19 +741,20 @@ impl PrefabLibrary {
             )));
         };
         let root_key = root.id;
-        let mut members: Vec<FlatMember> = doc
-            .entities
-            .iter()
-            .map(|e| FlatMember {
+        let mut members = Vec::new();
+        for e in &doc.entities {
+            members.push(FlatMember {
                 key: e.id,
                 name: e.name.clone(),
-                components: strip_bookkeeping(&e.components),
+                components: normalize_components(reg, &strip_bookkeeping(&e.components)).map_err(
+                    |err| CommandError::Scene(format!("prefab {p}, entity {}: {err}", e.id)),
+                )?,
                 origin: None,
-            })
-            .collect();
+            });
+        }
         stack.push(p.clone());
         for record in &doc.instances {
-            let inner = self.flatten_inner(&record.prefab, stack)?;
+            let inner = self.flatten_inner(reg, &record.prefab, stack)?;
             let prefix = record
                 .name
                 .clone()
@@ -802,6 +809,25 @@ fn collect_prefabs(root: &Path, dir: &Path, out: &mut BTreeSet<String>, depth: u
             }
         }
     }
+}
+
+/// Every component value in canonical form (see `ComponentRegistration::normalize`).
+///
+/// # Errors
+/// A value that does not fit its type.
+pub fn normalize_components(reg: &TypeRegistry, components: &Map) -> Result<Map, CommandError> {
+    let mut out = Map::new();
+    for (name, v) in components.iter() {
+        let v = match reg.get(name) {
+            Some(r) => r.normalize(v).map_err(|error| CommandError::InvalidValue {
+                component: name.to_owned(),
+                error,
+            })?,
+            None => v.clone(),
+        };
+        out.insert(name, v);
+    }
+    Ok(out)
 }
 
 fn strip_bookkeeping(components: &Map) -> Map {
@@ -940,10 +966,11 @@ pub fn expand_record(
 /// # Errors
 /// See [`expand_record`] and [`PrefabLibrary::flatten`].
 pub fn spawn_commands(
+    reg: &TypeRegistry,
     lib: &mut PrefabLibrary,
     record: &InstanceRecord,
 ) -> Result<Vec<Command>, CommandError> {
-    let flat = lib.flatten(&record.prefab)?;
+    let flat = lib.flatten(reg, &record.prefab)?;
     Ok(expand_record(record, &flat)?
         .into_iter()
         .map(|e| Command::Spawn {
@@ -1032,7 +1059,7 @@ pub fn collapse(
         })?
         .prefab
         .clone();
-    let flat = lib.flatten(&prefab)?;
+    let flat = lib.flatten(reg, &prefab)?;
     let root_local = flat.root_transform(&prefab)?;
     let world_xf = world.get::<Transform>(root).copied().ok_or_else(|| {
         CommandError::InvalidCommand(format!(
@@ -1117,6 +1144,7 @@ fn diff_member(
 /// `e` is not an instance member, or its prefab cannot be loaded.
 pub fn prefab_value(
     world: &World,
+    reg: &TypeRegistry,
     lib: &mut PrefabLibrary,
     e: Entity,
     component: &str,
@@ -1133,7 +1161,7 @@ pub fn prefab_value(
         .prefab
         .clone();
     let key = world.get::<PrefabMember>(e).expect("member").local;
-    let flat = lib.flatten(&prefab)?;
+    let flat = lib.flatten(reg, &prefab)?;
     let Some(m) = flat.member(key) else {
         return Ok(None);
     };
@@ -1180,6 +1208,7 @@ pub(crate) fn affected_records(
 /// Commands that rebuild the instances of `records` from the library as it is now:
 /// despawn each root (its members follow), spawn the expansion.
 pub(crate) fn rebuild_commands(
+    reg: &TypeRegistry,
     lib: &mut PrefabLibrary,
     records: &[InstanceRecord],
 ) -> Result<Vec<Command>, CommandError> {
@@ -1188,7 +1217,7 @@ pub(crate) fn rebuild_commands(
         commands.push(Command::Despawn {
             entity: EntityRef::Id(record.id),
         });
-        commands.extend(spawn_commands(lib, record)?);
+        commands.extend(spawn_commands(reg, lib, record)?);
     }
     Ok(commands)
 }
@@ -1221,7 +1250,7 @@ pub fn refresh_prefab(
             };
             let records = affected_records(world, reg, lib, &p)?;
             let old_doc = lib.docs.insert(p.clone(), new_doc.clone());
-            let result = rebuild_commands(lib, &records)
+            let result = rebuild_commands(reg, lib, &records)
                 .and_then(|commands| crate::exec::run_batch(world, reg, &commands));
             let events = match result {
                 Ok(events) => events,
@@ -1251,6 +1280,7 @@ pub fn refresh_prefab(
 /// entities get the instance's values; for members of nested prefabs the nested
 /// record's overrides are rebuilt (in the nested prefab's space).
 pub(crate) fn apply_record_to_doc(
+    reg: &TypeRegistry,
     lib: &mut PrefabLibrary,
     doc: &Prefab,
     flat: &FlatPrefab,
@@ -1284,7 +1314,7 @@ pub(crate) fn apply_record_to_doc(
         let Some(root_values) = wanted.get(&rec.id) else {
             continue; // the instance deleted the nested root: drop that nested instance
         };
-        let inner = lib.flatten(&rec.prefab)?;
+        let inner = lib.flatten(reg, &rec.prefab)?;
         let inner_root = inner.root_transform(&rec.prefab)?;
         let root_xf = root_values
             .get("Transform")
