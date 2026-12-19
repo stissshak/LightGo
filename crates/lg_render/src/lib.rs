@@ -30,6 +30,7 @@
 //! `docs/learn/03-ray-tracing-basics.md`, `docs/learn/05-scenes-and-shadows.md` and
 //! `docs/learn/08-overlay-and-hud.md`.
 
+pub mod blue_noise;
 pub mod denoise;
 mod dynamic;
 #[cfg(feature = "egui")]

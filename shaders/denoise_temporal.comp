@@ -276,7 +276,7 @@ void main() {
                 // space (neighbors share rays) but still vary from frame to frame, so a
                 // box from them is too tight, clamps a good history and lets the noise
                 // through (measured: still-camera grain doubled).
-                vec3 s = imageLoad(lit_specular, q).rgb;
+                vec3 s = (uint(pc.reflect_params.w) & 4u) != 0u && resolved ? imageLoad(filter_img[PONG], q).rgb : imageLoad(lit_specular, q).rgb;
                 mean += s;
                 mean_sq += s * s;
                 count += 1.0;
@@ -287,6 +287,8 @@ void main() {
     vec3 sigma = sqrt(max(mean_sq / count - mean * mean, vec3(0.0)));
     float k = 1.0 + 2.0 * t;  // CPU copy: `specular_clamp_sigma`
     vec3 clamped = clamp(h_specular, mean - k * sigma, mean + k * sigma);
+    uint exp_bits = uint(pc.reflect_params.w);
+    if ((exp_bits & 1u) != 0u) clamped = h_specular;
     // How much history to keep (CPU copy + tests: `specular_alpha`). A rough surface keeps
     // as much as diffuse light. A glossy one used to always keep only ~2 frames (alpha
     // 0.5), because its reflection slides over the surface when the camera moves and the

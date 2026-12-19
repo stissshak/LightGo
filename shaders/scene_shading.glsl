@@ -81,6 +81,10 @@ struct Light {
                      // radius) for directional lights
     vec4 params;     // x: cos(outer angle), y: 1 / (cos(inner) - cos(outer)), z: shadows
 };
+// Spatiotemporal blue noise for the reflection rays (blue_noise.rs): 64 x 64 texels x 32
+// frames of two 8-bit numbers, packed two texels per uint (texel 2k in the low 16 bits).
+layout(set = 0, binding = 13, std430) readonly buffer BlueNoise { uint stbn[]; };
+
 layout(set = 0, binding = 5, std430) readonly buffer Lighting {
     vec4 env_zenith;          // rgb: sky straight up; w: exposure
     vec4 env_horizon;         // rgb: sky at the horizon; w: ambient intensity
@@ -153,6 +157,10 @@ layout(push_constant) uniform PushConstants {
     // (VkAccelerationStructureInstanceKHR[]): the transform and mesh of each instance id
     // the visibility buffer names. The ray traced path gets those from the ray query.
     uvec2 instances_address;
+    // Reflection rays: how far each GGX sample is pulled toward the mirror direction
+    // (0 = the true lobe; docs/learn/19, "Round 2").
+    float reflection_bias;
+    float pad0;
 } pc;
 
 const float PI = 3.14159265358979;
@@ -250,6 +258,19 @@ vec2 shadow_base_sample(ivec2 pixel, uint light) {
     vec2 p = vec2(pixel) + vec2(float(light) * 5.588238, float(light) * 3.1415);
     vec2 u = vec2(ign(p), ign(p + vec2(47.0, 17.0)));
     return fract(u + frame * vec2(0.61803399, 0.75487767));
+}
+
+// Two numbers in [0, 1) from the spatiotemporal blue noise texture (blue_noise.rs, docs/
+// learn/19 "Round 2"): the 64 x 64 texture tiles the screen, the frame counter picks one of
+// its 32 frames. Neighboring pixels get well-spread numbers (blue in space) and so does
+// each pixel over consecutive frames (blue in time). `salt` shifts the tile for a second,
+// independent use. CPU copy + tests: blue_noise.rs `texel_index`, `sample`.
+vec2 stbn_sample(ivec2 pixel, uint salt) {
+    uvec2 q = (uvec2(pixel) + uvec2(salt * 23u, salt * 41u)) % 64u;
+    uint t = (light_info.y - g_frame_back) % 32u;
+    uint i = (t * 64u + q.y) * 64u + q.x;
+    uint bits = (stbn[i >> 1u] >> (16u * (i & 1u))) & 0xffffu;
+    return (vec2(float(bits & 0xffu), float(bits >> 8u)) + 0.5) / 256.0;
 }
 
 // Sample k of n: the base point moved along the R2 sequence (Roberts 2018, the 2D
@@ -1227,7 +1248,8 @@ void main() {
             vec3 ve = vec3(dot(v, rt), dot(v, rb), dot(v, s.n));
             // Blue-noise-like random numbers per pixel and frame (the shadow rays' IGN +
             // golden-ratio sequence, at a "light index" no light uses).
-            vec2 u = shadow_base_sample(pixel, 1031u);
+            vec2 u = pc.reflection_bias < 0.0 ? shadow_base_sample(pixel, 1031u) : stbn_sample(pixel, 0u);
+            u.x *= 1.0 - abs(pc.reflection_bias);
             vec3 h_local = sample_ggx_vndf(ve, s.roughness * s.roughness, u);
             vec3 h = rt * h_local.x + rb * h_local.y + s.n * h_local.z;
             vec3 rdir = reflect(dir, h);
