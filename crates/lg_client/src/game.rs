@@ -202,6 +202,15 @@ impl Session for Game {
         self.app.world_mut()
     }
 
+    fn reload_level(&mut self, level: &lg_game::LoadedLevel) -> anyhow::Result<()> {
+        let Some(scene) = level.scene.clone() else {
+            anyhow::bail!("glTF levels reload their meshes only (node placement is fixed)");
+        };
+        // Collision follows the level entities here (see `sync_level_collision`).
+        lg_game::reload_scene(self.app.world_mut(), scene, None)?;
+        Ok(())
+    }
+
     fn is_online(&self) -> bool {
         false
     }

@@ -63,6 +63,9 @@
 //! - `--features profile` records Tracy zones (docs/learn/22-profiling.md).
 //! - `LIGHTGO_AUTO_STRAFE=1.5` (offline) holds strafe right/left, switching direction
 //!   every 1.5 s: a scripted moving camera for screenshots of the denoiser's ghosting.
+//! - `LIGHTGO_HOT_RELOAD=1`: watch the project's files and reload the level when its
+//!   scene file or a prefab changes (players keep their state) and every mesh/texture
+//!   when a glTF or image changes (see `docs/learn/23-prefabs-and-hot-reload.md`).
 //! - `LIGHTGO_LEVEL=path/to/level.glb` loads another glTF/GLB file;
 //!   `LIGHTGO_LEVEL=scenes/foo.json` loads a scene file (e.g. saved with the MCP
 //!   `save_scene` tool) whose meshes come from the default test level. Online, the server
@@ -208,11 +211,80 @@ struct Client {
     perf: perf::ClientPerf,
     /// `vsync` or `mailbox`, as requested (benchmark reports).
     present_mode: &'static str,
+    /// The level file (hot reload loads it again).
+    level_path: PathBuf,
+    /// `LIGHTGO_HOT_RELOAD=1`: the file watcher (`lg_game::hot_reload`).
+    hot: Option<lg_game::hot_reload::HotReload>,
 }
 
 struct SmokeTest {
     duration: Duration,
     resized: bool,
+}
+
+impl Client {
+    /// Hot reload (`LIGHTGO_HOT_RELOAD=1`), once a frame before the simulation:
+    /// - the level's scene file or any prefab changed: load the level again and swap its
+    ///   entities, collision, volumes and pickups into the session (`reload_level`);
+    /// - a glTF or image changed: load every mesh and texture again and re-upload them
+    ///   (`Renderer::load_scene` waits for the GPU to be idle first, so no frame in flight
+    ///   still reads the old buffers), then re-add the player and effect meshes, which
+    ///   live in the same renderer scene.
+    fn hot_reload(&mut self, now: Instant) {
+        use lg_game::hot_reload::ChangeKind;
+        let Some(hot) = &mut self.hot else { return };
+        let changes = hot.poll(now);
+        let level_file = self.level_path.canonicalize().ok();
+        let level_changed = changes.iter().any(|c| {
+            c.kind == ChangeKind::Prefab
+                || (c.kind == ChangeKind::Scene && c.file.canonicalize().ok() == level_file)
+        });
+        let assets_changed = changes.iter().any(|c| c.kind == ChangeKind::Asset);
+        if assets_changed && let Err(e) = self.reload_meshes() {
+            log::warn!("Hot reload: meshes not reloaded: {e:#}");
+        }
+        if level_changed && let Some(session) = &mut self.session {
+            let result = lg_game::load_level(&self.level_path)
+                .and_then(|level| session.reload_level(&level));
+            match result {
+                Ok(()) => log::info!("Hot reload: {} reloaded", self.level_path.display()),
+                Err(e) => log::warn!("Hot reload of {} failed: {e:#}", self.level_path.display()),
+            }
+        }
+    }
+
+    fn reload_meshes(&mut self) -> Result<()> {
+        let Some(renderer) = &mut self.renderer else {
+            return Ok(());
+        };
+        let libraries: Vec<String> = self
+            .library
+            .libraries()
+            .iter()
+            .map(|l| l.path.clone())
+            .collect();
+        let (meshes, library) = lg_game::reload_meshes(
+            &self.level_path,
+            &libraries,
+            &lg_game::project::scene_paths(),
+        )?;
+        renderer.load_scene(&meshes)?;
+        // `load_scene` dropped every mesh, the ones added after the level too.
+        let players = PlayerMeshes::new(renderer)?;
+        if self.player_meshes.is_some() {
+            self.player_meshes = Some(players);
+        }
+        if let Some(bots) = &mut self.bots {
+            bots.set_meshes(players);
+        }
+        if self.effect_meshes.is_some() {
+            self.effect_meshes = Some(EffectMeshes::new(renderer)?);
+        }
+        self.library = library;
+        self.warned_meshes.clear();
+        log::info!("Hot reload: {} mesh(es) re-uploaded", meshes.meshes.len());
+        Ok(())
+    }
 }
 
 impl Client {
@@ -263,6 +335,8 @@ impl Client {
             input_settings: settings::Input::default(),
             perf: perf::ClientPerf::new(args.bench),
             present_mode: "vsync",
+            level_path: PathBuf::new(),
+            hot: None,
         }
     }
 }
@@ -294,6 +368,14 @@ impl App for Client {
         // entities every frame (`set_level_instances` below).
         renderer.load_scene(&level.meshes)?;
         self.library = level.library.clone();
+        self.level_path = level_path.clone();
+        // Opt-in in the game client (a player's game does not watch files).
+        if lg_game::hot_reload::enabled(false) {
+            match lg_game::hot_reload::HotReload::for_project() {
+                Ok(h) => self.hot = Some(h),
+                Err(e) => log::warn!("LIGHTGO_HOT_RELOAD: cannot watch files: {e:#}"),
+            }
+        }
         let bot_count = bots::count_from_env();
         // Offline play hosts the server's rules in-process (`NetGame::local`), so it has
         // weapons, other players (the demo bots) and effects just like online play.
@@ -418,6 +500,7 @@ impl App for Client {
         let now = Instant::now();
         let frame_time = now - self.last_frame;
         self.last_frame = now;
+        self.hot_reload(now);
 
         let (Some(session), Some(renderer)) = (&mut self.session, &mut self.renderer) else {
             return Ok(AppControl::Continue);
