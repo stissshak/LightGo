@@ -303,14 +303,14 @@ mod tests {
         assert!(d.take_ready(t0 + ms(200)).is_empty(), "still busy");
         assert_eq!(
             d.take_ready(t0 + ms(260)),
-            [b.clone()],
+            std::slice::from_ref(&b),
             "b was quiet for 200 ms"
         );
         assert!(
             d.take_ready(t0 + ms(300)).is_empty(),
             "a's last event was at 120"
         );
-        assert_eq!(d.take_ready(t0 + ms(320)), [a.clone()]);
+        assert_eq!(d.take_ready(t0 + ms(320)), std::slice::from_ref(&a));
         assert!(d.is_idle());
         assert!(d.take_ready(t0 + ms(1000)).is_empty(), "reported once");
         // A new event after the report starts a new period.
