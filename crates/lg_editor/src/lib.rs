@@ -45,6 +45,7 @@
 //!   `LIGHTGO_EDITOR_SPACE=local|world`: and that space.
 //! - `LIGHTGO_EDITOR_SETTINGS=file.json`: where the editor settings live (see `settings.rs`).
 //! - `LIGHTGO_EDITOR_PLAY=1`: enter play mode right after startup.
+//! - `LIGHTGO_EDITOR_TAB=prefabs|assets`: open that bottom tab at startup.
 //! - `LIGHTGO_EDITOR_IMPORT=assets/x/model.glb`: Assets > Import glTF that file on the
 //!   first frame (scripted tests of the run-time import).
 //! - `LIGHTGO_HOT_RELOAD=0`: do not watch files (hot reload is on by default in the
@@ -186,6 +187,12 @@ impl Editor {
                 }
                 if env("LIGHTGO_EDITOR_SPACE").is_some_and(|v| v.eq_ignore_ascii_case("local")) {
                     ui.gizmo.space = gizmo::Space::Local;
+                }
+                // `LIGHTGO_EDITOR_TAB=prefabs|assets`: start on that bottom tab.
+                match env("LIGHTGO_EDITOR_TAB").as_deref() {
+                    Some("prefabs") => ui.tab = ui::BottomTab::Prefabs,
+                    Some("assets") => ui.tab = ui::BottomTab::Assets,
+                    _ => {}
                 }
                 ui
             },
