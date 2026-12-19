@@ -25,6 +25,9 @@ log.workspace = true
 lg_profile.workspace = true
 # `status` replies listing the mesh libraries (level.rs `libraries_json`).
 serde_json.workspace = true
+# Hot reload of scenes, prefabs and assets (hot_reload.rs). Only started by apps that opt in
+# (editor by default, client with LIGHTGO_HOT_RELOAD=1, server only with that variable).
+notify.workspace = true
 
 [lints]
 workspace = true

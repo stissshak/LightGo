@@ -117,7 +117,7 @@ fn v1_scenes_migrate_to_the_current_version() {
 #[test]
 fn every_checked_in_scene_loads_migrates_and_round_trips() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(root.join("scenes"))
+    let files: Vec<PathBuf> = std::fs::read_dir(root.join("scenes"))
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "json"))

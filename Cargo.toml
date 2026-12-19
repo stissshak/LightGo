@@ -70,6 +70,10 @@ mikktspace = { version = "0.3", default-features = false, features = ["glam"] }
 # insertion order instead of sorting keys, so schemas and replies list fields in declaration
 # order (`translation, rotation, scale`; `x, y, z`), which humans and LLMs read far better.
 serde_json = { version = "1", features = ["preserve_order"] }
+# File watching for hot reload (lg_game::hot_reload): inotify on Linux, ReadDirectoryChangesW
+# on Windows, FSEvents on macOS, behind one API. `default-features = false` drops the
+# crossbeam channel feature; we use std channels.
+notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
 # Serialization framework (lg_reflect `Value`, lg_command commands and scene files).
 serde = { version = "1", features = ["derive"] }
 # Proc-macro toolkit for `#[derive(Reflect)]` (crates/lg_reflect_derive).

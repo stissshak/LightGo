@@ -52,6 +52,7 @@ pub mod client;
 pub mod client_combat;
 pub mod combat;
 pub mod gameplay;
+pub mod hot_reload;
 pub mod hud;
 pub mod lagcomp;
 pub mod level;
