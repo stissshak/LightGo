@@ -36,8 +36,10 @@ launcher (online), F3 to toggle the FPS / network line. Graphics: F4 cycles the 
 presets (Competitive: SMAA native; Balanced: TAA native; Performance: TAA upscaling from
 67% + sharpening), F5 the anti-aliasing (Off / FXAA / SMAA / TAA), F6 the render scale;
 the choice is saved in `client_settings.json` in your config folder
-(`docs/learn/15-anti-aliasing-and-upscaling.md`). Escape opens the pause menu (Resume / Settings / Quit; keyboard: arrows or WASD, Enter,
-Escape to go back). Settings change graphics, volumes, sensitivity and FOV live and are saved.
+(`docs/learn/15-anti-aliasing-and-upscaling.md`). Escape opens the pause menu (Resume / Settings / Quit) and frees the mouse cursor: hover
+a row and click it, click `<` / `>` or drag a slider to change a value, or scroll over it;
+the keyboard works too (arrows or WASD, Enter, Escape to go back). Settings change
+graphics, volumes, sensitivity, FOV and the perf overlay live and are saved.
 
 Simulate a bad network on one machine (on the client, the server, or both):
 
