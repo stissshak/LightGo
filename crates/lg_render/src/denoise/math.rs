@@ -249,22 +249,56 @@ pub fn history_alpha(length: f32, temporal_alpha: f32) -> f32 {
 /// Blend factor of the *specular* history (`denoise_temporal.comp`).
 ///
 /// A glossy reflection slides over its surface when the camera moves sideways, so its
-/// history goes stale quickly: it keeps only a short history (alpha
+/// history goes stale: it then keeps only a short history (alpha
 /// [`SPECULAR_GLOSSY_ALPHA`], ~2 frames). But a short history also throws away most of
 /// the averaging, and between roughness ~0.15 and ~0.5 one reflection ray per pixel is
-/// very noisy (`docs/learn/19`, section 3): with ~2 frames that noise stays on screen.
-/// The staleness comes only from *parallax* (`reflection_parallax`, pixels per frame the
-/// reflection slid relative to the surface), so the glossy rule is applied in proportion
-/// to it: a still camera (or one that only turns) keeps the long history on every
-/// surface, a camera sliding by [`SPECULAR_PARALLAX_PX`] or more gets the old glossy
-/// rule. Rough surfaces always behave like diffuse. Never below the diffuse rule.
+/// very noisy (`docs/learn/19`, section 3). Staleness comes only from *parallax*
+/// (`reflection_parallax`, pixels per frame the reflection slid relative to the
+/// surface), and only matters when the slide is a good part of the reflection's own blur
+/// width: `threshold_px` ([`specular_parallax_threshold`]). A still camera (or one that
+/// only turns) keeps the long history on every surface; a blurry reflection keeps it
+/// while strafing; a mirror sliding by the threshold or more gets the glossy rule. Rough
+/// surfaces always behave like diffuse. Never below the diffuse rule.
 #[must_use]
-pub fn specular_alpha(roughness: f32, parallax_px: f32, length: f32, temporal_alpha: f32) -> f32 {
+pub fn specular_alpha(
+    roughness: f32,
+    parallax_px: f32,
+    threshold_px: f32,
+    length: f32,
+    temporal_alpha: f32,
+) -> f32 {
     let t = smoothstep(0.15, 0.5, roughness);
-    let glossy = (1.0 - t) * (parallax_px / SPECULAR_PARALLAX_PX).clamp(0.0, 1.0);
+    let glossy = (1.0 - t) * (parallax_px / threshold_px.max(1e-6)).clamp(0.0, 1.0);
     let alpha = temporal_alpha + (SPECULAR_GLOSSY_ALPHA - temporal_alpha) * glossy;
     history_alpha(length, alpha.max(temporal_alpha))
 }
+
+/// How far (pixels per frame) a reflection may slide before its history counts as
+/// fully stale ([`specular_alpha`]): half of its blur width on screen
+/// ([`reflection_blur_px`]), at least [`SPECULAR_PARALLAX_PX`]. The first version used
+/// the fixed 2 px for every surface; the pillars (roughness 0.25, reflections blurred over
+/// ~60 px) then lost their history to every strafe and showed the one-ray grain exactly
+/// while moving (docs/learn/19, "Noise while moving").
+#[must_use]
+pub fn specular_parallax_threshold(
+    roughness: f32,
+    surface_distance: f32,
+    hit_distance: f32,
+    curvature: f32,
+    pixel_angle: f32,
+) -> f32 {
+    let hit = if hit_distance > 0.0 {
+        hit_distance
+    } else {
+        SPECULAR_FAR_HIT
+    };
+    let blur = reflection_blur_px(roughness, surface_distance, hit, curvature, pixel_angle);
+    SPECULAR_PARALLAX_PX.max(SPECULAR_PARALLAX_BLUR * blur)
+}
+
+/// Fraction of a reflection's blur width it may slide per frame and stay "fresh"
+/// ([`specular_parallax_threshold`]).
+pub const SPECULAR_PARALLAX_BLUR: f32 = 0.5;
 
 /// Specular history blend factor for mirror-like surfaces (roughness <= 0.15) while the
 /// reflection slides over them.
@@ -333,30 +367,203 @@ pub fn specular_virtual_weight(roughness: f32) -> f32 {
     1.0 - smoothstep(0.1, 0.6, roughness)
 }
 
-/// Spatial specular filter (composite pass): tap radius in pixels for `roughness`.
-/// 0 for mirror-smooth surfaces (a sharp reflection must stay sharp: blurring it is
-/// exactly the error we want to avoid), up to 2 (a 5x5 footprint) for rough ones, whose
-/// reflection is blurry anyway, so a blur hides noise without visible loss. The 5x5
-/// starts at 0.2 (was 0.3): the 0.2-0.3 band (the test level's metal pillars, 0.25) is
-/// already in the noisy mid-roughness range, and a 3x3 left visible grain there.
+// ---- Reflections: blur width, ray reuse, spatial filter (docs/learn/19) ----------------
+
+/// Angular width (radians) of the cone around the mirror direction that holds ~75% of a
+/// GGX lobe's energy (`specular_lobe_angle` in `denoise_common.glsl`). GGX half vectors
+/// satisfy `P(tan² θh < x) = x / (α² + x)`, so 75% lie within `tan θh = √3 α`; the
+/// reflected direction turns twice as far as the half vector.
 #[must_use]
-pub fn specular_filter_radius(roughness: f32) -> i32 {
-    if roughness < 0.08 {
-        0
-    } else if roughness < 0.2 {
-        1
-    } else {
-        2
+pub fn specular_lobe_angle(roughness: f32) -> f32 {
+    let alpha = roughness * roughness;
+    2.0 * (3f32.sqrt() * alpha).atan()
+}
+
+/// How wide (render pixels) a reflection is blurred on screen (`reflection_blur_px` in
+/// `denoise_common.glsl`): the lobe spreads the reflected point (its virtual image,
+/// `hit_distance` behind the mirror) over `angle * hit_distance`, which the camera sees
+/// from `surface_distance + hit_distance` away. Contact reflections are sharp, far ones
+/// blurry, as in NVIDIA's ReBLUR. `pixel_angle`: radians one render pixel spans.
+///
+/// That is the flat-mirror width. On a curved surface (`curvature`: radians the normal
+/// turns per pixel, `surface_curvature` in the shader) the reflected direction turns
+/// `2 * curvature` per pixel, so the lobe covers only `angle / (2 * curvature)` pixels:
+/// the smaller width wins (pbr_demo's spheres were over-blurred without it).
+#[must_use]
+pub fn reflection_blur_px(
+    roughness: f32,
+    surface_distance: f32,
+    hit_distance: f32,
+    curvature: f32,
+    pixel_angle: f32,
+) -> f32 {
+    let angle = specular_lobe_angle(roughness);
+    let f = hit_distance / (surface_distance + hit_distance).max(1e-4);
+    let flat = angle * f / pixel_angle.max(1e-6);
+    flat.min(angle / (2.0 * curvature).max(1e-6))
+}
+
+/// Reflection resolve (`denoise_reflect.comp`): the tap radius is this fraction of the
+/// reflection's blur width...
+pub const REUSE_BLUR_FRACTION: f32 = 0.5;
+/// ...at most this many render pixels...
+pub const REUSE_MAX_RADIUS: f32 = 16.0;
+/// ...with the hit distance counted as at least this fraction of the virtual depth (one
+/// ray's hit distance is noisy; a contact hit must not switch reuse off for its pixel).
+pub const REUSE_MIN_HIT_FRACTION: f32 = 0.25;
+/// Largest weight a borrowed sample can get (a direction in the tail of the neighbor's
+/// lobe but the center of ours has a tiny pdf: without a cap it would be a firefly).
+pub const REUSE_MAX_WEIGHT: f32 = 4.0;
+
+/// Tap radius (render pixels) of the reflection resolve; below 1 nothing is reused.
+/// Half the reflection's blur width (with the minimum hit fraction), curvature-limited
+/// like [`reflection_blur_px`].
+#[must_use]
+pub fn reuse_radius(
+    roughness: f32,
+    surface_distance: f32,
+    hit_distance: f32,
+    curvature: f32,
+    pixel_angle: f32,
+) -> f32 {
+    let lobe = specular_lobe_angle(roughness);
+    let f =
+        (hit_distance / (surface_distance + hit_distance).max(1e-4)).max(REUSE_MIN_HIT_FRACTION);
+    let blur = (lobe * f / pixel_angle.max(1e-6)).min(lobe / (2.0 * curvature).max(1e-6));
+    (REUSE_BLUR_FRACTION * blur).min(REUSE_MAX_RADIUS)
+}
+
+/// Density (per steradian) with which the shading pass picked the reflected direction
+/// `l` for the view `v` (VNDF sampling of `h`, then reflection about it):
+/// `D_v(h) / (4 v·h) = G1(v) D(h) / (4 n·v)`. Unit vectors, world space.
+#[must_use]
+pub fn reflection_pdf(n: Vec3, v: Vec3, l: Vec3, alpha: f32) -> f32 {
+    let n_dot_v = n.dot(v).max(1e-4);
+    let h = (v + l).normalize();
+    crate::pbr::ggx_g1(n_dot_v, alpha) * crate::pbr::ggx_d(n.dot(h).max(0.0), alpha)
+        / (4.0 * n_dot_v)
+}
+
+/// The GGX specular BRDF times `n·l`, without Fresnel (it cancels in the ratio
+/// estimator): `D(h) V(v, l) n·l` with the height-correlated Smith `V`.
+#[must_use]
+pub fn reflection_brdf_cos(n: Vec3, v: Vec3, l: Vec3, alpha: f32) -> f32 {
+    let n_dot_l = n.dot(l);
+    if n_dot_l <= 0.0 {
+        return 0.0;
     }
+    let n_dot_v = n.dot(v).max(1e-4);
+    let h = (v + l).normalize();
+    crate::pbr::ggx_d(n.dot(h).max(0.0), alpha)
+        * crate::pbr::smith_v_height_correlated(n_dot_v, n_dot_l, alpha)
+        * n_dot_l
+}
+
+/// Weight of a reflection sample in the ratio estimator (`denoise_reflect.comp`): how
+/// likely *our* BRDF (`n`, `v`, `alpha`) is to send light along `l` (toward the sample's
+/// hit point), divided by the density with which the sample's own pixel picked it
+/// (`pdf`, [`reflection_pdf`] at that pixel), capped at [`REUSE_MAX_WEIGHT`].
+#[must_use]
+pub fn reuse_weight(n: Vec3, v: Vec3, alpha: f32, l: Vec3, pdf: f32) -> f32 {
+    if pdf <= 0.0 {
+        return 0.0;
+    }
+    (reflection_brdf_cos(n, v, l, alpha) / pdf).min(REUSE_MAX_WEIGHT)
+}
+
+/// The ratio estimator: `Σ w_i L_i / Σ w_i` (Heitz et al. 2018). Normalizing by the
+/// weights, not the count, makes unknown scale factors cancel and keeps the estimate
+/// inside the range of the samples (no fireflies from a lucky weight).
+#[must_use]
+pub fn ratio_estimate(samples: &[(f32, Vec3)]) -> Vec3 {
+    let (sum, w) = samples
+        .iter()
+        .fold((Vec3::ZERO, 0.0), |(s, w), &(wi, li)| (s + wi * li, w + wi));
+    if w > 0.0 { sum / w } else { Vec3::ZERO }
+}
+
+/// The weighted average of hit distances `(w, t)` seen from a surface `surface_distance`
+/// from the camera, averaged as the fraction `t / (d + t)` of the virtual image's depth
+/// (what parallax and blur depend on), so one sky hit (1000 m) cannot swamp a wall 5 m
+/// away the way a plain average of `t` would.
+#[must_use]
+pub fn average_hit_distance(surface_distance: f32, hits: &[(f32, f32)]) -> f32 {
+    let d = surface_distance;
+    let (f, w) = hits.iter().fold((0.0, 0.0), |(f, w), &(wi, t)| {
+        (f + wi * t / (d + t), w + wi)
+    });
+    let f = (f / w.max(1e-12)).min(0.999);
+    (f * d / (1.0 - f)).max(1e-3)
+}
+
+/// Spatial specular filter (composite pass): the fraction of the reflection's blur
+/// width used as radius with a long history...
+pub const FILTER_BLUR_FRACTION_LONG: f32 = 0.15;
+/// ...and with a history of one frame (linear in between)...
+pub const FILTER_BLUR_FRACTION_SHORT: f32 = 0.35;
+/// ...the history length (frames) from which it counts as long...
+pub const FILTER_SHORT_HISTORY: f32 = 8.0;
+/// ...and the largest radius (render pixels; the filter takes [`FILTER_TAPS`] taps).
+pub const FILTER_MAX_RADIUS: f32 = 8.0;
+/// Taps of the spatial specular filter (Vogel disk, rotated per pixel) besides the center.
+pub const FILTER_TAPS: u32 = 12;
+/// Up to this radius the filter takes every pixel of the square (at most 5x5) instead
+/// of the sparse disk: a few sparse taps print a dither pattern on small highlights.
+pub const FILTER_DENSE_RADIUS: f32 = 2.9;
+
+/// Smallest filter radius by roughness: the first version's fixed kernel (none below
+/// 0.08, 3x3 below 0.2, 5x5 above). The blur width is ~0 on small curved objects and for
+/// contact reflections, but one ray per pixel is still grainy there.
+#[must_use]
+pub fn specular_filter_floor(roughness: f32) -> f32 {
+    if roughness < 0.08 {
+        0.0
+    } else if roughness < 0.2 {
+        1.5
+    } else {
+        2.83
+    }
+}
+
+/// Radius (render pixels) of the spatial specular filter: a fraction of the reflection's
+/// blur width ([`reflection_blur_px`]), wider while the specular history is short
+/// (`history_frames`, the frames it averages). A mirror or a contact reflection gets
+/// ~0 (stays sharp); a mid-rough metal reflecting the far wall gets up to
+/// [`FILTER_MAX_RADIUS`]. The roughness-only 0/3x3/5x5 rule of the first version, too
+/// narrow for the pillars (their reflection is ~60 px wide), stays as the floor
+/// ([`specular_filter_floor`]).
+#[must_use]
+pub fn specular_filter_radius(
+    roughness: f32,
+    surface_distance: f32,
+    hit_distance: f32,
+    curvature: f32,
+    history_frames: f32,
+    pixel_angle: f32,
+) -> f32 {
+    let short =
+        ((FILTER_SHORT_HISTORY - history_frames) / (FILTER_SHORT_HISTORY - 1.0)).clamp(0.0, 1.0);
+    let fraction = FILTER_BLUR_FRACTION_LONG
+        + (FILTER_BLUR_FRACTION_SHORT - FILTER_BLUR_FRACTION_LONG) * short;
+    let blur = reflection_blur_px(
+        roughness,
+        surface_distance,
+        hit_distance,
+        curvature,
+        pixel_angle,
+    );
+    (fraction * blur).clamp(specular_filter_floor(roughness), FILTER_MAX_RADIUS)
 }
 
 /// Edge-stopping weight of one spatial specular tap: same surface (normal, depth within
 /// the local slope) and similar roughness (a rough tap blurs a glossy pixel's sharp
-/// reflection). Gaussian falloff with distance. The center tap has weight 1.
+/// reflection). Gaussian falloff with distance, `exp(-d² / (radius² / 2))`. The center
+/// tap has weight 1.
 #[must_use]
 #[allow(clippy::too_many_arguments)] // mirrors the GLSL helper one-to-one
 pub fn specular_filter_weight(
     offset: [i32; 2],
+    radius: f32,
     n_p: Vec3,
     n_q: Vec3,
     z_p: f32,
@@ -369,7 +576,7 @@ pub fn specular_filter_weight(
         return 0.0;
     }
     let d2 = (offset[0] * offset[0] + offset[1] * offset[1]) as f32;
-    let spatial = (-d2 / 4.0).exp();
+    let spatial = (-d2 / (0.5 * radius * radius).max(1e-6)).exp();
     let normal = normal_weight(n_p, n_q, PHI_NORMAL);
     let offset_px = d2.sqrt();
     let depth = (-depth_exponent(z_p, z_q, slope, offset_px, PHI_DEPTH)).exp();
@@ -767,11 +974,15 @@ mod tests {
         assert_eq!(history_alpha(30.0, 0.1), 0.1); // settled
         // Specular, camera sliding: mirrors keep little history, rough surfaces as much
         // as diffuse.
-        let fast = 2.0 * SPECULAR_PARALLAX_PX;
-        assert_eq!(specular_alpha(0.05, fast, 30.0, 0.1), SPECULAR_GLOSSY_ALPHA);
-        assert_eq!(specular_alpha(0.9, fast, 30.0, 0.1), 0.1);
-        assert!(specular_alpha(0.3, fast, 30.0, 0.1) > 0.1);
-        assert_eq!(specular_alpha(0.9, fast, 2.0, 0.1), 0.5);
+        let px = SPECULAR_PARALLAX_PX;
+        let fast = 2.0 * px;
+        assert_eq!(
+            specular_alpha(0.05, fast, px, 30.0, 0.1),
+            SPECULAR_GLOSSY_ALPHA
+        );
+        assert_eq!(specular_alpha(0.9, fast, px, 30.0, 0.1), 0.1);
+        assert!(specular_alpha(0.3, fast, px, 30.0, 0.1) > 0.1);
+        assert_eq!(specular_alpha(0.9, fast, px, 2.0, 0.1), 0.5);
         assert!(specular_clamp_sigma(0.0) < specular_clamp_sigma(1.0));
     }
 
@@ -968,17 +1179,20 @@ mod tests {
         // diffuse light does, whatever the roughness (the 1-spp reflection noise needs it).
         for roughness in [0.0, 0.1, 0.25, 0.4, 0.9] {
             assert_eq!(
-                specular_alpha(roughness, 0.0, 30.0, 0.1),
+                specular_alpha(roughness, 0.0, SPECULAR_PARALLAX_PX, 30.0, 0.1),
                 0.1,
                 "{roughness}"
             );
         }
         // The short glossy history returns gradually with the parallax...
-        let a = |px| specular_alpha(0.25, px, 30.0, 0.1);
+        let a = |px| specular_alpha(0.25, px, SPECULAR_PARALLAX_PX, 30.0, 0.1);
         assert!(a(0.5) > a(0.0) && a(1.0) > a(0.5) && a(2.0) > a(1.0));
         assert_eq!(a(SPECULAR_PARALLAX_PX), a(10.0 * SPECULAR_PARALLAX_PX));
         // ...and a fresh history is still the plain average of the frames so far.
-        assert_eq!(specular_alpha(0.25, 0.0, 2.0, 0.1), 0.5);
+        assert_eq!(
+            specular_alpha(0.25, 0.0, SPECULAR_PARALLAX_PX, 2.0, 0.1),
+            0.5
+        );
     }
 
     #[test]
@@ -1022,15 +1236,186 @@ mod tests {
         assert!(specular_virtual_weight(0.3) > specular_virtual_weight(0.4));
     }
 
+    /// 1080p at 80 degrees vertical FOV: radians per pixel.
+    const PIXEL_ANGLE: f32 = 1.396 / 1080.0;
+
+    #[test]
+    fn reflection_blur_follows_roughness_and_hit_distance() {
+        // Mirrors: sub-pixel. The pillars (0.25) reflecting the far wall: tens of pixels.
+        assert!(reflection_blur_px(0.03, 3.5, 10.0, 0.0, PIXEL_ANGLE) < 2.0);
+        let pillar = reflection_blur_px(0.25, 3.5, 10.0, 0.0, PIXEL_ANGLE);
+        assert!((40.0..200.0).contains(&pillar), "{pillar}");
+        // Contact (short hit) is sharp, the sky blurriest; rougher is blurrier.
+        assert!(reflection_blur_px(0.25, 3.5, 0.02, 0.0, PIXEL_ANGLE) < 1.0);
+        assert!(reflection_blur_px(0.25, 3.5, 1000.0, 0.0, PIXEL_ANGLE) > pillar);
+        assert!(reflection_blur_px(0.4, 3.5, 10.0, 0.0, PIXEL_ANGLE) > pillar);
+        // Curvature limits it: a sphere ~30 px in radius (normal turns 1/30 rad per
+        // pixel) shows the far wall's reflection only lobe / (2/30) ~ 3 px wide.
+        let sphere = reflection_blur_px(0.25, 3.5, 10.0, 1.0 / 30.0, PIXEL_ANGLE);
+        assert!((2.0..5.0).contains(&sphere), "{sphere}");
+        assert!(reuse_radius(0.25, 3.5, 10.0, 1.0 / 30.0, PIXEL_ANGLE) < 3.0);
+        // The lobe angle: ~0.22 rad at 0.25, monotonic.
+        assert!(close(specular_lobe_angle(0.25), 0.215, 0.005));
+        assert!(specular_lobe_angle(0.1) < specular_lobe_angle(0.2));
+    }
+
+    #[test]
+    fn parallax_threshold_keeps_blurry_reflections_history() {
+        // A mirror goes stale after 2 px of sliding, the pillar only after tens.
+        assert_eq!(
+            specular_parallax_threshold(0.02, 3.5, 10.0, 0.0, PIXEL_ANGLE),
+            SPECULAR_PARALLAX_PX
+        );
+        let pillar = specular_parallax_threshold(0.25, 3.5, 10.0, 0.0, PIXEL_ANGLE);
+        assert!(pillar > 10.0, "{pillar}");
+        // Strafing at 5 m/s past the pillar slides its reflection ~5 px per frame: the
+        // pillar keeps most of its history, a mirror gets the short one.
+        let pillar_alpha = specular_alpha(0.25, 5.0, pillar, 30.0, 0.1);
+        assert!(pillar_alpha < 0.25, "{pillar_alpha}");
+        assert_eq!(
+            specular_alpha(0.02, 5.0, SPECULAR_PARALLAX_PX, 30.0, 0.1),
+            SPECULAR_GLOSSY_ALPHA
+        );
+    }
+
+    #[test]
+    fn ratio_estimator_weights() {
+        let n = Vec3::Y;
+        let v = Vec3::new(0.3, 0.8, 0.0).normalize();
+        let alpha = 0.25f32 * 0.25;
+        let mirror = (-v).reflect(n);
+        // Own sample: f cos / pdf = G2 / G1, a little below 1.
+        let pdf = reflection_pdf(n, v, mirror, alpha);
+        let w_self = reuse_weight(n, v, alpha, mirror, pdf);
+        assert!(w_self > 0.7 && w_self <= 1.0 + 1e-4, "{w_self}");
+        // A neighbor on the same plane, same view, same ray: the same weight.
+        assert!(close(reuse_weight(n, v, alpha, mirror, pdf), w_self, 1e-6));
+        // A direction far outside our lobe: (almost) no weight, however it was sampled.
+        let off = Vec3::new(0.6, 0.8, 0.0).normalize();
+        assert!(reuse_weight(n, v, alpha, off, pdf) < 1e-3);
+        // Below our surface: zero. No pdf: zero.
+        assert_eq!(reuse_weight(n, v, alpha, -Vec3::Y, pdf), 0.0);
+        assert_eq!(reuse_weight(n, v, alpha, mirror, 0.0), 0.0);
+        // Capped: a direction the neighbor almost never picks.
+        assert!(reuse_weight(n, v, alpha, mirror, 1e-9) <= REUSE_MAX_WEIGHT);
+        // The estimate stays inside the samples' range and is exact for constant light.
+        let l = Vec3::splat(2.0);
+        assert_eq!(ratio_estimate(&[(0.3, l), (3.0, l), (1.0, l)]), l);
+        let mixed = ratio_estimate(&[(1.0, Vec3::ZERO), (3.0, Vec3::ONE)]);
+        assert!(close(mixed.x, 0.75, 1e-6));
+        assert_eq!(ratio_estimate(&[]), Vec3::ZERO);
+    }
+
+    #[test]
+    fn ratio_estimator_resolves_our_lobe_from_a_neighbors_rays() {
+        // Rays sampled from a *neighbor's* lobe (tilted normal, other view direction),
+        // re-weighted with our BRDF, must estimate *our* lobe average of the incoming
+        // light, like rays sampled from our own lobe do (up to the capped weights).
+        let alpha = 0.3f32 * 0.3;
+        let n = Vec3::Y;
+        let v = Vec3::new(0.4, 0.9, 0.1).normalize();
+        let n_q = Vec3::new(0.08, 1.0, 0.0).normalize();
+        let v_q = Vec3::new(0.35, 0.9, 0.15).normalize();
+        // A light field that varies across the lobe: brighter toward +x.
+        let light = |l: Vec3| Vec3::splat(1.0 + 2.0 * l.x.max(0.0));
+        let frame = |n: Vec3| {
+            let t = n.cross(Vec3::Z).normalize();
+            (t, n.cross(t))
+        };
+        // Low-discrepancy sample points (R2 sequence).
+        let u = |i: u32| {
+            Vec2::new(
+                (0.5 + i as f32 * 0.754_877_7).fract(),
+                (0.5 + i as f32 * 0.569_840_3).fract(),
+            )
+        };
+        let draw = |n: Vec3, v: Vec3, i: u32| {
+            let (t, b) = frame(n);
+            let ve = Vec3::new(v.dot(t), v.dot(b), v.dot(n));
+            let h = crate::pbr::sample_ggx_vndf(ve, alpha, u(i));
+            let h = t * h.x + b * h.y + n * h.z;
+            (-v).reflect(h)
+        };
+        let count = 20_000;
+        // Reference: our own lobe, own pdf.
+        let own: Vec<(f32, Vec3)> = (0..count)
+            .map(|i| draw(n, v, i))
+            .map(|l| {
+                (
+                    reuse_weight(n, v, alpha, l, reflection_pdf(n, v, l, alpha)),
+                    light(l),
+                )
+            })
+            .collect();
+        // Borrowed: the neighbor's lobe, its pdf, our BRDF.
+        let borrowed: Vec<(f32, Vec3)> = (0..count)
+            .map(|i| draw(n_q, v_q, i))
+            .map(|l| {
+                let pdf = reflection_pdf(n_q, v_q, l, alpha);
+                (reuse_weight(n, v, alpha, l, pdf), light(l))
+            })
+            .collect();
+        let a = ratio_estimate(&own).x;
+        let b = ratio_estimate(&borrowed).x;
+        assert!(close(a, b, 0.03 * a), "own lobe {a} vs borrowed {b}");
+        // Without the re-weighting (plain average of the neighbor's rays) it is off.
+        let plain = borrowed.iter().map(|s| s.1.x).sum::<f32>() / count as f32;
+        assert!(
+            (plain - a).abs() > (b - a).abs(),
+            "plain {plain}, ratio {b}, own {a}"
+        );
+    }
+
+    #[test]
+    fn hit_distance_average_is_not_swamped_by_the_sky() {
+        // A wall 5 m behind the mirror and the sky: the plain average would say ~500 m.
+        let t = average_hit_distance(3.0, &[(1.0, 5.0), (1.0, 1000.0)]);
+        assert!(t > 5.0 && t < 50.0, "{t}");
+        assert!(close(average_hit_distance(3.0, &[(2.0, 4.0)]), 4.0, 1e-3));
+    }
+
+    #[test]
+    fn reuse_radius_follows_the_blur() {
+        assert!(reuse_radius(0.03, 3.5, 10.0, 0.0, PIXEL_ANGLE) < 1.0); // mirror: no reuse
+        let pillar = reuse_radius(0.25, 3.5, 10.0, 0.0, PIXEL_ANGLE);
+        assert!(pillar > 8.0 && pillar <= REUSE_MAX_RADIUS, "{pillar}");
+        // A contact hit still reuses (minimum hit fraction), capped for very rough ones.
+        assert!(reuse_radius(0.25, 3.5, 0.01, 0.0, PIXEL_ANGLE) > 4.0);
+        assert_eq!(
+            reuse_radius(0.6, 3.5, 1000.0, 0.0, PIXEL_ANGLE),
+            REUSE_MAX_RADIUS
+        );
+    }
+
+    #[test]
+    fn specular_filter_radius_follows_blur_and_history() {
+        // Mirrors stay sharp; a contact reflection on a rough-ish surface gets only the
+        // floor (the old fixed 5x5).
+        assert!(specular_filter_radius(0.03, 3.5, 10.0, 0.0, 10.0, PIXEL_ANGLE) < 1.0);
+        assert_eq!(
+            specular_filter_radius(0.25, 3.5, 0.05, 0.0, 10.0, PIXEL_ANGLE),
+            specular_filter_floor(0.25)
+        );
+        // A small sphere (normal turns 0.03 rad per pixel) reflecting the far wall: its
+        // reflection is a few pixels wide, not the flat mirror's ~100, so the filter
+        // stays at the floor instead of blurring it flat.
+        assert_eq!(
+            specular_filter_radius(0.25, 3.5, 10.0, 0.03, 10.0, PIXEL_ANGLE),
+            specular_filter_floor(0.25)
+        );
+        // The pillar: wide, wider (up to the cap) while the history is short.
+        let long = specular_filter_radius(0.25, 3.5, 0.5, 0.0, 10.0, PIXEL_ANGLE);
+        let short = specular_filter_radius(0.25, 3.5, 0.5, 0.0, 1.0, PIXEL_ANGLE);
+        assert!(long >= 2.0 && short > long, "{long} {short}");
+        assert!(
+            specular_filter_radius(0.5, 3.5, 1000.0, 0.0, 1.0, PIXEL_ANGLE) <= FILTER_MAX_RADIUS
+        );
+    }
+
     #[test]
     fn specular_filter_weights_are_sane() {
         let n = Vec3::Y;
-        // Mirrors are never filtered; rough surfaces get the widest kernel.
-        assert_eq!(specular_filter_radius(0.0), 0);
-        assert_eq!(specular_filter_radius(0.15), 1);
-        assert_eq!(specular_filter_radius(0.25), 2); // the pillars
-        assert_eq!(specular_filter_radius(0.7), 2);
-        let w = |o, n_q, z_q, r_q| specular_filter_weight(o, n, n_q, 5.0, z_q, 0.01, 0.5, r_q);
+        let w = |o, n_q, z_q, r_q| specular_filter_weight(o, 4.0, n, n_q, 5.0, z_q, 0.01, 0.5, r_q);
         // The center has weight 1; weights fall off with distance.
         assert!(close(w([0, 0], n, 5.0, 0.5), 1.0, 1e-6));
         assert!(w([1, 0], n, 5.0, 0.5) > w([2, 0], n, 5.0, 0.5));

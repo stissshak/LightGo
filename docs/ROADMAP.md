@@ -73,11 +73,12 @@ hybrid raster visibility buffer, RT reflections with reflection denoising.
 Next:
 - **GI (diffuse bounce)**, ideally with a radiance cache that rough reflections can reuse.
 - **Reflections, quality** (from how other engines do it; see "Reflections research" below):
-  1. Neighbour ray reuse with a ratio estimator (Frostbite SSSR / SEED): trace once per
-     pixel (or at half res), resolve each pixel from several neighbours' hits weighted by
-     BRDF/PDF. Biggest win for mid-roughness noise, also while moving.
-  2. Hit-distance-driven spatial filter (NVIDIA NRD ReBLUR): blur radius grows with hit
-     distance and roughness, specular filtered in a view-facing plane.
+  1. Done (M7e): neighbour ray reuse with a ratio estimator (Frostbite SSSR / SEED),
+     `denoise_reflect.comp`, `reflection_reuse` setting. Still one ray per pixel at
+     full res; half-res tracing is left for later (docs/learn/19, "Noise while moving").
+  2. Done (M7e): hit-distance-driven spatial filter (ReBLUR-style blur width, limited
+     by curvature) and history length sized by the same width. Not done: filtering in a
+     view-facing plane (taps are screen-space).
   3. Rough reflections from the GI radiance cache (Lumen) instead of one ray per pixel.
   4. Local reflection probes as the fallback indoors instead of the sky.
   5. DLSS Ray Reconstruction as an optional plugin (replaces our denoisers on NVIDIA).
@@ -161,4 +162,6 @@ most need the profiler first.
 - Frostbite / SEED: half-res stochastic rays, neighbour ray reuse with a BRDF/PDF ratio
   estimator to reconstruct full res, then temporal filtering.
 - What LightGo already has: VNDF GGX rays, hit shading, hit distance, virtual-motion
-  reprojection, roughness-aware spatial filter, parallax-driven history length.
+  reprojection, neighbour ray reuse with a ratio estimator, a spatial filter and a
+  parallax threshold sized by the reflection's blur width (hit distance, roughness,
+  curvature), DDGI as the rough fallback (blended over 0.1 roughness below the cutoff).

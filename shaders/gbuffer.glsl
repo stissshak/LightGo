@@ -52,6 +52,15 @@ layout(set = DENOISE_SET, binding = 10, rgba16f) uniform image2D final_output;
 // the raster pass as a color attachment, read by hybrid_shade.comp. x: instance id + 1
 // (0 = nothing drawn: sky), y: triangle index in its mesh. Unused by the RT path.
 layout(set = DENOISE_SET, binding = 11, rg32ui) uniform uimage2D gb_visibility;
+// The reflection ray of each pixel, kept apart so neighbors can *reuse* it (the
+// reflection resolve pass, denoise_reflect.comp, docs/learn/19 "Noise while moving"):
+// refl_sample.rgb = the radiance the ray brought back (firefly-clamped, before any
+// weight); refl_weight.rgb = the weight it got in lit_specular (split-sum env BRDF *
+// occlusion * cutoff blend; 0 = no reflection ray traced here). The ray's direction is
+// octahedral-encoded in the two alpha channels (refl_sample.a = x, refl_weight.a = y);
+// its length is lit_specular.a (the hit distance).
+layout(set = DENOISE_SET, binding = 12, rgba16f) uniform image2D refl_sample;
+layout(set = DENOISE_SET, binding = 13, rgba16f) uniform image2D refl_weight;
 
 // Octahedral normal encoding (CPU copy and tests: denoise/math.rs `oct_encode`). A unit
 // vector has two degrees of freedom; this stores it as two numbers in [-1, 1] with even

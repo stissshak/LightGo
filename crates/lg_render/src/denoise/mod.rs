@@ -41,7 +41,16 @@ pub struct DenoiseSettings {
     /// over a static wall) and drop the history there, so moving shadows do not lag.
     /// Costs a re-shade of 1 pixel in 9 plus three tiny filter passes.
     pub temporal_gradients: bool,
+    /// Reflection ray reuse (docs/learn/19, "Noise while moving"): how many neighbors'
+    /// reflection rays each pixel borrows, weighted by its own BRDF (ratio estimator).
+    /// 0 = off (one ray per pixel). Only does work where reflection rays are traced.
+    pub reflection_reuse: u32,
 }
+
+/// Default [`DenoiseSettings::reflection_reuse`].
+pub const DEFAULT_REFLECTION_REUSE: u32 = 4;
+/// Largest [`DenoiseSettings::reflection_reuse`].
+pub const MAX_REFLECTION_REUSE: u32 = 16;
 
 /// Default [`DenoiseSettings::atrous_iterations`].
 pub const DEFAULT_ATROUS_ITERATIONS: u32 = 5;
@@ -64,6 +73,7 @@ impl Default for DenoiseSettings {
             temporal_alpha: DEFAULT_TEMPORAL_ALPHA,
             debug_view: DebugView::Final,
             temporal_gradients: true,
+            reflection_reuse: DEFAULT_REFLECTION_REUSE,
         }
     }
 }
@@ -74,6 +84,7 @@ impl DenoiseSettings {
     pub fn sanitized(self) -> Self {
         Self {
             atrous_iterations: self.atrous_iterations.min(MAX_ATROUS_ITERATIONS),
+            reflection_reuse: self.reflection_reuse.min(MAX_REFLECTION_REUSE),
             temporal_alpha: if self.temporal_alpha.is_finite() {
                 self.temporal_alpha.clamp(0.02, 1.0)
             } else {
@@ -113,11 +124,15 @@ pub enum DebugView {
     /// a white surface would show it. Not a composite view: the shading pass writes it
     /// (`gi_params2.x`), the composite shows it as `Final` (index 10 falls through).
     GiIrradiance,
+    /// How many frames the specular (reflection) history averages: red = 1 (fresh, or
+    /// cut short because the reflection slides over its surface), green = the full
+    /// history. Grey where no reflection ray is traced (docs/learn/19).
+    ReflectionHistory,
 }
 
 impl DebugView {
     /// Every view, in menu order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Final,
         Self::Noisy,
         Self::Lighting,
@@ -129,6 +144,7 @@ impl DebugView {
         Self::Gradient,
         Self::Reflections,
         Self::GiIrradiance,
+        Self::ReflectionHistory,
     ];
 
     /// The number the composite shader switches on (`VIEW_*` there).
@@ -152,6 +168,7 @@ impl DebugView {
             Self::Gradient => "gradient",
             Self::Reflections => "reflections",
             Self::GiIrradiance => "gi",
+            Self::ReflectionHistory => "reflection_history",
         }
     }
 
@@ -186,6 +203,7 @@ mod tests {
         assert_eq!(DebugView::Reflections.index(), 9); // VIEW_REFLECTIONS
         // Written by the shading pass; the composite's `default:` (= Final) shows it.
         assert_eq!(DebugView::GiIrradiance.index(), 10);
+        assert_eq!(DebugView::ReflectionHistory.index(), 11); // VIEW_REFLECTION_HISTORY
     }
 
     #[test]
@@ -198,6 +216,12 @@ mod tests {
         .sanitized();
         assert_eq!(s.atrous_iterations, MAX_ATROUS_ITERATIONS);
         assert_eq!(s.temporal_alpha, 0.02);
+        let r = DenoiseSettings {
+            reflection_reuse: 99,
+            ..DenoiseSettings::default()
+        }
+        .sanitized();
+        assert_eq!(r.reflection_reuse, MAX_REFLECTION_REUSE);
         let nan = DenoiseSettings {
             temporal_alpha: f32::NAN,
             ..DenoiseSettings::default()

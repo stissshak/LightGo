@@ -26,7 +26,9 @@
 //! TAA), F6 the render scale (100, 83, 67, 50%); the choice is saved (`settings.rs`).
 //! Escape opens the pause menu (`menu.rs`): Resume, Settings (quality preset, AA, render
 //! scale, sharpening, volumes, mouse sensitivity, FOV, perf overlay) and Quit. The mouse is
-//! released and game input ignored while it is open; offline the simulation pauses,
+//! released (cursor shown) and game input ignored while it is open: hover selects a row,
+//! click activates, `<` / `>` step a value, slider tracks drag, the wheel steps the value
+//! under the cursor; closing grabs the mouse again without a camera jump; offline the simulation pauses,
 //! online it keeps running (the server does not wait for us).
 //!
 //! Environment variables:
@@ -48,6 +50,8 @@
 //!   `LIGHTGO_SHARPEN=0.5` (CAS, 0..1), `LIGHTGO_PRIMARY=raster|rt` (primary visibility:
 //!   the hybrid raster path or a primary ray, docs/learn/18), `LIGHTGO_REFLECTIONS=on|off`
 //!   or a roughness cutoff like `0.4` (ray traced reflections, docs/learn/19),
+//!   `LIGHTGO_REFLECTION_REUSE=8` (neighbor reflection rays reused per pixel, 0..16;
+//!   0 = off),
 //!   `LIGHTGO_GI=ddgi|off` (global illumination probes, docs/learn/20),
 //!   `LIGHTGO_GI_RAYS=64` (rays per probe, 16..256), `LIGHTGO_GI_PROBES=1` (draw the
 //!   probes; the `gi` debug view shows the GI alone). The saved choice lives in `client_settings.json`
@@ -66,6 +70,11 @@
 //! - `LIGHTGO_HOT_RELOAD=1`: watch the project's files and reload the level when its
 //!   scene file or a prefab changes (players keep their state) and every mesh/texture
 //!   when a glTF or image changes (see `docs/learn/23-prefabs-and-hot-reload.md`).
+//! - `LIGHTGO_CAMERA_PATH="strafe pos=-3.5,1.65,-1 yaw=50 speed=4 amp=0.6"` replaces the
+//!   camera with a path that depends only on the rendered frame number (`still`, `strafe`,
+//!   `walk`); `LIGHTGO_CAPTURE=dir` + `LIGHTGO_CAPTURE_FRAMES=120:30` saves those frames
+//!   (no HUD) and exits, `LIGHTGO_CAPTURE_HOLD=48` holds each pose 48 frames first (a
+//!   converged reference of the same poses). See `camera_path.rs`.
 //! - `LIGHTGO_LEVEL=path/to/level.glb` loads another glTF/GLB file;
 //!   `LIGHTGO_LEVEL=scenes/foo.json` loads a scene file (e.g. saved with the MCP
 //!   `save_scene` tool) whose meshes come from the default test level. Online, the server
@@ -89,7 +98,8 @@
 //!   feed, hit marker) for screenshots; `LIGHTGO_HUD_DEMO=dead` shows the death screen.
 //!   F3 cycles the perf overlay.
 //! - `LIGHTGO_MENU_OPEN=1` starts with the pause menu open (`=settings`: on the settings
-//!   page), for screenshots of the menu.
+//!   page), for screenshots of the menu. `LIGHTGO_MENU_HOVER=4` adds a pretend cursor
+//!   over row 4 (its `>` arrow) while the real cursor is outside the window.
 //! - `LIGHTGO_NETSIM="latency=40,jitter=5,loss=2"` (network mode) simulates a bad network
 //!   on our socket (see `docs/learn/06-netcode.md`).
 //! - Sound (`audio.rs`, `docs/learn/17-audio.md`): `LIGHTGO_MUTE=1` opens no audio device
@@ -103,6 +113,7 @@
 
 mod audio;
 mod bots;
+mod camera_path;
 mod effects;
 mod game;
 mod hud;
@@ -139,7 +150,7 @@ use crate::bots::Bots;
 use crate::effects::EffectMeshes;
 use crate::game::Game;
 use crate::hud::Hud;
-use crate::menu::{Menu, MenuAction, MenuInput, MenuValues};
+use crate::menu::{Menu, MenuAction, MenuInput, MenuValues, MouseFrame};
 use crate::net_game::NetGame;
 use crate::players::{PlayerMeshes, player_tint};
 use crate::remote::{ClientHooks, ClientRemote};
@@ -189,6 +200,10 @@ struct Client {
     frames_since: u32,
     /// Whether the mouse was captured last frame (to notice when we lose it).
     was_captured: bool,
+    /// The left button went down while it was not gameplay (a menu click, the click that
+    /// captured the mouse): don't fire until it is released, or holding it a frame
+    /// longer than the capture would shoot.
+    hold_fire: bool,
     /// Set from `LIGHTGO_SMOKE_TEST_SECS`: run this long, then exit.
     smoke_test: Option<SmokeTest>,
     /// Set from `LIGHTGO_SCREENSHOT`: where to save one screenshot; taken (`None`) once
@@ -198,6 +213,9 @@ struct Client {
     screenshot_delay: Duration,
     /// `LIGHTGO_AUTO_STRAFE`: seconds between strafe direction changes (scripted input).
     auto_strafe: Option<f32>,
+    /// `LIGHTGO_CAMERA_PATH` / `LIGHTGO_CAPTURE*`: a frame-indexed scripted camera and
+    /// frame captures for measurements (`camera_path.rs`).
+    script: camera_path::CameraScript,
     /// The graphics options as last loaded or saved: when the world's differ (F4-F6, a
     /// tool), they are saved.
     graphics_saved: settings::Graphics,
@@ -312,6 +330,7 @@ impl Client {
             stats_since: now,
             frames_since: 0,
             was_captured: false,
+            hold_fire: false,
             smoke_test: std::env::var("LIGHTGO_SMOKE_TEST_SECS")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
@@ -329,6 +348,7 @@ impl Client {
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|s| *s > 0.0),
+            script: camera_path::CameraScript::from_env(),
             graphics_saved: settings::Graphics::default(),
             audio: None,
             menu: Menu::from_env(),
@@ -444,11 +464,18 @@ impl App for Client {
         let mut just_captured = false;
         match self.menu_frame(window, input) {
             MenuAction::Quit => return Ok(AppControl::Exit),
+            // Closing the menu grabs and hides the cursor again. `just_captured` makes this
+            // frame not gameplay: the raw mouse delta that piled up while the cursor was
+            // free (moving it around the menu) is dropped, so the camera does not jump.
             MenuAction::Resume => just_captured = window.set_cursor_captured(true),
             MenuAction::None | MenuAction::Changed => {}
         }
+        if self.menu.is_open() || just_captured {
+            self.hold_fire |= input.is_button_down(MouseButton::Left);
+        }
         if self.menu.is_open() {
-            // The menu owns keyboard and mouse: release the cursor so it can be used.
+            // The menu owns keyboard and mouse: release the cursor (ungrab + show) so it
+            // can point at rows.
             if window.is_cursor_captured() {
                 window.set_cursor_captured(false);
             }
@@ -458,6 +485,7 @@ impl App for Client {
         {
             // This click only captures the mouse; it must not also fire a weapon.
             just_captured = window.set_cursor_captured(true);
+            self.hold_fire = true;
         }
         // The capturing click's frame is not gameplay yet (no shot, no mouse jump).
         let captured = window.is_cursor_captured() && !just_captured;
@@ -520,6 +548,13 @@ impl App for Client {
         } else {
             FrameInput::default()
         };
+        if self.hold_fire {
+            if input.is_button_down(MouseButton::Left) {
+                frame_input.fire = false;
+            } else {
+                self.hold_fire = false;
+            }
+        }
         if let Some(period) = self.auto_strafe {
             // Scripted test input (wall clock is fine: it only replaces the keyboard).
             let leg = (self.start.elapsed().as_secs_f32() / period) as u32;
@@ -553,6 +588,13 @@ impl App for Client {
         lg_game::project::update_plugins(session.world_mut(), plugin_dt);
         // The player's FOV choice (the sessions use the engine's default camera FOV).
         view.fov_y = self.input_settings.fov_deg.to_radians();
+        // Scripted camera / captures (debug hook): replaces only what is drawn.
+        let scripted = self.script.active();
+        let script_time = self.script.render_time();
+        let (script_camera, capture_file, capture_done) = self.script.next();
+        if let Some(camera) = script_camera {
+            view.camera = camera;
+        }
         // Benchmark camera path: a turn on the spot, on top of the (idle) player's view.
         if let Some(turn) = self.perf.bench_rotation(now) {
             view.camera.rotation = turn * view.camera.rotation;
@@ -585,10 +627,15 @@ impl App for Client {
             &mut self.warned_meshes,
         );
         // Pickup items: cosmetic level instances on top (see `push_pickup_instances`).
+        let decoration_time = if scripted {
+            script_time
+        } else {
+            self.start.elapsed().as_secs_f32()
+        };
         push_pickup_instances(
             &session.pickups(),
             &self.library,
-            self.start.elapsed().as_secs_f32(),
+            decoration_time,
             &mut self.level_instances,
         );
         renderer.set_level_instances(&self.level_instances)?;
@@ -656,8 +703,16 @@ impl App for Client {
         if let Some(path) = self.screenshot.take_if(|_| running >= delay) {
             renderer.request_screenshot(path);
         }
+        if let Some(path) = capture_file {
+            renderer.request_screenshot(path);
+        }
         // Rendering (not gameplay) may use wall-clock time: it only animates visuals.
-        let time = running.as_secs_f32();
+        // Scripted runs use the frame clock so every run animates alike.
+        let time = if scripted {
+            script_time
+        } else {
+            running.as_secs_f32()
+        };
         self.instances.clear();
         if let Some(bots) = &self.bots {
             bots.push_instances(time, &mut self.instances);
@@ -699,7 +754,12 @@ impl App for Client {
             fov_y: view.fov_y,
             time,
             instances: &self.instances,
-            overlay: Some(&overlay),
+            // Captures measure the 3D image: no HUD on top.
+            overlay: if self.script.capture.is_some() {
+                None
+            } else {
+                Some(&overlay)
+            },
             ..FrameParams::new(view.camera, view.fov_y)
         })?;
         let facts = perf::FrameFacts {
@@ -721,6 +781,10 @@ impl App for Client {
         };
         if self.perf.after_render(renderer, session.world(), facts) {
             log::info!("Benchmark finished, exiting");
+            return Ok(AppControl::Exit);
+        }
+        if capture_done {
+            log::info!("Capture finished, exiting");
             return Ok(AppControl::Exit);
         }
         Ok(AppControl::Continue)
@@ -749,9 +813,12 @@ impl Client {
             self.perf.mode(),
         );
         let before = values;
-        // Keys -> abstract menu inputs (see `MenuInput`). The mouse can't point yet:
-        // `lg_platform::InputState` has no cursor position (only raw deltas for aiming),
-        // so `Hover`/`Click` are wired in the menu but not fed from here.
+        // Hit-testing happens in the overlay's pixels: the renderer's surface size, the
+        // same physical pixels as `InputState::cursor_position`.
+        if let Some(renderer) = &self.renderer {
+            self.menu.set_screen(renderer.surface_size());
+        }
+        // Keys and the mouse -> abstract menu inputs (see `MenuInput`), keys first.
         let keys = [
             (KeyCode::ArrowUp, MenuInput::Up),
             (KeyCode::KeyW, MenuInput::Up),
@@ -766,11 +833,21 @@ impl Client {
             (KeyCode::Space, MenuInput::Enter),
             (KeyCode::Escape, MenuInput::Back),
         ];
+        let mouse = MouseFrame {
+            cursor: input
+                .cursor_position()
+                .map(|(x, y)| Vec2::new(x as f32, y as f32))
+                .or_else(|| self.menu.demo_cursor()),
+            left_pressed: input.was_button_pressed(MouseButton::Left),
+            left_released: input.was_button_released(MouseButton::Left),
+            scroll: input.scroll().1,
+        };
+        let key_events = keys
+            .into_iter()
+            .filter(|&(key, _)| input.was_key_pressed(key))
+            .map(|(_, event)| event);
         let mut result = MenuAction::None;
-        for (key, event) in keys {
-            if !input.was_key_pressed(key) {
-                continue;
-            }
+        for event in key_events.chain(menu::mouse_events(mouse)) {
             match self.menu.handle(event, &mut values) {
                 MenuAction::None => {}
                 MenuAction::Changed => result = MenuAction::Changed,
@@ -967,6 +1044,9 @@ fn init_render_settings(world: &mut World) -> settings::Graphics {
     if let Ok(v) = std::env::var("LIGHTGO_DENOISE") {
         settings.denoiser = !matches!(v.trim(), "0" | "false" | "off" | "no");
     }
+    if let Some(n) = env("LIGHTGO_REFLECTION_REUSE").and_then(|v| v.trim().parse::<u32>().ok()) {
+        settings.reflection_reuse = n.min(16);
+    }
     if let Ok(v) = std::env::var("LIGHTGO_TEMPORAL_GRADIENTS") {
         settings.temporal_gradients = !matches!(v.trim(), "0" | "false" | "off" | "no");
     }
@@ -1003,6 +1083,7 @@ fn denoise_settings(world: &World) -> lg_render::DenoiseSettings {
         temporal_alpha: s.temporal_alpha,
         debug_view: lg_render::DebugView::from_name(s.debug_view.name()).unwrap_or_default(),
         temporal_gradients: s.temporal_gradients,
+        reflection_reuse: s.reflection_reuse,
     }
 }
 
