@@ -119,6 +119,10 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/scenes/main.json");
         let text = std::fs::read_to_string(path).expect("scenes/main.json");
         let scene = lightgo::lg_command::Scene::from_json(&text).expect("a scene file");
+        // The scene places prefabs (`prefabs/`): read them from this folder.
+        world.insert_resource(lightgo::lg_command::PrefabLibrary::new(
+            lightgo::lg_command::ScenePaths::new(env!("CARGO_MANIFEST_DIR")),
+        ));
         lightgo::lg_command::load_scene(&mut world, &scene).expect("every component known");
         assert_eq!(world.query::<&Spinner>().count(), 1);
     }

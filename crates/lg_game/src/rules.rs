@@ -826,9 +826,17 @@ impl Scoreboard {
                 MatchPhase::Playing => "PLAYING",
                 MatchPhase::Ended => "MATCH OVER",
             };
+            // Playing: time left; warmup / end screen: time until the (next) match.
+            let label = if m.phase == MatchPhase::Playing {
+                ""
+            } else {
+                "next "
+            };
             let time = self
                 .seconds_left(now, tick_hz)
-                .map_or_else(String::new, |s| format!("  {}:{:02}", s / 60, s % 60));
+                .map_or_else(String::new, |s| {
+                    format!("  {label}{}:{:02}", s / 60, s % 60)
+                });
             let limit = if m.score_limit > 0 {
                 format!("  (to {})", m.score_limit)
             } else {

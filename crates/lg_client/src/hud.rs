@@ -214,7 +214,8 @@ pub fn build_overlay(hud: &HudState, size: (u32, u32)) -> Overlay {
     kill_feed(&mut o, ui, margin, &hud.kill_feed);
     if !hud.match_line.is_empty() {
         let size = text_size(&hud.match_line, ui);
-        let pos = o.anchored(Anchor::Top, size, Vec2::new(0.0, 8.0 * px));
+        // Below the perf overlay's two lines (F3), which start at the top left.
+        let pos = o.anchored(Anchor::Top, size, Vec2::new(0.0, 40.0 * px));
         panel(&mut o, pos, size, px);
         o.text_shadowed(pos, &hud.match_line, ui, Color::rgb(0.9, 0.9, 0.9));
     }
