@@ -116,8 +116,7 @@ impl TracePushConstants {
     /// a float (the reflection cutoff, in what was the padding before the 8-byte aligned
     /// uvec2), a uvec2 (the address, at 240), the reflection bias and 4 bytes of padding:
     /// 256 in all, the most every ray tracing GPU offers.
-    pub(crate) const SIZE: u32 =
-        3 * 64 + 2 * 4 + 2 * 4 + 4 + 4 + 2 * 4 + 2 * 4 + 4 + 4 + 8 + 4 + 4;
+    pub(crate) const SIZE: u32 = 3 * 64 + 2 * 4 + 2 * 4 + 4 + 4 + 2 * 4 + 2 * 4 + 4 + 4 + 8 + 4 + 4;
 
     /// Serialize in the shader's layout. Built field by field rather than by casting the
     /// struct to bytes, so no `unsafe` (and no padding surprises) are involved.

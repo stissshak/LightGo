@@ -548,7 +548,7 @@ mod tests {
         let v = Vec3::new(0.6, 0.0, 0.8);
         let alpha = 0.25f32 * 0.25;
         let mirror = Vec3::new(-0.6, 0.0, 0.8);
-        let light = |l: Vec3| if l.dot(mirror) < 0.995 { 10.0 } else { 1.0 };
+        let light = |l: Vec3| if l.dot(mirror) < 0.995 { 10.0f32 } else { 1.0 };
         let stats = |bias: f32| {
             let n = 20_000;
             let (mut m, mut m2) = (0.0f64, 0.0f64);

@@ -1426,7 +1426,10 @@ mod tests {
         // History fix: a far, blurry reflection with a fresh history may use up to twice
         // the radius (and twice the taps); with a long history the old cap holds.
         let fresh = specular_filter_radius(0.5, 3.5, 1000.0, 0.0, 1.0, PIXEL_ANGLE);
-        assert!(fresh > FILTER_MAX_RADIUS && fresh <= FILTER_SHORT_MAX_RADIUS, "{fresh}");
+        assert!(
+            fresh > FILTER_MAX_RADIUS && fresh <= FILTER_SHORT_MAX_RADIUS,
+            "{fresh}"
+        );
         assert!(
             specular_filter_radius(0.5, 3.5, 1000.0, 0.0, 10.0, PIXEL_ANGLE) <= FILTER_MAX_RADIUS
         );

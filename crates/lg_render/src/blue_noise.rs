@@ -83,7 +83,7 @@ impl Rng {
     }
 
     fn below(&mut self, n: u32) -> u32 {
-        ((self.next_u64() >> 32) * u64::from(n) >> 32) as u32
+        (((self.next_u64() >> 32) * u64::from(n)) >> 32) as u32
     }
 
     fn unit(&mut self) -> f32 {
@@ -186,7 +186,8 @@ pub fn generate(seed: u64, rounds: u32) -> Vec<u8> {
                     continue;
                 }
                 let (va, vb) = (values[ia], values[ib]);
-                let before = energy(&values, ax, ay, t, va, ib) + energy(&values, bx, by, t, vb, ia);
+                let before =
+                    energy(&values, ax, ay, t, va, ib) + energy(&values, bx, by, t, vb, ia);
                 let after = energy(&values, ax, ay, t, vb, ib) + energy(&values, bx, by, t, va, ia);
                 if after < before {
                     values.swap(ia, ib);
@@ -214,7 +215,10 @@ mod tests {
         assert_eq!(texel_index([1, 0], 0), 1);
         assert_eq!(texel_index([0, 1], 0), 64);
         assert_eq!(texel_index([0, 0], 1), 64 * 64);
-        assert_eq!(texel_index([64 + 3, 128 + 5], 32 + 2), texel_index([3, 5], 2));
+        assert_eq!(
+            texel_index([64 + 3, 128 + 5], 32 + 2),
+            texel_index([3, 5], 2)
+        );
         assert_eq!(texel_index([63, 63], 31), BYTES / 2 - 1);
         let words = packed_words(STBN_VEC2);
         assert_eq!(words.len(), BYTES / 4);
@@ -260,7 +264,8 @@ mod tests {
                 let (mut re, mut im) = (0.0f32, 0.0f32);
                 for y in 0..n {
                     for x in 0..n {
-                        let phase = -2.0 * std::f32::consts::PI
+                        let phase = -2.0
+                            * std::f32::consts::PI
                             * (fx as f32 * x as f32 + fy as f32 * y as f32)
                             / n as f32;
                         let v = values[y * n + x] - mean;
@@ -308,15 +313,20 @@ mod tests {
         for y in 0..SIZE {
             for x in 0..SIZE {
                 for t0 in (0..FRAMES).step_by(4) {
-                    let avg: f32 =
-                        (t0..t0 + 4).map(|t| sample(STBN_VEC2, [x, y], t)[0]).sum::<f32>() / 4.0;
+                    let avg: f32 = (t0..t0 + 4)
+                        .map(|t| sample(STBN_VEC2, [x, y], t)[0])
+                        .sum::<f32>()
+                        / 4.0;
                     err_stbn += f64::from((avg - 0.5).powi(2));
                     let w: f32 = (0..4).map(|_| rng.unit()).sum::<f32>() / 4.0;
                     err_white += f64::from((w - 0.5).powi(2));
                 }
             }
         }
-        assert!(err_stbn < 0.6 * err_white, "{err_stbn} vs white {err_white}");
+        assert!(
+            err_stbn < 0.6 * err_white,
+            "{err_stbn} vs white {err_white}"
+        );
     }
 
     /// The generator is deterministic and keeps each frame's values (only swaps them).

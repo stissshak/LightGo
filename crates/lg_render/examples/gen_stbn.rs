@@ -14,8 +14,8 @@ fn main() -> std::io::Result<()> {
         .unwrap_or(blue_noise::DEFAULT_ROUNDS);
     let start = std::time::Instant::now();
     let data = blue_noise::generate(blue_noise::DEFAULT_SEED, rounds);
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("data/stbn/stbn_vec2_64x64x32.bin");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/stbn/stbn_vec2_64x64x32.bin");
     std::fs::write(&path, &data)?;
     println!(
         "wrote {} ({} bytes, {rounds} rounds) in {:.1} s",
