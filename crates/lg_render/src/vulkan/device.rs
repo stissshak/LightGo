@@ -257,6 +257,8 @@ fn pick_physical_device(
 
     let (_, pd, families, name) = best.ok_or(NoSuitableGpuError { rejected })?;
     log::info!("Selected GPU: {name}");
+    // For crash reports of packaged games (`lg_core::ship`).
+    lg_core::ship::set_gpu_name(&name);
     Ok((pd, families, name))
 }
 

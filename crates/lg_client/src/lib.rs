@@ -1228,11 +1228,26 @@ fn parse_args(args: Vec<String>) -> Result<Args> {
             other => bail!("unknown argument '{other}' (try --help)"),
         }
     }
+    if remote && !remote_allowed(lg_core::package::current()) {
+        // Ship mode (docs/learn/26-packaging.md): a packaged game opens the control port
+        // only if its maker allowed it (`lightgo package --remote`).
+        log::warn!(
+            "--remote ignored: this packaged game was built without remote control \
+             (package it with `lightgo package --remote` to allow it)"
+        );
+        remote = false;
+    }
     Ok(Args {
         connect: target.map(|t| resolve_server(&t)).transpose()?,
         remote,
         bench,
     })
+}
+
+/// May the remote-control endpoint open? Always in a developer build; in a packaged game
+/// only if its manifest allows it.
+fn remote_allowed(package: Option<&lg_core::package::Package>) -> bool {
+    package.is_none_or(|p| p.manifest.allow_remote)
 }
 
 /// `host:port` (or just `host`, with the default port) to a socket address.
@@ -1409,7 +1424,17 @@ impl LightGather {
 /// # Errors
 /// Bad arguments, or a failure to start (no Vulkan device, level file missing, ...).
 pub fn run(game: lg_game::Game, args: Vec<String>) -> Result<()> {
-    lg_core::log_init::init();
+    // Logging; in a packaged game also a log file and crash reports (docs/learn/26).
+    lg_core::ship::init("client");
+    let result = run_inner(game, args);
+    if let Err(e) = &result {
+        // A packaged game has no terminal to print this to: show it (no-op otherwise).
+        lg_core::ship::report_fatal_error("client", &format!("{e:#}"));
+    }
+    result
+}
+
+fn run_inner(game: lg_game::Game, args: Vec<String>) -> Result<()> {
     // Tracy (only with `--features profile`; a no-op otherwise).
     lg_profile::init("client");
     let game = lg_game::project::install(game);
@@ -1427,4 +1452,22 @@ pub fn run(game: lg_game::Game, args: Vec<String>) -> Result<()> {
         config.height = h.clamp(64, 8192);
     }
     lg_platform::run(config, Client::new(args))
+}
+
+#[cfg(test)]
+mod ship_tests {
+    use super::*;
+    use lg_core::package::{Package, PackageManifest};
+
+    #[test]
+    fn remote_control_needs_the_packages_permission() {
+        assert!(remote_allowed(None), "developer builds: --remote works");
+        let mut pkg = Package {
+            root: PathBuf::from("/games/x"),
+            manifest: PackageManifest::default(),
+        };
+        assert!(!remote_allowed(Some(&pkg)), "shipped: off by default");
+        pkg.manifest.allow_remote = true;
+        assert!(remote_allowed(Some(&pkg)));
+    }
 }

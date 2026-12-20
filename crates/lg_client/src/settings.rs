@@ -29,6 +29,11 @@
 //!
 //! Reading is forgiving: a missing file, bad JSON or a bad field means that field's
 //! default (a settings file must never stop the game from starting).
+//!
+//! A packaged game (`lightgo package`, `docs/learn/26-packaging.md`) ships a
+//! `settings.json` of the same shape next to the executable: the game maker's defaults.
+//! Each section the player's file has wins; the others come from the package
+//! ([`settings_text`], [`merge_settings`]). Saving only ever writes the player's file.
 
 use std::path::{Path, PathBuf};
 
@@ -117,13 +122,14 @@ impl Graphics {
         serde_json::to_string_pretty(&v).unwrap_or_default()
     }
 
-    /// Load from [`settings_path`] (defaults if there is none or it is unreadable).
+    /// Load from [`settings_text`] (defaults if there is none or it is unreadable).
     #[must_use]
     pub fn load() -> Self {
-        settings_path().map_or_else(Self::default, |p| Self::load_from(&p))
+        settings_text().map_or_else(Self::default, |t| Self::from_json(&t))
     }
 
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load_from(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(text) => {
@@ -178,6 +184,43 @@ pub fn settings_path() -> Option<PathBuf> {
     lg_core::config::user_config_file(FILE_NAME, PATH_ENV)
 }
 
+/// The packaged game's default settings file (`<package>/settings.json`), if this is a
+/// packaged game and it has one.
+pub const PACKAGE_DEFAULTS_FILE: &str = "settings.json";
+
+/// The settings to read: the player's file merged over the package defaults (see the
+/// module docs). `None` if neither exists.
+#[must_use]
+pub fn settings_text() -> Option<String> {
+    let user = settings_path().and_then(|p| std::fs::read_to_string(p).ok());
+    let defaults = lg_core::package::root()
+        .and_then(|r| std::fs::read_to_string(r.join(PACKAGE_DEFAULTS_FILE)).ok());
+    merge_settings(defaults.as_deref(), user.as_deref())
+}
+
+/// `user`'s top-level sections over `defaults`' (both settings-file JSON texts; a broken
+/// one counts as missing).
+#[must_use]
+pub fn merge_settings(defaults: Option<&str>, user: Option<&str>) -> Option<String> {
+    let parse = |t: Option<&str>| {
+        t.and_then(|t| serde_json::from_str::<Value>(t).ok())
+            .filter(Value::is_object)
+    };
+    match (parse(defaults), parse(user)) {
+        (None, None) => user.or(defaults).map(str::to_owned),
+        (Some(d), None) => Some(d.to_string()),
+        (None, Some(u)) => Some(u.to_string()),
+        (Some(mut d), Some(u)) => {
+            if let (Some(d), Some(u)) = (d.as_object_mut(), u.as_object()) {
+                for (k, v) in u {
+                    d.insert(k.clone(), v.clone());
+                }
+            }
+            Some(d.to_string())
+        }
+    }
+}
+
 /// The sound volumes in the settings file's `audio` section (`master`, `sfx`: 0..1);
 /// missing or invalid values are the defaults, out-of-range ones are clamped.
 #[must_use]
@@ -196,9 +239,7 @@ pub fn audio_volumes_from_json(text: &str) -> lg_audio::Volumes {
 /// them ([`save_audio_volumes`]).
 #[must_use]
 pub fn audio_volumes() -> lg_audio::Volumes {
-    settings_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map_or_else(lg_audio::Volumes::default, |t| audio_volumes_from_json(&t))
+    settings_text().map_or_else(lg_audio::Volumes::default, |t| audio_volumes_from_json(&t))
 }
 
 /// Replace one top-level `section` of the settings file at `path` with `value`, keeping
@@ -303,9 +344,7 @@ impl Input {
     /// The saved input options (defaults without a settings file).
     #[must_use]
     pub fn load() -> Self {
-        settings_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map_or_else(Self::default, |t| Self::from_json(&t))
+        settings_text().map_or_else(Self::default, |t| Self::from_json(&t))
     }
 
     /// # Errors
@@ -382,9 +421,7 @@ pub fn perf_overlay_from_json(text: &str) -> lg_profile::OverlayMode {
 /// The saved perf overlay mode (default without a settings file).
 #[must_use]
 pub fn perf_overlay() -> lg_profile::OverlayMode {
-    settings_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map_or_else(lg_profile::OverlayMode::default, |t| {
+    settings_text().map_or_else(lg_profile::OverlayMode::default, |t| {
             perf_overlay_from_json(&t)
         })
 }
@@ -403,6 +440,22 @@ pub fn save_perf_overlay(mode: lg_profile::OverlayMode) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_sections_win_over_package_defaults() {
+        let defaults = r#"{"graphics": {"aa": "smaa"}, "hud": {"perf_overlay": "off"}}"#;
+        let user = r#"{"hud": {"perf_overlay": "detailed"}}"#;
+        let merged = merge_settings(Some(defaults), Some(user)).unwrap();
+        assert_eq!(Graphics::from_json(&merged).aa, AntiAliasing::Smaa);
+        assert_eq!(
+            perf_overlay_from_json(&merged),
+            lg_profile::OverlayMode::Detailed
+        );
+        assert_eq!(merge_settings(None, None), None);
+        // A broken player file does not hide the defaults.
+        let merged = merge_settings(Some(defaults), Some("{oops")).unwrap();
+        assert_eq!(Graphics::from_json(&merged).aa, AntiAliasing::Smaa);
+    }
 
     #[test]
     fn json_round_trip_and_forgiving_reads() {

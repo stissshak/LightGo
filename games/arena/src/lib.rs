@@ -68,6 +68,11 @@ fn mode(root: &Path) -> ModeConfig {
 /// copied to another machine) stays as is, and the engine then falls back to the current
 /// folder (`lg_core::paths`).
 fn root() -> PathBuf {
+    // A packaged arena (`lightgo package`) keeps the same relative layout next to the
+    // executable (`games/arena/weapons.json`, ...): see `lg_core::package`.
+    if let Some(packaged) = lightgo::lg_core::package::root() {
+        return packaged.to_owned();
+    }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     root.canonicalize().unwrap_or(root)
 }
