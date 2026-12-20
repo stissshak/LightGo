@@ -15,11 +15,12 @@
 //! baseline: a component is resent only when its bytes changed. That is always correct
 //! (the baseline is what the client provably has) and needs no per-field bookkeeping.
 //!
-//! Bandwidth (measured by `replicated_bandwidth` in `tests/gameplay.rs`): per changed
-//! component ~3 bytes of framing + its encoding; per changed entity ~2-4 bytes more.
-//! `PlayerScore` is ~5 bytes, so 16 players' scores in a full snapshot cost ~200 bytes,
-//! and a kill (two scores change) ~20 bytes in the next snapshots. A `Transform`-like
-//! component that changes every tick would cost its full 40 bytes every snapshot.
+//! Bandwidth (measured by `replicated_bandwidth` in `tests/gameplay.rs`): a changed
+//! component costs ~2 bytes of framing + its encoding (`PlayerScore` 4 bytes, `MatchState`
+//! 8), a changed entity ~2-4 bytes more. 16 players' `PlayerInfo` + `PlayerScore` and the
+//! match state: 233 bytes in a full snapshot, 21 bytes in the delta after a kill, 0 when
+//! nothing changed. A `Transform`-like component that changes every tick would cost its
+//! full 40 bytes in every snapshot.
 //!
 //! Next steps (docs/learn/24): per-field masks (send only the changed fields of a
 //! component), quantized floats (`#[replicate(quantize = 0.01)]`), interpolation of

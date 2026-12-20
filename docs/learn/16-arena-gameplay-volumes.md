@@ -264,6 +264,9 @@ taken now protects from the next tick's shots, never retroactively from this tic
 
 ### What goes over the wire (protocol `0x4C470003` -> `0x4C470004`)
 
+(Later `0x4C470005`: the welcome handshake and replicated components, doc 24. Players
+entering volumes also fire the server's `on_trigger` hooks there.)
+
 - **Availability**: one bit per item in the snapshot (`ItemStates`, at most 64 items, so
   a `u64`). Delta coded by omission: a snapshot carries the bits only when they differ
   from its baseline's (flags bit 4); a full snapshot carries them whenever the level has

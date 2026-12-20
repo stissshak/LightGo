@@ -53,12 +53,13 @@ merge gate. Keep `Cargo.lock` committed and current (`--locked`).
 | `crates/lg_core` | logging (+ in-memory log ring for remote `logs`), `FixedClock`, `Tick` | no |
 | `crates/lg_math` | glam re-export + `Transform` | no |
 | `crates/lg_ecs` | archetype ECS (`World`, queries, resources, `Schedule`); contains `unsafe` | no |
-| `crates/lg_reflect`, `lg_reflect_derive` | `#[derive(Reflect)]`, `Value`, JSON Schema, `TypeRegistry` | no |
+| `crates/lg_reflect`, `lg_reflect_derive` | `#[derive(Reflect)]`, `Value`, JSON Schema, `TypeRegistry`; `#[derive(Replicate)]` (compact binary encoding, net ids, `ReplicaRegistry`) | no |
 | `crates/lg_command` | Command API: ids/names, commands, undo `History`, scene files (`format_version` + migrations), prefabs (`prefab.rs`), schemas, type catalog | no |
 | `crates/lg_engine` | `App` + fixed 64 Hz loop, deterministic movement, combat, level components, lights (`lights.rs`: entities + `Environment`), `sim_math` | no |
 | `crates/lg_assets` | glTF loading into CPU data: meshes (UVs, MikkTSpace tangents), PBR materials, images kept encoded (`decode` feature: renderer only) | no |
 | `crates/lg_net` | UDP transport, snapshots, prediction, interpolation | no |
-| `crates/lg_game` | game rules shared by server and client: level loading (prefabs expanded), spawns, combat, server/client loops, bots, `hot_reload` (file watcher) | no |
+| `crates/lg_game` | game rules shared by server and client: level loading (prefabs expanded), spawns, combat, server/client loops (welcome handshake), bots, `hot_reload` (file watcher), `rules` (server hooks' events + `ServerCtx`, scores, `MatchState`, `GameMode`/`ModeRules`, `Scoreboard`), `replicate` (game world <-> snapshot entities), `testing::TestMatch` | no |
+| `crates/lg_fpskit` | optional shooter kit: `Deathmatch`, `TeamDeathmatch`, `with_mode_file` (docs/learn/24) | no |
 | `crates/lg_remote` | loopback TCP endpoint so tools drive a running app | no |
 | `crates/lg_profile` | profiling: `zone!` (Tracy with `--features profile`, nothing otherwise), frame-time stats (percentiles, 1% low), `PerfMonitor` for the overlay/panel, benchmark reports + `bench_compare` example (docs/learn/22) | no |
 | `crates/lg_audio` | sound effects (kira/cpal): silent fallback without a device, own 3D attenuation/panning, footstep tracker, generator of `assets/sounds/*.wav` (`committed_files_match_the_generator`); client and editor only, never the server | no |
@@ -131,20 +132,35 @@ a stage) or bundle it in a `Plugin` (`crates/lg_engine/src/app.rs`, `player.rs` 
 example). Read `FixedDt` / `CurrentTick` resources, never `Instant`. If the server must
 run it too, it goes into `lg_engine`/`lg_game`, not an app.
 
-**Add a weapon:** append a `WeaponDef` row to `WEAPONS` in
-`crates/lg_engine/src/combat/weapon.rs` and bump `NUM_WEAPONS`. Then: the snapshot carries
-one ammo byte per weapon (`crates/lg_net/src/replication/messages.rs`, `encode_combat`),
-so this is a wire change (bump `PROTOCOL_ID`, see below); `PlayerInput::weapon_slot` has 2
-bits (slots 1..=3, so at most 3 weapons without changing `crates/lg_engine/src/input.rs`);
-map a key in `crates/lg_client/src/lib.rs` (`Digit1`/`Digit2`); HUD names come from
-`WeaponDef::name`. Tests: `crates/lg_engine/src/combat/`, `crates/lg_game/tests/combat.rs`.
-Background: `docs/learn/07-weapons-and-lag-compensation.md`.
+**Add or tune a weapon:** weapons are data: a row in the game's `weapons.json`
+(`WeaponTable`; the arena's is `games/arena/weapons.json`, the engine default
+`WeaponTable::builtin()` in `crates/lg_engine/src/combat/weapon.rs`). No wire change: the
+server sends its table in the welcome (`crates/lg_net/src/replication/welcome.rs`) and
+clients predict with it; the snapshot sends ammo for as many weapons as the table has.
+Limits: 1..=7 weapons (`PlayerInput::weapon_slot` is 3 bits), `WeaponTable::validate`
+rules; client keys exist for slots 1 and 2 only (`crates/lg_client/src/lib.rs`
+`Digit1`/`Digit2`); `sound` must be an `lg_audio::Sfx` stem, `effect` `tracer`/`rocket`.
+The arena's file must stay equal to the old table (`games/arena/src/lib.rs`
+`arena_weapons_equal_the_old_table`): change both on purpose. MCP: `get_game_data` /
+`set_game_data`. A *new field* in `WeaponDef` is a welcome format change: encoder and
+decoder in `welcome.rs` destructure it exhaustively (the compiler points there), bump
+`PROTOCOL_ID`. Background: `docs/learn/07` and `docs/learn/24-gameplay-framework.md`.
+
+**Add a server rule / game mode:** a `GamePlugin` with `on_*` hooks
+(`crates/lg_game/src/project.rs`, events and `ServerCtx` in `rules.rs`), or a `GameMode`
+wrapped in `ModeRules` (`lg_fpskit` for examples). Hooks run only on the server, inside
+the tick (order in `crates/lg_game/src/server.rs` module docs), never in client
+prediction; deterministic like all simulation code. State clients must see: a
+`#[derive(Replicate)]` component registered in `register_replicated`, spawned in
+`ctx.world`. Test with `lg_game::testing::TestMatch` (`crates/lg_game/tests/gameplay.rs`,
+`crates/lg_fpskit/tests/modes.rs`). Recipe: `docs/llm/game-projects.md` section 6.
 
 **Extend the snapshot / any wire format safely:**
 1. Change encode and decode together (`crates/lg_net/src/replication/messages.rs`; input
    bytes in `crates/lg_engine/src/input.rs`), and the format comment above `encode`.
 2. Bump the low byte of `PROTOCOL_ID` in `crates/lg_net/src/transport/mod.rs` so old and
-   new builds ignore each other.
+   new builds ignore each other (`0x4C470005` today: the welcome handshake, replicated
+   entities, 3-bit weapon slot).
 3. Respect the size limits: one packet is at most `MAX_PACKET_SIZE` = 1200 B, a snapshot
    must fit one message (`MAX_MESSAGE_SIZE` = 1174 B, no fragmentation). Re-check the
    worst case (`crates/lg_game/tests/combat.rs`, 16 players + 20 rockets + 32 events) and
@@ -257,7 +273,7 @@ carry an availability bitset (`ItemStates`, <= 64 items, sent only when it chang
 the baseline) + `Pickup { item, player }` events; own combat has armor, reserve ammo and
 owned weapons (protocol `0x4C470004`). Not predicted; ammo/weapon grants are replayed on
 the client's weapon prediction (no corrections). Players spawn with `Loadout::default()`
-(rifle only; server and client must agree: `set_loadout`). Health cap 100 (overheal 200,
+(rifle only; the server's loadout reaches clients in the welcome). Health cap 100 (overheal 200,
 -1/s), armor cap 100 absorbing 2/3. Online test `crates/lg_game/tests/pickups.rs`.
 
 **Add a shader:** put `name.<stage>` (`.comp`, `.vert`, `.frag`, `.rgen`, ...) in

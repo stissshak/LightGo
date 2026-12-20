@@ -26,7 +26,8 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
   our own 3D attenuation + panning, footstep tracker, `gen_sounds` example writing
   `assets/sounds/*.wav`. Client/editor only; never a dependency of the server or simulation.
 - `crates/lg_reflect` (+ `lg_reflect_derive`): `#[derive(Reflect)]`, `Value` trees, schemas,
-  field paths, `TypeRegistry` (component name -> vtable). Headless.
+  field paths, `TypeRegistry` (component name -> vtable); `#[derive(Replicate)]` (binary
+  net encoding, FNV net ids, `ReplicaRegistry`). Headless.
 - `crates/lg_command`: Command API shared by the editor and the LLM/MCP front-end: stable
   `EntityId`/`Name`, JSON commands, undo/redo `History`, change events, JSON scene files,
   resource commands, Command JSON Schema, `ScenePaths` file allowlist, scene `format_version`
@@ -35,14 +36,21 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
   `RemoteHost` hooks), blocking `RemoteClient`, `demo` headless reference host.
 - `crates/lg_game`: rules shared by client and server (level collision, spawns, server
   combat + lag compensation, client weapon prediction/effects/HUD data, aim bot) + the
-  `GameServer` tick and `NetSession` client frame, `hot_reload` (file watcher: editor on by
-  default, client/server with `LIGHTGO_HOT_RELOAD=1`). Headless; same libm `clippy.toml` guard.
+  `GameServer` tick (welcome handshake: weapons/movement/loadout/replicated types + hash)
+  and `NetSession` client frame, `rules` (server hooks: events, `ServerCtx`, scores,
+  `MatchState`, `GameMode`/`ModeRules`, `Scoreboard`), `replicate` (Replicate components
+  in snapshots), `testing::TestMatch`, `hot_reload` (file watcher: editor on by default,
+  client/server with `LIGHTGO_HOT_RELOAD=1`). Headless; same libm `clippy.toml` guard.
+  docs/learn/24.
+- `crates/lg_fpskit`: optional shooter kit: Deathmatch / Team Deathmatch game modes,
+  `with_mode_file`. Headless, libm guard.
 - `crates/lg_client`: the game client as a library (`run(game, args)`; `game.rs` = simple
   local simulation, `net_game.rs` = local/online play, `lib.rs` = window glue).
 - `crates/lg_editor`: the editor as a library (`run(game, args)`).
 - `crates/lightgo`: facade for game projects (re-exports, `Game`/`GamePlugin`, `run`,
   `run_server`; `run_client`/`run_editor` behind features no workspace package enables).
-- `games/arena`: the arena game (`arena::game()`), launched by the apps below.
+- `games/arena`: the arena game (`arena::game()`, rules in `games/arena/weapons.json` +
+  `mode.json`: deathmatch), launched by the apps below.
 - `apps/client`, `apps/editor`: thin launchers of the arena in `lg_client` / `lg_editor`.
 - `apps/server`: headless dedicated server launcher (+ `examples/bot_client.rs` test bot).
 - `apps/lightgo-cli`: `lightgo new <path>` game project generator (`template/`).

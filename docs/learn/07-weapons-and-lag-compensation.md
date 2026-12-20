@@ -70,7 +70,9 @@ flags byte.
 | reliable (new)    |        | 6-12 B | kill feed, respawn                                       |
 
 `PROTOCOL_ID` went from `0x4C470001` to `0x4C470002`, so old builds ignore new ones (and to
-`0x4C470003` with the teleport counter and `0x4C470004` with pickups, see `16-arena-gameplay-volumes.md`).
+`0x4C470003` with the teleport counter and `0x4C470004` with pickups, see `16-arena-gameplay-volumes.md`;
+`0x4C470005` when weapons became data sent in a welcome message, see `24-gameplay-framework.md`).
+Since then the weapon table is not `const WEAPONS` any more but each game's `weapons.json`.
 Measured worst case: a full snapshot with 16 players, 20 rockets and 32 events is
 **851 bytes** (limit 1174, `crates/lg_game/tests/combat.rs`); a typical one in a 1v1 fight
 is under 90 bytes.
