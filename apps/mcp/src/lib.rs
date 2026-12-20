@@ -29,6 +29,7 @@
 //! Walkthrough: `docs/learn/10-mcp-and-remote-control.md`. Manual for LLMs:
 //! `docs/llm/mcp-guide.md`.
 
+pub mod game_data;
 pub mod resources;
 pub mod tools;
 
@@ -56,7 +57,8 @@ pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26
 const INSTRUCTIONS: &str = "Tools to inspect and edit a LightGo game world (Rust ECS engine). \
 Before building or changing a level, read the resource lightgo://guide (operating manual with \
 exact recipes) and lightgo://level-conventions (player size, step/jump limits, rules); \
-lightgo://catalog lists every component with an example value. Call `status` first: it says whether you are connected to a live running app or working on an \
+lightgo://catalog lists every component with an example value. Weapons and the game mode are \
+JSON files edited with get_game_data / set_game_data (kind weapons or mode). Call `status` first: it says whether you are connected to a live running app or working on an \
 offline in-memory world (for scene files). Entities are addressed by stable id (number) or \
 unique name (string). Learn value shapes with list_component_types / describe_type. Every edit \
 is validated (types, ranges, read-only fields) and undoable with `undo`; errors explain how to \
@@ -498,6 +500,12 @@ impl McpServer {
             Action::Stop => self
                 .app_call("stop", json!({}), CALL_TIMEOUT)
                 .map(ToolOutput::Json),
+            Action::GetGameData => game_data::get(self.config.scene_paths.root(), args)
+                .map(ToolOutput::Json)
+                .map_err(|e| ToolError::new("game_data", e)),
+            Action::SetGameData => game_data::set(self.config.scene_paths.root(), args)
+                .map(ToolOutput::Json)
+                .map_err(|e| ToolError::new("game_data", e)),
         }
     }
 

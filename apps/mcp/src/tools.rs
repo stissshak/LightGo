@@ -25,6 +25,8 @@ pub enum Action {
     Step,
     Stop,
     ExecuteCommand,
+    GetGameData,
+    SetGameData,
 }
 
 /// One tool.
@@ -465,6 +467,45 @@ pub fn tools() -> Vec<Tool> {
             ),
             read_only: false,
             action: Action::ExecuteCommand,
+        },
+        Tool {
+            name: "get_game_data",
+            title: "Get game data",
+            description: "Read one of the game's rule files with its JSON Schema: kind \
+                          \"weapons\" (weapons.json: every weapon's damage, fire rate, \
+                          spread/recoil, projectile, ammo, sound) or \"mode\" (mode.json: score \
+                          limit, time limit, warmup, respawn delay, teams). Works without a live \
+                          app. A missing file shows the engine defaults."
+                .into(),
+            input_schema: object(
+                json!({
+                    "kind": {"type": "string", "enum": ["weapons", "mode"]},
+                    "file": {"type": "string", "description": "Project-relative path; default: <root>/weapons.json or games/*/weapons.json (same for mode.json)."}
+                }),
+                &["kind"],
+            ),
+            read_only: true,
+            action: Action::GetGameData,
+        },
+        Tool {
+            name: "set_game_data",
+            title: "Set game data",
+            description: "Replace one of the game's rule files (kind \"weapons\" or \"mode\") \
+                          with `data`, the whole file as JSON (start from get_game_data's \
+                          data). Checked with the engine's own parser first (types, ranges, \
+                          weapon count 1..=7, positive fire rates); nothing is written if it \
+                          fails. The server uses it from its next start."
+                .into(),
+            input_schema: object(
+                json!({
+                    "kind": {"type": "string", "enum": ["weapons", "mode"]},
+                    "data": {"type": "object"},
+                    "file": {"type": "string", "description": "Project-relative path (see get_game_data)."}
+                }),
+                &["kind", "data"],
+            ),
+            read_only: false,
+            action: Action::SetGameData,
         },
     ]);
     out
