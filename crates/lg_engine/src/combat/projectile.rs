@@ -13,7 +13,7 @@ use lg_core::Tick;
 use lg_math::Vec3;
 
 use super::hitbox::Hitboxes;
-use super::weapon::{FireMode, ProjectileDef, WEAPONS};
+use super::weapon::{ProjectileDef, WeaponTable};
 use crate::movement::{Aabb, CollisionWorld};
 
 /// A flying projectile.
@@ -21,7 +21,7 @@ use crate::movement::{Aabb, CollisionWorld};
 pub struct Projectile {
     /// Server-assigned id (wraps; unique among live projectiles).
     pub id: u16,
-    /// Index into [`WEAPONS`] of the weapon that fired it.
+    /// Index into the [`WeaponTable`] of the weapon that fired it.
     pub weapon: u8,
     /// Player id of the shooter.
     pub owner: u32,
@@ -55,6 +55,7 @@ impl Projectile {
     /// unit vector `dir`. `None` if that weapon doesn't fire projectiles.
     #[must_use]
     pub fn launch(
+        table: &WeaponTable,
         id: u16,
         weapon: u8,
         owner: u32,
@@ -62,7 +63,7 @@ impl Projectile {
         origin: Vec3,
         dir: Vec3,
     ) -> Option<Self> {
-        let def = projectile_def(weapon)?;
+        let def = table.get(weapon)?.projectile()?;
         Some(Self {
             id,
             weapon,
@@ -73,16 +74,11 @@ impl Projectile {
         })
     }
 
+    /// The parameters of the weapon that fired it (`None` if `table` has no projectile
+    /// weapon at that slot).
     #[must_use]
-    pub fn def(&self) -> Option<&'static ProjectileDef> {
-        projectile_def(self.weapon)
-    }
-}
-
-fn projectile_def(weapon: u8) -> Option<&'static ProjectileDef> {
-    match &WEAPONS.get(usize::from(weapon))?.fire {
-        FireMode::Projectile(def) => Some(def),
-        FireMode::Hitscan(_) => None,
+    pub fn def<'t>(&self, table: &'t WeaponTable) -> Option<&'t ProjectileDef> {
+        table.get(self.weapon)?.projectile()
     }
 }
 
@@ -97,13 +93,14 @@ fn projectile_def(weapon: u8) -> Option<&'static ProjectileDef> {
 /// exact parabola whatever the tick rate.
 #[must_use]
 pub fn step_projectile(
+    table: &WeaponTable,
     p: &Projectile,
     tick: Tick,
     world: &dyn CollisionWorld,
     players: &[(u32, Hitboxes)],
     dt: f32,
 ) -> (Projectile, Option<Impact>) {
-    let Some(def) = p.def() else {
+    let Some(def) = p.def(table) else {
         let gone = Impact {
             kind: ImpactKind::Expired,
             point: p.position,
@@ -199,13 +196,26 @@ mod tests {
 
     const DT: f32 = 1.0 / 64.0;
 
+    fn table() -> WeaponTable {
+        WeaponTable::builtin()
+    }
+
     fn rocket(dir: Vec3) -> Projectile {
-        Projectile::launch(1, LAUNCHER, 7, Tick(10), Vec3::new(0.0, 1.5, 0.0), dir).unwrap()
+        Projectile::launch(
+            &table(),
+            1,
+            LAUNCHER,
+            7,
+            Tick(10),
+            Vec3::new(0.0, 1.5, 0.0),
+            dir,
+        )
+        .unwrap()
     }
 
     #[test]
     fn only_launchers_launch() {
-        assert!(Projectile::launch(1, RIFLE, 0, Tick(0), Vec3::ZERO, Vec3::X).is_none());
+        assert!(Projectile::launch(&table(), 1, RIFLE, 0, Tick(0), Vec3::ZERO, Vec3::X).is_none());
     }
 
     #[test]
@@ -219,7 +229,7 @@ mod tests {
         let mut tick = Tick(10);
         loop {
             tick = tick.next();
-            let (next, impact) = step_projectile(&p, tick, &world, &[], DT);
+            let (next, impact) = step_projectile(&table(), &p, tick, &world, &[], DT);
             p = next;
             if let Some(i) = impact {
                 assert_eq!(i.kind, ImpactKind::World);
@@ -240,7 +250,7 @@ mod tests {
         let players = [(7, owner_boxes), (2, target)];
         let mut p = rocket(Vec3::NEG_Z);
         for t in 11..40 {
-            let (next, impact) = step_projectile(&p, Tick(t), &world, &players, DT);
+            let (next, impact) = step_projectile(&table(), &p, Tick(t), &world, &players, DT);
             p = next;
             if let Some(i) = impact {
                 assert_eq!(i.kind, ImpactKind::Player(2));
@@ -255,22 +265,20 @@ mod tests {
     fn expires() {
         let mut p = rocket(Vec3::Y);
         let world = AabbWorld::new();
-        let life = p.def().unwrap().lifetime_ticks;
+        let life = p.def(&table()).unwrap().lifetime_ticks;
         for t in 11..=10 + life {
-            let (next, impact) = step_projectile(&p, Tick(t), &world, &[], DT);
+            let (next, impact) = step_projectile(&table(), &p, Tick(t), &world, &[], DT);
             assert!(impact.is_none());
             p = next;
         }
-        let (_, impact) = step_projectile(&p, Tick(11 + life), &world, &[], DT);
+        let (_, impact) = step_projectile(&table(), &p, Tick(11 + life), &world, &[], DT);
         assert_eq!(impact.unwrap().kind, ImpactKind::Expired);
     }
 
     #[test]
     fn splash_falls_off() {
         let cfg = MoveConfig::default();
-        let FireMode::Projectile(def) = WEAPONS[usize::from(LAUNCHER)].fire else {
-            panic!()
-        };
+        let def = *table().def(LAUNCHER).projectile().unwrap();
         let target = hitboxes(Vec3::ZERO, false, &cfg);
         // At the feet: full.
         assert_eq!(splash_factor(Vec3::new(0.0, 0.0, 0.0), &target, &def), 1.0);

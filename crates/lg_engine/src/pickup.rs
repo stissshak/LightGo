@@ -28,7 +28,7 @@
 use lg_ecs::{Entity, World};
 use lg_math::{Transform, Vec3};
 
-use crate::combat::{MAX_ARMOR, MAX_HEALTH, MAX_OVERHEAL, NUM_WEAPONS, WeaponState};
+use crate::combat::{MAX_ARMOR, MAX_HEALTH, MAX_OVERHEAL, MAX_WEAPONS, WeaponState, WeaponTable};
 use crate::movement::MoveConfig;
 
 /// Most pickups a level may have: the availability state is one `u64` bitset (8 bytes at
@@ -202,7 +202,9 @@ pub struct Vitals {
 /// armor, full reserve): then the item is *not* taken and stays for someone who needs
 /// it (the Quake rule; it stops a full-health player from "denying" health by walking
 /// over it, which some games allow on purpose).
-pub fn apply_pickup(kind: &PickupKind, v: &mut Vitals) -> bool {
+///
+/// `table` is the game's weapon table (ammo caps, magazine sizes).
+pub fn apply_pickup(table: &WeaponTable, kind: &PickupKind, v: &mut Vitals) -> bool {
     match *kind {
         PickupKind::Health { amount, overheal } => {
             let cap = if overheal { MAX_OVERHEAL } else { MAX_HEALTH };
@@ -219,8 +221,8 @@ pub fn apply_pickup(kind: &PickupKind, v: &mut Vitals) -> bool {
             v.armor = v.armor.saturating_add(amount).min(MAX_ARMOR);
             true
         }
-        PickupKind::Ammo { weapon, amount } => v.weapon.grant_ammo(weapon, amount),
-        PickupKind::Weapon { slot } => v.weapon.grant_weapon(slot),
+        PickupKind::Ammo { weapon, amount } => v.weapon.grant_ammo(table, weapon, amount),
+        PickupKind::Weapon { slot } => v.weapon.grant_weapon(table, slot),
     }
 }
 
@@ -231,7 +233,7 @@ pub fn affects_weapons(kind: &PickupKind) -> bool {
     matches!(
         kind,
         PickupKind::Ammo { weapon, .. } | PickupKind::Weapon { slot: weapon }
-            if usize::from(*weapon) < NUM_WEAPONS
+            if usize::from(*weapon) < MAX_WEAPONS
     )
 }
 
@@ -250,14 +252,14 @@ pub fn decay_overheal(health: u8, tick: lg_core::Tick, tick_hz: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::combat::{LAUNCHER, RIFLE, WEAPONS, absorb_damage};
+    use crate::combat::{LAUNCHER, Loadout, RIFLE, absorb_damage};
     use lg_core::Tick;
 
     fn vitals(health: u8) -> Vitals {
         Vitals {
             health,
             armor: 0,
-            weapon: WeaponState::spawn(),
+            weapon: WeaponState::spawn_with(&WeaponTable::builtin(), &Loadout::default()),
         }
     }
 
@@ -272,15 +274,18 @@ mod tests {
             overheal: true,
         };
         let mut v = vitals(90);
-        assert!(apply_pickup(&small, &mut v));
+        assert!(apply_pickup(&WeaponTable::builtin(), &small, &mut v));
         assert_eq!(v.health, 100, "normal health caps at 100");
-        assert!(!apply_pickup(&small, &mut v), "full: not taken");
-        assert!(apply_pickup(&mega, &mut v));
+        assert!(
+            !apply_pickup(&WeaponTable::builtin(), &small, &mut v),
+            "full: not taken"
+        );
+        assert!(apply_pickup(&WeaponTable::builtin(), &mega, &mut v));
         assert_eq!(v.health, 200);
-        assert!(!apply_pickup(&mega, &mut v));
+        assert!(!apply_pickup(&WeaponTable::builtin(), &mega, &mut v));
         let mut v = vitals(150);
         assert!(
-            !apply_pickup(&small, &mut v),
+            !apply_pickup(&WeaponTable::builtin(), &small, &mut v),
             "overhealed: small health useless"
         );
     }
@@ -303,10 +308,22 @@ mod tests {
     #[test]
     fn armor_caps_and_absorbs_two_thirds() {
         let mut v = vitals(100);
-        assert!(apply_pickup(&PickupKind::Armor { amount: 50 }, &mut v));
-        assert!(apply_pickup(&PickupKind::Armor { amount: 80 }, &mut v));
+        assert!(apply_pickup(
+            &WeaponTable::builtin(),
+            &PickupKind::Armor { amount: 50 },
+            &mut v
+        ));
+        assert!(apply_pickup(
+            &WeaponTable::builtin(),
+            &PickupKind::Armor { amount: 80 },
+            &mut v
+        ));
         assert_eq!(v.armor, MAX_ARMOR);
-        assert!(!apply_pickup(&PickupKind::Armor { amount: 5 }, &mut v));
+        assert!(!apply_pickup(
+            &WeaponTable::builtin(),
+            &PickupKind::Armor { amount: 5 },
+            &mut v
+        ));
         assert_eq!(absorb_damage(25, 100), (8, 17));
         assert_eq!(absorb_damage(25, 5), (20, 5));
         assert_eq!(absorb_damage(25, 0), (25, 0));
@@ -319,6 +336,7 @@ mod tests {
         let mut v = vitals(100);
         assert!(!v.weapon.owns(LAUNCHER));
         assert!(apply_pickup(
+            &WeaponTable::builtin(),
             &PickupKind::Ammo {
                 weapon: LAUNCHER,
                 amount: 5
@@ -326,13 +344,21 @@ mod tests {
             &mut v
         ));
         assert_eq!(v.weapon.reserve[1], 5, "rockets without the launcher");
-        assert!(apply_pickup(&PickupKind::Weapon { slot: LAUNCHER }, &mut v));
+        assert!(apply_pickup(
+            &WeaponTable::builtin(),
+            &PickupKind::Weapon { slot: LAUNCHER },
+            &mut v
+        ));
         assert!(v.weapon.owns(LAUNCHER));
-        assert_eq!(v.weapon.ammo[1], WEAPONS[1].magazine);
-        assert_eq!(v.weapon.reserve[1], WEAPONS[1].spawn_reserve.max(5));
-        let rifle_max = WEAPONS[usize::from(RIFLE)].max_reserve;
+        assert_eq!(v.weapon.ammo[1], WeaponTable::builtin().weapons[1].magazine);
+        assert_eq!(
+            v.weapon.reserve[1],
+            WeaponTable::builtin().weapons[1].spawn_reserve.max(5)
+        );
+        let rifle_max = WeaponTable::builtin().weapons[usize::from(RIFLE)].max_reserve;
         v.weapon.reserve[0] = rifle_max;
         assert!(!apply_pickup(
+            &WeaponTable::builtin(),
             &PickupKind::Ammo {
                 weapon: RIFLE,
                 amount: 30

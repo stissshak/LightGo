@@ -985,3 +985,67 @@ fn prefab_tools_build_instance_override_and_edit() {
     assert!(err.contains("nope"), "{err}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn game_data_files_are_read_validated_and_written() {
+    let root = temp_root("game_data");
+    let mut s = offline_server(&root);
+    // No file yet: the engine defaults, with a schema.
+    let w = ok(&mut s, "get_game_data", json!({"kind": "weapons"}));
+    assert_eq!(w["exists"], false);
+    assert_eq!(w["file"], "weapons.json");
+    assert_eq!(w["data"]["weapons"][0]["name"], "rifle");
+    assert!(w["schema"].is_object());
+
+    // Make the rifle hit harder and write it.
+    let mut data = w["data"].clone();
+    data["weapons"][0]["damage"] = json!(40.0);
+    let r = ok(
+        &mut s,
+        "set_game_data",
+        json!({"kind": "weapons", "data": data}),
+    );
+    assert_eq!(r["written"], true);
+    let text = std::fs::read_to_string(root.join("weapons.json")).unwrap();
+    let table = lg_engine::combat::WeaponTable::from_json(&text).unwrap();
+    assert_eq!(table.weapons[0].damage, 40.0);
+
+    // Invalid: nothing written, the error says why.
+    let mut bad = data.clone();
+    bad["weapons"][0]["fire_interval_ticks"] = json!(0);
+    let e = fails(
+        &mut s,
+        "set_game_data",
+        json!({"kind": "weapons", "data": bad}),
+    );
+    assert!(e.contains("fire_interval"), "{e}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("weapons.json")).unwrap(),
+        text
+    );
+
+    // Mode: partial data gets the defaults; out-of-range teams are refused.
+    let r = ok(
+        &mut s,
+        "set_game_data",
+        json!({"kind": "mode", "data": {"score_limit": 5, "teams": 2}}),
+    );
+    assert_eq!(r["data"]["score_limit"], 5);
+    assert_eq!(r["data"]["warmup_ticks"], 640);
+    fails(
+        &mut s,
+        "set_game_data",
+        json!({"kind": "mode", "data": {"teams": 9}}),
+    );
+    let m = ok(&mut s, "get_game_data", json!({"kind": "mode"}));
+    assert_eq!(m["exists"], true);
+    assert_eq!(m["data"]["teams"], 2);
+    // Paths stay in the project.
+    fails(
+        &mut s,
+        "get_game_data",
+        json!({"kind": "mode", "file": "../mode.json"}),
+    );
+    fails(&mut s, "get_game_data", json!({"kind": "rockets"}));
+    let _ = std::fs::remove_dir_all(&root);
+}

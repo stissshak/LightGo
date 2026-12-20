@@ -48,6 +48,13 @@ pub struct HudState {
     pub fps: f32,
     /// Show the FPS / network line (the client hides it: the perf overlay has it).
     pub show_status: bool,
+    /// The game mode's one-line state, top center ("Deathmatch  WARMUP  0:07"); empty =
+    /// no mode: hidden.
+    pub match_line: String,
+    /// Scoreboard lines (`lg_game::Scoreboard::lines`), shown while
+    /// [`HudState::show_scoreboard`] (Tab held, or the match just ended).
+    pub scoreboard: Vec<String>,
+    pub show_scoreboard: bool,
 }
 
 impl HudState {
@@ -69,6 +76,9 @@ impl HudState {
             net_status: net_status.to_owned(),
             fps,
             show_status: true,
+            match_line: String::new(),
+            scoreboard: Vec::new(),
+            show_scoreboard: false,
         }
     }
 
@@ -101,6 +111,9 @@ impl HudState {
             net_status: net_status.to_owned(),
             fps,
             show_status: true,
+            match_line: "Deathmatch  #1  PLAYING  4:32  (to 20)".to_owned(),
+            scoreboard: Vec::new(),
+            show_scoreboard: false,
         }
     }
 }
@@ -199,6 +212,16 @@ pub fn build_overlay(hud: &HudState, size: (u32, u32)) -> Overlay {
         ammo(&mut o, ui, margin, hud);
     }
     kill_feed(&mut o, ui, margin, &hud.kill_feed);
+    if !hud.match_line.is_empty() {
+        let size = text_size(&hud.match_line, ui);
+        // Below the perf overlay's two lines (F3), which start at the top left.
+        let pos = o.anchored(Anchor::Top, size, Vec2::new(0.0, 40.0 * px));
+        panel(&mut o, pos, size, px);
+        o.text_shadowed(pos, &hud.match_line, ui, Color::rgb(0.9, 0.9, 0.9));
+    }
+    if hud.show_scoreboard && !hud.scoreboard.is_empty() {
+        scoreboard(&mut o, ui, &hud.scoreboard);
+    }
     if hud.show_status {
         // 0 = not measured yet (the first second).
         let fps = if hud.fps > 0.0 {
@@ -383,6 +406,33 @@ fn kill_feed(o: &mut Overlay, ui: u32, margin: Vec2, feed: &[String]) {
             Color::WHITE
         };
         o.text_shadowed(pos, line, ui, color);
+    }
+}
+
+/// The scoreboard (Tab): one panel in the middle of the screen, header line in yellow,
+/// our own row (marked `*` by `lg_game::Scoreboard::lines`) highlighted.
+fn scoreboard(o: &mut Overlay, ui: u32, lines: &[String]) {
+    let px = ui as f32;
+    let scale = 2 * ui;
+    let line_step = 12.0 * 2.0 * px;
+    let width = lines
+        .iter()
+        .map(|l| text_size(l, scale).x)
+        .fold(0.0, f32::max);
+    let size = Vec2::new(width, line_step * lines.len() as f32 - 4.0 * 2.0 * px);
+    let pos = o.anchored(Anchor::Center, size, Vec2::ZERO);
+    let pad = Vec2::splat(8.0 * px);
+    o.rect(pos - pad, size + 2.0 * pad, Color::BLACK.with_alpha(0.6));
+    for (i, line) in lines.iter().enumerate() {
+        let color = if i == 0 {
+            Color::rgb(1.0, 0.85, 0.3)
+        } else if line.contains('*') {
+            Color::rgb(0.5, 1.0, 0.6)
+        } else {
+            Color::WHITE
+        };
+        let at = Vec2::new(pos.x, pos.y + i as f32 * line_step).round();
+        o.text_shadowed(at, line, scale, color);
     }
 }
 

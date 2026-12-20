@@ -206,6 +206,22 @@ impl Session for NetGame {
         if !matches!(self.session.status(), NetStatus::Playing(_)) {
             return;
         }
+        // The match (replicated `MatchState` + scores; nothing without a game mode).
+        let board = self.session.scoreboard();
+        if board.state.is_some() {
+            let now = self
+                .session
+                .replication()
+                .current_tick()
+                .unwrap_or_default();
+            let lines = board.lines(now, lg_game::TICK_RATE_HZ, self.session.player_id());
+            hud.match_line = lines.first().cloned().unwrap_or_default();
+            hud.show_scoreboard = board
+                .state
+                .as_ref()
+                .is_some_and(|m| m.phase == lg_game::MatchPhase::Ended);
+            hud.scoreboard = lines;
+        }
         let c = self.session.hud();
         let me = c.player_id;
         let name = |id: u32| {
@@ -222,7 +238,7 @@ impl Session for NetGame {
         hud.ammo_reserve = u32::from(c.reserve);
         hud.armor = f32::from(c.armor);
         hud.reloading = c.reloading;
-        hud.weapon_name = capitalize(c.weapon_name);
+        hud.weapon_name = capitalize(&c.weapon_name);
         hud.alive = c.alive;
         hud.respawn_in_secs = c.respawn_in_secs.unwrap_or(0.0);
         hud.hit_marker_age = c.hit_markers.last().map(|h| h.age_secs);
@@ -250,6 +266,10 @@ impl Session for NetGame {
 
     fn drain_sounds(&mut self) -> Vec<lg_game::GameSound> {
         self.session.drain_sounds()
+    }
+
+    fn weapons(&self) -> std::sync::Arc<lg_engine::combat::WeaponTable> {
+        std::sync::Arc::clone(self.session.weapons())
     }
 
     fn own_movement(&self) -> Option<lg_engine::MoveState> {
@@ -358,6 +378,12 @@ impl Session for NetGame {
                     id.0
                 )
             }
+            NetStatus::Rejected => format!(
+                "{} - {} refused: {}",
+                lg_game::project::name(),
+                self.server,
+                self.session.rejected().unwrap_or("?")
+            ),
             NetStatus::Disconnected(why) => {
                 format!(
                     "{} - disconnected from {} ({why:?})",

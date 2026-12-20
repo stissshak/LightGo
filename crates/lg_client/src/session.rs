@@ -100,6 +100,11 @@ pub trait Session {
         Vec::new()
     }
 
+    /// The weapon table in use (shot sounds by name). Online: the server's.
+    fn weapons(&self) -> std::sync::Arc<lg_engine::combat::WeaponTable> {
+        lg_game::weapons()
+    }
+
     /// The local player's movement state for footsteps (`audio.rs`), `None` while there
     /// is no live player to move (connecting, dead).
     fn own_movement(&self) -> Option<MoveState> {

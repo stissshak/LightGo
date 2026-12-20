@@ -36,8 +36,15 @@
 //! [`ServerReplication::push_event`] (per client). It also tells us when a player must not
 //! act ([`ServerReplication::set_frozen`]: dead) and reads which input was applied
 //! ([`ServerReplication::applied_input`]) to fire weapons.
+//!
+//! The game's replicated components (`#[derive(Replicate)]`, `lg_game::replicate`) come
+//! in as opaque [`NetEntity`] lists ([`ServerReplication::set_replicated`]); each
+//! client's snapshot carries the ones relevant to it
+//! ([`ServerReplication::set_relevant`]), delta coded per component against the
+//! client's acked baseline and limited to what fits the snapshot (see
+//! [`ServerReplication::build_snapshot`]).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use lg_core::Tick;
 use lg_engine::{
@@ -47,9 +54,10 @@ use lg_math::Vec3;
 
 use super::DecodeError;
 use super::messages::{
-    GameEvent, InputMessage, ItemStates, MAX_SNAPSHOT_EVENTS, OwnCombat, ProjectileState,
-    PublicCombat, RemotePlayer, Snapshot,
+    GameEvent, InputMessage, ItemStates, MAX_NET_ENTITIES, MAX_SNAPSHOT_EVENTS, NetEntity,
+    OwnCombat, ProjectileState, PublicCombat, RemotePlayer, Snapshot,
 };
+use crate::transport::MAX_MESSAGE_SIZE;
 
 /// Identifies a connected client (and its player). Assigned by the transport/integration.
 pub type ClientId = u32;
@@ -128,6 +136,9 @@ struct ClientSlot {
     public: PublicCombat,
     /// Events not yet known to be received (see `GameEvent`), oldest first.
     events: VecDeque<GameEvent>,
+    /// Replicated entity ids this client may see; `None` = all (see
+    /// [`ServerReplication::set_relevant`]).
+    relevant: Option<BTreeSet<u32>>,
 }
 
 /// The server half of replication. Owns each player's authoritative [`MoveState`].
@@ -145,6 +156,8 @@ pub struct ServerReplication {
     volumes: GameplayVolumes,
     /// Pickup availability, the same for everyone (set by the game's pickup rules).
     items: ItemStates,
+    /// The game's replicated entities, sorted by id (see [`NetEntity`]).
+    replicated: Vec<NetEntity>,
 }
 
 const MISSED_LOG: usize = 64;
@@ -170,6 +183,32 @@ impl ServerReplication {
             projectiles: Vec::new(),
             volumes: GameplayVolumes::default(),
             items: ItemStates::default(),
+            replicated: Vec::new(),
+        }
+    }
+
+    /// The game's replicated entities as of this tick (any order; sorted here, duplicate
+    /// ids dropped, at most [`MAX_NET_ENTITIES`]).
+    pub fn set_replicated(&mut self, mut entities: Vec<NetEntity>) {
+        entities.sort_by_key(|e| e.id);
+        entities.dedup_by_key(|e| e.id);
+        entities.truncate(MAX_NET_ENTITIES);
+        self.replicated = entities;
+    }
+
+    /// The replicated entities (sorted by id).
+    #[must_use]
+    pub fn replicated(&self) -> &[NetEntity] {
+        &self.replicated
+    }
+
+    /// Interest management hook: client `id` only receives the replicated entities whose
+    /// ids are in `ids` (`None` = everything, the default). An entity that stops being
+    /// relevant is despawned on that client like a removed one. `lg_game` fills this from
+    /// `GamePlugin::is_relevant` (a stub today: everything is relevant).
+    pub fn set_relevant(&mut self, id: ClientId, ids: Option<BTreeSet<u32>>) {
+        if let Some(c) = self.clients.get_mut(&id) {
+            c.relevant = ids;
         }
     }
 
@@ -229,6 +268,7 @@ impl ServerReplication {
                 own_combat: None,
                 public: PublicCombat::default(),
                 events: VecDeque::new(),
+                relevant: None,
             },
         );
     }
@@ -455,18 +495,43 @@ impl ServerReplication {
             projectiles: self.projectiles.clone(),
             events,
             items: self.items,
+            replicated: self
+                .replicated
+                .iter()
+                .filter(|e| c.relevant.as_ref().is_none_or(|r| r.contains(&e.id)))
+                .cloned()
+                .collect(),
         })
     }
 
     /// Build, encode and remember the snapshot of the current tick for client `id`.
     /// Returns `(snapshot tick, payload)`; the tick identifies the snapshot in
     /// [`ServerReplication::on_snapshot_acked`].
+    ///
+    /// Replicated components share the message with everything else, and a snapshot must
+    /// fit one message ([`MAX_MESSAGE_SIZE`]). So when the replicated *changes* don't fit,
+    /// only the first ones (by entity id) are sent this time, and the remembered snapshot
+    /// says exactly what was sent: its replicated list is "the baseline's plus the changes
+    /// that made it". The rest goes out in the next snapshots, which diff against it. The
+    /// client always holds a consistent (if slightly behind) copy.
     pub fn build_snapshot(&mut self, id: ClientId) -> Option<(Tick, Vec<u8>)> {
-        let snap = self.snapshot_for(id)?;
+        let mut snap = self.snapshot_for(id)?;
         let history = self.cfg.snapshot_history;
         let c = self.clients.get_mut(&id)?;
         let baseline = c.acked.and_then(|t| c.sent.iter().find(|s| s.tick == t));
-        let bytes = snap.encode(baseline);
+        let mut bytes = snap.encode(baseline);
+        if bytes.len() > MAX_MESSAGE_SIZE {
+            // The baseline `encode` really used (it ignores baselines that are too old).
+            let usable = baseline.filter(|b| {
+                b.tick < snap.tick && snap.tick.0 - b.tick.0 <= super::messages::MAX_BASELINE_AGE
+            });
+            let base_ents: &[NetEntity] = usable.map_or(&[], |b| &b.replicated);
+            let wanted = std::mem::replace(&mut snap.replicated, base_ents.to_vec());
+            let without = snap.encode(baseline).len();
+            let budget = MAX_MESSAGE_SIZE.saturating_sub(without + 16);
+            snap.replicated = limit_changes(base_ents, &wanted, budget);
+            bytes = snap.encode(baseline);
+        }
         let is_full = super::Snapshot::peek_header(&bytes).is_ok_and(|(_, b)| b.is_none());
         c.stats.snapshots_sent += 1;
         c.stats.snapshot_bytes += bytes.len() as u64;
@@ -507,6 +572,38 @@ impl ServerReplication {
             }
         }
     }
+}
+
+/// `base` moved toward `wanted`: whole-entity changes (new, changed or gone) in id order,
+/// as long as their estimated size fits `budget` bytes. Entities not taken keep their
+/// baseline version (or stay absent / present).
+fn limit_changes(base: &[NetEntity], wanted: &[NetEntity], budget: usize) -> Vec<NetEntity> {
+    let find = |list: &[NetEntity], id: u32| {
+        list.binary_search_by_key(&id, |e| e.id)
+            .ok()
+            .map(|i| list[i].clone())
+    };
+    let mut ids: Vec<u32> = wanted.iter().chain(base).map(|e| e.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut spent = 0;
+    let mut out = Vec::with_capacity(wanted.len());
+    for id in ids {
+        let (w, b) = (find(wanted, id), find(base, id));
+        let keep = if w == b {
+            w
+        } else {
+            let cost = w.as_ref().map_or(6, NetEntity::full_size);
+            if spent + cost <= budget {
+                spent += cost;
+                w
+            } else {
+                b
+            }
+        };
+        out.extend(keep);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -650,6 +747,47 @@ mod tests {
             events,
             vec![ev(t2.0)],
             "the acked snapshot carried the first"
+        );
+    }
+
+    #[test]
+    fn replicated_changes_beyond_the_budget_arrive_over_several_snapshots() {
+        let world = AabbWorld::with_ground(0.0);
+        let mut server = ServerReplication::new(ServerConfig::default(), MoveConfig::default());
+        server.connect(1, Vec3::ZERO);
+        // 100 entities x ~40 bytes = ~4 KB of replicated state: 4 messages' worth.
+        let all: Vec<NetEntity> = (0..100)
+            .map(|id| NetEntity {
+                id,
+                components: vec![(0, vec![id as u8; 32])],
+            })
+            .collect();
+        server.set_replicated(all.clone());
+        let mut client_base: Option<Snapshot> = None;
+        let mut rounds = 0;
+        loop {
+            server.tick(&world);
+            let (tick, bytes) = server.build_snapshot(1).unwrap();
+            assert!(bytes.len() <= MAX_MESSAGE_SIZE, "{} bytes", bytes.len());
+            let snap = Snapshot::decode(&bytes, client_base.as_ref()).unwrap();
+            server.on_snapshot_acked(1, tick);
+            rounds += 1;
+            let done = snap.replicated == all;
+            client_base = Some(snap);
+            if done {
+                break;
+            }
+            assert!(rounds < 10, "never converged");
+        }
+        assert!((4..=6).contains(&rounds), "{rounds} snapshots");
+        // Relevance: an entity filtered out disappears from that client's view.
+        server.set_relevant(1, Some([3, 4].into_iter().collect()));
+        server.tick(&world);
+        let (_, bytes) = server.build_snapshot(1).unwrap();
+        let snap = Snapshot::decode(&bytes, client_base.as_ref()).unwrap();
+        assert_eq!(
+            snap.replicated.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [3, 4]
         );
     }
 }

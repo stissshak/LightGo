@@ -16,21 +16,29 @@
 //!                  2. step existing rockets (current positions, not rewound) -> explosions
 //!                  3. every player's weapon_step with the input just simulated -> shots
 //!                     (hitscan: rewound check; launcher: spawn a rocket)
-//!                  4. apply all damage of this tick -> hit/hurt events, deaths, kill feed
-//!                  5. knockback (changes velocity: the next movement tick uses it)
+//!                  -> returns this tick's damage as a list of `DamageEvent`s
+//! (the caller, `GameServer`, runs the game's `on_damage` hooks on each one: modify,
+//!  cancel; see `crate::rules`)
+//! apply_damage(t): 4. each surviving event -> hit/hurt events, deaths, kill feed
+//! finish_tick(t):  5. knockback of the surviving events (changes velocity: the next
+//!                     movement tick uses it)
 //!                  6. publish combat state + projectiles to replication for snapshots
 //! ```
+//!
+//! The weapon numbers come from the game's [`WeaponTable`] (an `Arc`, shared with the
+//! welcome message the clients predict from).
 //!
 //! Why collect damage first and apply it in step 4? Fairness: two players who shoot each
 //! other on the same tick both hit (a "trade"), no matter whose id is lower. Everyone's
 //! weapon fires based on the state at the *start* of the tick.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use lg_core::Tick;
 use lg_engine::combat::{
-    FireMode, Hitboxes, ImpactKind, Loadout, MAX_HEALTH, Projectile, RESPAWN_TICKS, WEAPONS,
-    WeaponState, absorb_damage, hitboxes, raycast_world, shot_direction, splash_factor,
+    FireMode, Hitboxes, ImpactKind, Loadout, MAX_HEALTH, Projectile, RESPAWN_TICKS, WeaponState,
+    WeaponTable, absorb_damage, hitboxes, raycast_world, shot_direction, splash_factor,
     step_projectile, weapon_step,
 };
 use lg_engine::{AabbWorld, MoveConfig, MoveState};
@@ -41,6 +49,7 @@ use lg_net::replication::{
 };
 
 use crate::lagcomp::{LagCompensation, Pose};
+use crate::rules::{DamageEvent, DamageKind, KillEvent};
 use crate::spawn::respawn_point;
 
 /// Knockback can't push anyone faster than this (m/s): stacked explosions would otherwise
@@ -69,7 +78,7 @@ impl Default for Fighter {
             health: MAX_HEALTH,
             armor: 0,
             respawn_tick: None,
-            weapon: WeaponState::spawn(),
+            weapon: WeaponState::default(),
             kills: 0,
             deaths: 0,
             fire_seq: 0,
@@ -83,11 +92,11 @@ impl Fighter {
         self.respawn_tick.is_none()
     }
 
-    /// A fresh fighter with `loadout`'s weapons.
+    /// A fresh fighter with `loadout`'s weapons from `table`.
     #[must_use]
-    pub fn spawn(loadout: &Loadout) -> Self {
+    pub fn spawn(table: &WeaponTable, loadout: &Loadout) -> Self {
         Self {
-            weapon: WeaponState::spawn_with(loadout),
+            weapon: WeaponState::spawn_with(table, loadout),
             ..Self::default()
         }
     }
@@ -136,15 +145,6 @@ pub struct CombatOutbox {
     pub reliable: Vec<ReliableMessage>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Damage {
-    attacker: u32,
-    victim: u32,
-    amount: u8,
-    weapon: u8,
-    headshot: bool,
-}
-
 /// All combat state of a running game.
 pub struct Combat {
     fighters: BTreeMap<u32, Fighter>,
@@ -156,6 +156,9 @@ pub struct Combat {
     tick_hz: u32,
     stats: CombatStats,
     loadout: Loadout,
+    weapons: Arc<WeaponTable>,
+    /// Ticks from death to respawn (game modes change it: `crate::rules::ModeConfig`).
+    respawn_ticks: u32,
 }
 
 fn to_damage(x: f32) -> u8 {
@@ -175,10 +178,62 @@ impl Combat {
             dt: 1.0 / tick_hz.max(1) as f32,
             tick_hz: tick_hz.max(1),
             stats: CombatStats::default(),
-            // The installed game's starting weapons (`crate::loadout`), the same value on
-            // the server and every client of this build.
+            // The installed game's starting weapons (`crate::loadout`); clients get the
+            // server's in the welcome message.
             loadout: crate::loadout(),
+            weapons: crate::weapons(),
+            respawn_ticks: RESPAWN_TICKS,
         }
+    }
+
+    /// Use this weapon table (default: [`crate::weapons`]). Set it before players join:
+    /// clients learn the table in the welcome message.
+    pub fn set_weapons(&mut self, weapons: Arc<WeaponTable>) {
+        self.weapons = weapons;
+    }
+
+    /// The weapon table in use.
+    #[must_use]
+    pub fn weapons(&self) -> &Arc<WeaponTable> {
+        &self.weapons
+    }
+
+    /// Ticks from death to respawn for future deaths (default 3 s).
+    pub fn set_respawn_ticks(&mut self, ticks: u32) {
+        self.respawn_ticks = ticks.max(1);
+    }
+
+    /// Respawn player `id` at the start of tick `at` (dead or alive: a living player is
+    /// "killed" without a death being counted and freezes until then; used by game modes
+    /// to restart a match). `None` respawns on the next tick (see `before_tick`).
+    pub fn schedule_respawn(&mut self, id: u32, at: Tick, rep: &mut ServerReplication) {
+        if let Some(f) = self.fighters.get_mut(&id) {
+            f.respawn_tick = Some(at);
+            rep.set_frozen(id, true);
+            rep.set_combat(id, f.own(), f.public());
+        }
+    }
+
+    /// Reset everyone's kill and death counters (a new match).
+    pub fn reset_counters(&mut self, rep: &mut ServerReplication) {
+        for (&id, f) in &mut self.fighters {
+            f.kills = 0;
+            f.deaths = 0;
+            rep.set_combat(id, f.own(), f.public());
+        }
+    }
+
+    /// Publish player `id`'s combat state after a change made through
+    /// [`Combat::fighter_mut`].
+    pub fn publish(&self, id: u32, rep: &mut ServerReplication) {
+        if let Some(f) = self.fighters.get(&id) {
+            rep.set_combat(id, f.own(), f.public());
+        }
+    }
+
+    /// Ids of all fighters (ascending).
+    pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.fighters.keys().copied()
     }
 
     /// The weapons players (re)spawn with. Clients must use the same loadout
@@ -212,7 +267,7 @@ impl Combat {
             armor: f.armor,
             weapon: f.weapon,
         };
-        if !lg_engine::pickup::apply_pickup(kind, &mut v) {
+        if !lg_engine::pickup::apply_pickup(&self.weapons, kind, &mut v) {
             return false;
         }
         f.health = v.health;
@@ -230,7 +285,7 @@ impl Combat {
     /// A new player joins, alive with full health. Publishes the state right away so the
     /// very first snapshot carries it.
     pub fn add_player(&mut self, id: u32, rep: &mut ServerReplication) {
-        let f = Fighter::spawn(&self.loadout);
+        let f = Fighter::spawn(&self.weapons, &self.loadout);
         rep.set_combat(id, f.own(), f.public());
         self.fighters.insert(id, f);
     }
@@ -290,7 +345,7 @@ impl Combat {
                     kills: f.kills,
                     deaths: f.deaths,
                     fire_seq: f.fire_seq,
-                    ..Fighter::spawn(&self.loadout)
+                    ..Fighter::spawn(&self.weapons, &self.loadout)
                 };
                 rep.set_combat(id, f.own(), f.public());
             }
@@ -302,14 +357,17 @@ impl Combat {
         }
     }
 
-    /// Everything combat does after movement simulated `tick`: see the module docs.
+    /// Steps 1-3 after movement simulated `tick` (see the module docs): hitboxes,
+    /// rockets, weapons. Returns this tick's damage, in a deterministic order (rocket
+    /// explosions first, then hitscan hits, each in player-id order), for the caller to
+    /// pass through the game's hooks and then to [`Combat::apply_damage`] +
+    /// [`Combat::finish_tick`].
     pub fn after_tick(
         &mut self,
         tick: Tick,
         rep: &mut ServerReplication,
         world: &AabbWorld,
-        out: &mut CombatOutbox,
-    ) {
+    ) -> Vec<DamageEvent> {
         let ids: Vec<u32> = rep.client_ids().collect();
 
         // 1. Poses for lag compensation (after movement, alive as of the tick's start).
@@ -335,29 +393,20 @@ impl Combat {
         self.history.record(tick, poses);
         let alive_now: BTreeSet<u32> = current.iter().map(|&(id, _)| id).collect();
 
-        let mut damage: Vec<Damage> = Vec::new();
-        let mut knockback: Vec<(u32, Vec3)> = Vec::new();
+        let mut damage: Vec<DamageEvent> = Vec::new();
 
         // 2. Rockets in flight. They test the *current* hitboxes: a rocket is a server
         // entity everyone sees (late) at the same place, there is no single "what the
         // shooter saw" to rewind to. See docs/learn/07.
         let mut flying = Vec::with_capacity(self.projectiles.len());
         for p in std::mem::take(&mut self.projectiles) {
-            let (moved, impact) = step_projectile(&p, tick, world, &current, self.dt);
+            let (moved, impact) =
+                step_projectile(&self.weapons, &p, tick, world, &current, self.dt);
             match impact {
                 None => flying.push(moved),
                 Some(i) if i.kind == ImpactKind::Expired => {}
                 Some(i) => {
-                    self.explode(
-                        tick,
-                        i.point,
-                        &p,
-                        &current,
-                        world,
-                        rep,
-                        &mut damage,
-                        &mut knockback,
-                    );
+                    self.explode(tick, i.point, &p, &current, world, rep, &mut damage);
                 }
             }
         }
@@ -372,15 +421,15 @@ impl Combat {
             let Some(f) = self.fighters.get_mut(&id) else {
                 continue;
             };
-            let (weapon, shot) = weapon_step(&f.weapon, &input, f.alive());
+            let (weapon, shot) = weapon_step(&self.weapons, &f.weapon, &input, f.alive());
             f.weapon = weapon;
             let Some(shot) = shot else {
                 continue;
             };
             f.fire_seq = f.fire_seq.wrapping_add(1);
             let eye = state.eye_position();
-            let dir = shot_direction(state.yaw, state.pitch, shot, tick, id);
-            let def = &WEAPONS[usize::from(shot.weapon)];
+            let dir = shot_direction(&self.weapons, state.yaw, state.pitch, shot, tick, id);
+            let def = self.weapons.def(shot.weapon);
             match def.fire {
                 FireMode::Hitscan(h) => {
                     self.stats.hitscan_shots += 1;
@@ -409,18 +458,22 @@ impl Combat {
                         } else {
                             1.0
                         };
-                        damage.push(Damage {
+                        damage.push(DamageEvent {
+                            tick,
                             attacker: id,
                             victim: hit.victim,
                             amount: to_damage(def.damage * mult * h.falloff(hit.distance)),
                             weapon: shot.weapon,
                             headshot,
+                            kind: DamageKind::Hitscan,
+                            knockback: Vec3::ZERO,
                         });
                     }
                 }
                 FireMode::Projectile(_) => {
                     let pid = self.allocate_projectile_id();
-                    if let Some(p) = Projectile::launch(pid, shot.weapon, id, tick, eye, dir) {
+                    let p = Projectile::launch(&self.weapons, pid, shot.weapon, id, tick, eye, dir);
+                    if let Some(p) = p {
                         self.stats.rockets_fired += 1;
                         self.projectiles.push(p);
                     }
@@ -428,14 +481,26 @@ impl Combat {
             }
         }
 
-        // 4. Damage, deaths, kill feed.
-        for d in damage {
-            self.apply_damage(tick, d, rep, out);
-        }
+        damage
+    }
 
+    /// Steps 5-6 (see the module docs): knockback from the damage that was applied
+    /// (`applied`: the events that survived the hooks, in order), overheal decay, and
+    /// publishing the combat state for snapshots.
+    pub fn finish_tick(
+        &mut self,
+        tick: Tick,
+        applied: &[DamageEvent],
+        rep: &mut ServerReplication,
+    ) {
         // 5. Knockback: a velocity change, so it belongs to the authoritative movement
         // state. The owning client can't predict it (it doesn't know where the rocket
         // explodes until the server says), so it gets one correction per knockback.
+        // Only explosions push (hitscan carries no knockback).
+        let knockback = applied
+            .iter()
+            .filter(|d| d.kind == DamageKind::Splash)
+            .map(|d| (d.victim, d.knockback));
         for (id, dv) in knockback {
             if let Some(&s) = rep.state(id) {
                 let mut s = s;
@@ -496,14 +561,14 @@ impl Combat {
         targets: &[(u32, Hitboxes)],
         world: &AabbWorld,
         rep: &mut ServerReplication,
-        damage: &mut Vec<Damage>,
-        knockback: &mut Vec<(u32, Vec3)>,
+        damage: &mut Vec<DamageEvent>,
     ) {
-        let Some(def) = p.def() else {
+        let weapons = Arc::clone(&self.weapons);
+        let Some(def) = p.def(&weapons) else {
             return;
         };
         self.stats.explosions += 1;
-        let weapon = &WEAPONS[usize::from(p.weapon)];
+        let weapon = weapons.def(p.weapon);
         for &(id, boxes) in targets {
             let f = splash_factor(center, &boxes, def);
             if f <= 0.0 {
@@ -520,16 +585,18 @@ impl Combat {
             }
             let own = id == p.owner;
             let scale = if own { def.self_damage_factor } else { 1.0 };
-            damage.push(Damage {
+            // Push away from the explosion (straight up if it went off at their center).
+            let push = if dist > 1e-4 { to / dist } else { Vec3::Y };
+            damage.push(DamageEvent {
+                tick,
                 attacker: p.owner,
                 victim: id,
                 amount: to_damage(weapon.damage * f * scale),
                 weapon: p.weapon,
                 headshot: false,
+                kind: DamageKind::Splash,
+                knockback: push * (def.knockback * f),
             });
-            // Push away from the explosion (straight up if it went off at their center).
-            let push = if dist > 1e-4 { to / dist } else { Vec3::Y };
-            knockback.push((id, push * (def.knockback * f)));
         }
         let pos = quant::quantize_pos(center);
         let ids: Vec<u32> = rep.client_ids().collect();
@@ -547,18 +614,19 @@ impl Combat {
         }
     }
 
-    fn apply_damage(
+    /// Step 4 for one event (see the module docs): armor, health, hit/hurt events, and
+    /// on a kill the death, kill feed message and respawn schedule. Returns the kill, if
+    /// this damage killed. Damage to a dead or unknown player does nothing.
+    pub fn apply_damage(
         &mut self,
-        tick: Tick,
-        d: Damage,
+        d: &DamageEvent,
         rep: &mut ServerReplication,
         out: &mut CombatOutbox,
-    ) {
-        let Some(victim) = self.fighters.get_mut(&d.victim) else {
-            return;
-        };
+    ) -> Option<KillEvent> {
+        let tick = d.tick;
+        let victim = self.fighters.get_mut(&d.victim)?;
         if !victim.alive() {
-            return; // already killed earlier this tick: no double kills
+            return None; // already killed earlier this tick: no double kills
         }
         self.stats.damage_events += 1;
         // Armor first (it absorbs 2/3 of the hit while it lasts), the rest to health.
@@ -568,7 +636,7 @@ impl Combat {
         victim.health = victim.health.saturating_sub(to_health);
         let killed = victim.health == 0;
         if killed {
-            victim.respawn_tick = Some(Tick(tick.0 + RESPAWN_TICKS));
+            victim.respawn_tick = Some(Tick(tick.0 + self.respawn_ticks));
             victim.deaths = victim.deaths.saturating_add(1);
             // Dead players keep looking around but can't act (the client knows the rule
             // and applies it too, from the respawn tick in its snapshot).
@@ -612,6 +680,22 @@ impl Combat {
                 weapon: d.weapon,
                 headshot: d.headshot,
             });
+            return Some(KillEvent {
+                tick,
+                killer: d.attacker,
+                victim: d.victim,
+                weapon: d.weapon,
+                headshot: d.headshot,
+            });
+        }
+        None
+    }
+
+    /// Set player `id`'s respawn tick (dead players only; a game mode's respawn rule).
+    pub fn set_respawn_tick(&mut self, id: u32, at: Tick, rep: &mut ServerReplication) {
+        if let Some(f) = self.fighters.get_mut(&id).filter(|f| !f.alive()) {
+            f.respawn_tick = Some(at);
+            rep.set_combat(id, f.own(), f.public());
         }
     }
 }

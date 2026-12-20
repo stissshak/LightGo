@@ -7,8 +7,14 @@
 //! cargo run -- --connect 127.0.0.1:27015   # play on that server
 //! ```
 //!
-//! The whole game is [`game`]: data (name, folder, first level) plus plugins (code). The
-//! engine's guide to all of this: `docs/learn/21-game-projects.md` in the engine.
+//! The whole game is [`game`]: data (name, folder, first level, `weapons.json`,
+//! `mode.json`) plus plugins (code). The engine's guides: `docs/learn/21-game-projects.md`
+//! (projects) and `docs/learn/24-gameplay-framework.md` (weapons, server hooks, modes).
+//!
+//! Rules files (plain JSON, read at start; the server sends them to every client):
+//! - `weapons.json`: the weapons (damage, fire rate, recoil, rockets, ammo, sounds).
+//! - `mode.json`: the game mode: deathmatch, first to 20 (`"teams": 2` makes it team
+//!   deathmatch).
 
 use lightgo::prelude::*;
 
@@ -58,19 +64,44 @@ impl GamePlugin for SpinPlugin {
     }
 }
 
+/// A server rule of this game: stepping on a jump pad is worth 5 points (the
+/// `jump_pad` entity in `scenes/main.json`).
+///
+/// Server hooks (`on_*`) run only on the server, inside its 64 Hz tick, and never in
+/// client prediction: the score reaches every client through the replicated scoreboard
+/// (Tab). Like all simulation code they must be deterministic (no wall clock, no
+/// unseeded randomness).
+struct PadPoints;
+
+impl GamePlugin for PadPoints {
+    fn name(&self) -> &str {
+        "pad points"
+    }
+
+    fn on_trigger(&self, ctx: &mut ServerCtx<'_>, trigger: &TriggerEvent) {
+        if trigger.kind == TriggerKind::JumpPad {
+            ctx.add_score(trigger.player, 5);
+        }
+    }
+}
+
 /// The game: what the engine needs to know about it.
-fn game() -> Game {
+fn game() -> anyhow::Result<Game> {
     // `env!("CARGO_MANIFEST_DIR")` is this folder (where Cargo.toml is), baked in at
     // compile time: the engine looks for `scenes/` and `assets/` here first, then in the
     // engine's own folder (default meshes and sounds).
-    Game::new("{{NAME}}", env!("CARGO_MANIFEST_DIR"))
+    Ok(Game::new("{{NAME}}", env!("CARGO_MANIFEST_DIR"))
         .with_default_level("scenes/main.json")
-        .with_plugin(SpinPlugin)
+        .with_weapons_file("weapons.json")?
+        // Deathmatch or team deathmatch, from the file (`lightgo::lg_fpskit`).
+        .with_mode_file("mode.json")?
+        .with_plugin(PadPoints)
+        .with_plugin(SpinPlugin))
 }
 
 fn main() -> anyhow::Result<()> {
     // `client` (default), `server` or `editor`, picked from the command line.
-    lightgo::run(game())
+    lightgo::run(game()?)
 }
 
 #[cfg(test)]
@@ -84,11 +115,24 @@ mod tests {
     fn main_scene_loads() {
         let mut world = World::new();
         lightgo::lg_engine::reflect::register_world_types(&mut world);
-        game().register_types(world.registry_mut());
+        game().unwrap().register_types(world.registry_mut());
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/scenes/main.json");
         let text = std::fs::read_to_string(path).expect("scenes/main.json");
         let scene = lightgo::lg_command::Scene::from_json(&text).expect("a scene file");
+        // The scene places prefabs (`prefabs/`): read them from this folder.
+        world.insert_resource(lightgo::lg_command::PrefabLibrary::new(
+            lightgo::lg_command::ScenePaths::new(env!("CARGO_MANIFEST_DIR")),
+        ));
         lightgo::lg_command::load_scene(&mut world, &scene).expect("every component known");
         assert_eq!(world.query::<&Spinner>().count(), 1);
+    }
+
+    /// The rules files load: two weapons, deathmatch, and this game's plugins.
+    #[test]
+    fn rules_files_load() {
+        let game = game().unwrap();
+        assert_eq!(game.weapons.len(), 2);
+        let names: Vec<&str> = game.plugins.iter().map(|p| p.name()).collect();
+        assert_eq!(names, ["Deathmatch", "pad points", "spin"]);
     }
 }

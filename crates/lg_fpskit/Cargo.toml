@@ -1,0 +1,22 @@
+[package]
+name = "lg_fpskit"
+description = "LightGo's optional first-person-shooter kit: game modes (Deathmatch, Team Deathmatch) built on the engine's server hooks. The seed of moving shooter rules out of the core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Headless like lg_game: the dedicated server links it.
+[dependencies]
+lg_core.workspace = true
+lg_game.workspace = true
+log.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+lg_ecs.workspace = true
+lg_engine.workspace = true
+lg_net.workspace = true
+
+[lints]
+workspace = true

@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use lg_core::Tick;
-use lg_engine::combat::{LAUNCHER, Loadout, NUM_WEAPONS, WeaponState};
+use lg_engine::combat::{LAUNCHER, Loadout, MAX_WEAPONS, WeaponState};
 use lg_engine::demo::box_room;
 use lg_engine::{MoveConfig, PlayerInput, sim_math};
 use lg_game::{AimBot, BotConfig, GameServer, MAX_PLAYERS, NetSession, NetStatus};
@@ -56,16 +56,14 @@ fn setup() -> (GameServer, Vec<NetSession>) {
     let world = box_room();
     let mut server = GameServer::new(transport, world.clone());
     // These tests are about weapons, not pickups: everyone owns every weapon from the
-    // start (the pre-pickup rules). Server and clients must agree on the loadout.
+    // start (the pre-pickup rules). The clients learn the loadout in the welcome.
     server.set_loadout(Loadout::all());
 
     let sessions: Vec<NetSession> = (0..2)
         .map(|i| {
             let addr = SocketAddr::from(([10, 0, 0, 2 + i], 40_000));
             let socket: Box<dyn Socket> = Box::new(net.socket(addr));
-            let mut s = NetSession::with_socket(socket, server_addr, world.clone());
-            s.set_loadout(Loadout::all());
-            s
+            NetSession::with_socket(socket, server_addr, world.clone())
         })
         .collect();
     (server, sessions)
@@ -348,11 +346,13 @@ fn snapshot_fits_with_16_players_and_20_projectiles() {
             -18.0 * sim_math::cos(angle),
         );
         rep.connect(id, pos);
-        let mut weapon = WeaponState::spawn();
-        weapon.ammo = [17; NUM_WEAPONS];
-        weapon.reserve = [19; NUM_WEAPONS];
-        weapon.owned = 0b11;
-        weapon.cooldown = 5;
+        let weapon = WeaponState {
+            ammo: [17; MAX_WEAPONS],
+            reserve: [19; MAX_WEAPONS],
+            owned: 0b11,
+            cooldown: 5,
+            ..WeaponState::default()
+        };
         rep.set_combat(
             id,
             OwnCombat {

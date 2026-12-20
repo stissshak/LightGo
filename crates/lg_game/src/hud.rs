@@ -24,7 +24,7 @@ pub struct HitMarker {
 pub struct KillFeedEntry {
     pub killer: u32,
     pub victim: u32,
-    pub weapon: &'static str,
+    pub weapon: String,
     pub headshot: bool,
     /// You are the killer or the victim (highlight the line).
     pub involves_you: bool,
@@ -51,7 +51,7 @@ pub struct CombatHud {
     pub respawn_in_secs: Option<f32>,
     /// Selected weapon slot (0 = rifle, 1 = launcher) and its name.
     pub weapon_slot: u8,
-    pub weapon_name: &'static str,
+    pub weapon_name: String,
     /// Rounds in the magazine (predicted: drops the instant you fire) / magazine size.
     pub ammo: u8,
     pub magazine: u8,

@@ -35,6 +35,7 @@ pub mod messages;
 mod prediction;
 pub mod quant;
 mod server;
+pub mod welcome;
 
 #[cfg(test)]
 mod tests;
@@ -44,11 +45,13 @@ pub use clock::{ClockConfig, ClockSync};
 pub use interpolation::{InterpConfig, InterpState, InterpolationBuffer};
 pub use messages::{
     GameEvent, GameEventKind, InputMessage, ItemStates, MAX_INPUTS_PER_MESSAGE,
-    MAX_SNAPSHOT_EVENTS, MAX_SNAPSHOT_PLAYERS, MAX_SNAPSHOT_PROJECTILES, OwnCombat,
-    ProjectileState, PublicCombat, ReliableMessage, RemotePlayer, Snapshot, move_state_bits_eq,
+    MAX_SNAPSHOT_EVENTS, MAX_SNAPSHOT_PLAYERS, MAX_SNAPSHOT_PROJECTILES, MSG_HELLO, MSG_WELCOME,
+    NetEntity, OwnCombat, ProjectileState, PublicCombat, ReliableMessage, RemotePlayer, Snapshot,
+    move_state_bits_eq,
 };
 pub use prediction::{Prediction, Reconcile};
 pub use server::{ClientId, ClientStats as ServerClientStats, ServerConfig, ServerReplication};
+pub use welcome::{ComponentInfo, Hello, Welcome, WelcomeAssembler, WelcomeError};
 
 use lg_core::Tick;
 

@@ -7,6 +7,12 @@
 //!
 //! # One frame, in order
 //!
+//! 0. (Once, right after connecting.) The server's **welcome** arrives on the reliable
+//!    channel: its weapon table, movement tuning, loadout and replicated component table
+//!    (`lg_net::replication::welcome`). We check it (hash, every component type known
+//!    here), switch our prediction to exactly those rules, and answer `Hello::Ready`;
+//!    only then does the server let our player join. If we can't play by those rules we
+//!    answer `Hello::Reject` and disconnect ([`NetStatus::Rejected`]).
 //! 1. `transport.update(now)`: read datagrams, finish the handshake, notice timeouts.
 //! 2. `set_rtt`: the clock needs the round-trip time to know how far ahead of the server
 //!    we must run (our input for tick `t` must reach the server *before* it simulates `t`).
@@ -43,27 +49,40 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use std::sync::Arc;
+
 use lg_core::Tick;
-use lg_engine::{AabbWorld, PlayerInput};
+use lg_ecs::World;
+use lg_engine::combat::WeaponTable;
+use lg_engine::{AabbWorld, MoveConfig, PlayerInput};
 use lg_math::Vec3;
-use lg_net::replication::{self, ClientReplication, ReliableMessage, RemoteView, SnapshotEvent};
+use lg_net::replication::{
+    self, ClientReplication, Hello, MSG_WELCOME, ReliableMessage, RemoteView, SnapshotEvent,
+    Welcome, WelcomeAssembler,
+};
 use lg_net::transport::{
     self, Channel, Client, ClientEvent, ClientId, ClientState, ConnectionStats, DisconnectReason,
     SimConfig, Socket,
 };
+use lg_reflect::ReplicaRegistry;
 
 use crate::client_combat::{
     ClientCombat, ClientCombatStats, ExplosionView, ProjectileView, Tracer,
 };
 use crate::hud::CombatHud;
+use crate::replicate::ClientReplicator;
+use crate::rules::Scoreboard;
 use crate::{TICK_RATE_HZ, move_config};
 
 /// Where the connection is, for the window title and logs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetStatus {
     Connecting,
-    /// Connected, but no snapshot with our player yet (nothing to predict from).
+    /// Connected, but not playing yet: waiting for the welcome, or for the first
+    /// snapshot with our player (nothing to predict from).
     Joining(ClientId),
+    /// We could not accept the server's rules (see [`NetSession::rejected`]) and left.
+    Rejected,
     /// Connected and predicting our player.
     Playing(ClientId),
     Disconnected(DisconnectReason),
@@ -97,6 +116,18 @@ pub struct NetSession {
     combat: ClientCombat,
     /// `now` of the latest frame (for effect ages).
     last_now: Option<Instant>,
+    /// Welcome parts received so far.
+    assembler: WelcomeAssembler,
+    /// The accepted welcome and its content hash.
+    welcome: Option<(Welcome, u64)>,
+    /// Why we refused the server's welcome.
+    rejected: Option<String>,
+    /// Our replicated component types (checked against the welcome's table).
+    registry: ReplicaRegistry,
+    /// Mirror of the server's replicated entities (after the welcome).
+    replicator: Option<ClientReplicator>,
+    /// The level's volumes (kept to rebuild the prediction with the welcome's rules).
+    volumes: lg_engine::GameplayVolumes,
 }
 
 /// The clock gets the *lowest* RTT of the last [`RttFilter::WINDOW`], not the latest.
@@ -179,7 +210,134 @@ impl NetSession {
             rtt_filter: RttFilter::default(),
             combat: ClientCombat::new(move_config(), TICK_RATE_HZ),
             last_now: None,
+            assembler: WelcomeAssembler::default(),
+            welcome: None,
+            rejected: None,
+            registry: crate::project::replica_registry(),
+            replicator: None,
+            volumes: lg_engine::GameplayVolumes::default(),
         }
+    }
+
+    /// Our replicated component types (default: the installed game's). Set before
+    /// connecting completes (tests use it to play a client of another "game").
+    pub fn set_replica_registry(&mut self, registry: ReplicaRegistry) {
+        self.registry = registry;
+    }
+
+    /// The welcome arrived: check it, adopt its rules, answer.
+    fn on_welcome(&mut self, welcome: Welcome, hash: u64) {
+        let replicator =
+            match ClientReplicator::from_welcome(self.registry.clone(), &welcome.components) {
+                Ok(r) => r,
+                Err(reason) => return self.reject(reason),
+            };
+        if welcome.tick_hz != TICK_RATE_HZ {
+            return self.reject(format!(
+                "server runs at {} Hz, this client at {TICK_RATE_HZ}",
+                welcome.tick_hz
+            ));
+        }
+        if welcome.game != crate::project::name() {
+            log::warn!(
+                "Server plays {:?}, this client is {:?}: using the server's rules",
+                welcome.game,
+                crate::project::name()
+            );
+        }
+        // No snapshot has arrived yet (the server sends them only after our Ready), so
+        // the prediction can simply start over with the server's movement tuning.
+        self.replication = ClientReplication::new(
+            replication::ClientConfig {
+                tick_hz: TICK_RATE_HZ,
+                ..replication::ClientConfig::default()
+            },
+            welcome.movement,
+        );
+        self.replication.set_volumes(self.volumes.clone());
+        self.combat.set_move_config(welcome.movement);
+        self.combat.set_weapons(Arc::new(welcome.weapons.clone()));
+        self.combat.set_loadout(welcome.loadout);
+        self.replicator = Some(replicator);
+        log::info!(
+            "Welcome from {:?}: {} weapon(s), {} replicated component type(s), rules {hash:#018x}",
+            welcome.game,
+            welcome.weapons.len(),
+            welcome.components.len()
+        );
+        self.welcome = Some((welcome, hash));
+        let msg = Hello::Ready { content_hash: hash }.encode();
+        if let Err(e) = self.transport.send(Channel::Reliable, &msg) {
+            log::warn!("Hello not sent: {e}");
+        }
+    }
+
+    fn reject(&mut self, reason: String) {
+        log::error!("Cannot play on this server: {reason}");
+        let msg = Hello::Reject {
+            reason: reason.clone(),
+        }
+        .encode();
+        let _ = self.transport.send(Channel::Reliable, &msg);
+        self.rejected = Some(reason);
+        if let Some(now) = self.last_now {
+            // Flush first so the Reject goes out before the Disconnect.
+            self.transport.flush(now);
+            self.transport.disconnect(now);
+        }
+    }
+
+    /// Why we refused the server's rules, if we did.
+    #[must_use]
+    pub fn rejected(&self) -> Option<&str> {
+        self.rejected.as_deref()
+    }
+
+    /// The server's welcome (its rules), once accepted.
+    #[must_use]
+    pub fn welcome(&self) -> Option<&Welcome> {
+        self.welcome.as_ref().map(|(w, _)| w)
+    }
+
+    /// The weapon table we predict with (the server's after the welcome).
+    #[must_use]
+    pub fn weapons(&self) -> &Arc<WeaponTable> {
+        self.combat.weapons()
+    }
+
+    /// The movement tuning we predict with (the server's after the welcome).
+    #[must_use]
+    pub fn move_config(&self) -> MoveConfig {
+        self.welcome
+            .as_ref()
+            .map_or_else(move_config, |(w, _)| w.movement)
+    }
+
+    /// The server's replicated entities as of the newest snapshot (empty world before
+    /// the welcome).
+    #[must_use]
+    pub fn replicated(&self) -> Option<&World> {
+        self.replicator.as_ref().map(ClientReplicator::world)
+    }
+
+    /// The replication mirror (counters, player lookups).
+    #[must_use]
+    pub fn replicator(&self) -> Option<&ClientReplicator> {
+        self.replicator.as_ref()
+    }
+
+    /// The scoreboard from the replicated match state and scores.
+    #[must_use]
+    pub fn scoreboard(&self) -> Scoreboard {
+        self.replicated()
+            .map(Scoreboard::from_world)
+            .unwrap_or_default()
+    }
+
+    /// Our player id once connected.
+    #[must_use]
+    pub fn player_id(&self) -> Option<u32> {
+        self.transport.client_id().map(|id| u32::from(id.0))
     }
 
     /// Replace the level collision used for prediction (hot reload of the level file).
@@ -192,6 +350,7 @@ impl NetSession {
     /// call [`crate::level_simulation`] on the same level file), or every jump pad use is
     /// a misprediction.
     pub fn set_volumes(&mut self, volumes: lg_engine::GameplayVolumes) {
+        self.volumes = volumes.clone();
         self.replication.set_volumes(volumes);
     }
 
@@ -199,11 +358,6 @@ impl NetSession {
     /// so item indices in snapshots and events map to positions and kinds.
     pub fn set_pickups(&mut self, items: lg_engine::PickupItems) {
         self.combat.set_pickups(items);
-    }
-
-    /// The weapons we respawn with; must equal the server's (`GameServer::set_loadout`).
-    pub fn set_loadout(&mut self, loadout: lg_engine::combat::Loadout) {
-        self.combat.set_loadout(loadout);
     }
 
     /// The level's pickup items with their availability from the newest snapshot
@@ -247,7 +401,8 @@ impl NetSession {
         let predict_zone = lg_profile::zone!("net: predict + send inputs");
 
         let mut predicted = 0;
-        let connected = self.transport.is_connected();
+        // Inputs only once we play by the server's rules (it ignores them before).
+        let connected = self.transport.is_connected() && self.welcome.is_some();
         if connected && self.replication.prediction().is_none() {
             // Joining: nothing to predict yet, but send an (empty) input message every
             // frame. Its ack gives the transport its first RTT sample quickly (the clock
@@ -327,6 +482,18 @@ impl NetSession {
                 ClientEvent::Message(Channel::Unreliable, bytes) => {
                     self.apply_snapshot(&bytes, now);
                 }
+                ClientEvent::Message(Channel::Reliable, bytes)
+                    if bytes.first() == Some(&MSG_WELCOME) =>
+                {
+                    if self.welcome.is_some() || self.rejected.is_some() {
+                        continue; // a second welcome: ignore
+                    }
+                    match self.assembler.push(&bytes) {
+                        Ok(Some((welcome, hash))) => self.on_welcome(welcome, hash),
+                        Ok(None) => {}
+                        Err(e) => self.reject(e.to_string()),
+                    }
+                }
                 ClientEvent::Message(Channel::Reliable, bytes) => {
                     match ReliableMessage::decode(&bytes) {
                         Ok(msg) => self.combat.on_reliable(&msg, now),
@@ -339,8 +506,16 @@ impl NetSession {
     }
 
     fn apply_snapshot(&mut self, bytes: &[u8], now: Instant) {
+        if self.welcome.is_none() {
+            return; // the server only sends snapshots after our Ready
+        }
         match self.replication.receive_snapshot(bytes, &self.world) {
             Ok(SnapshotEvent::Applied { tick, .. }) => {
+                if let (Some(rep), Some(snap)) =
+                    (self.replicator.as_mut(), self.replication.snapshot(tick))
+                {
+                    rep.apply(&snap.replicated);
+                }
                 let freeze = self
                     .replication
                     .snapshot(tick)
@@ -408,6 +583,7 @@ impl NetSession {
                 "In game: predicting from tick {}",
                 self.replication.current_tick().map_or(0, |t| t.0)
             ),
+            NetStatus::Rejected => {}
             NetStatus::Disconnected(why) => {
                 log::warn!(
                     "Disconnected from {}: {why:?}",
@@ -428,6 +604,9 @@ impl NetSession {
 
     #[must_use]
     pub fn status(&self) -> NetStatus {
+        if self.rejected.is_some() {
+            return NetStatus::Rejected;
+        }
         match self.transport.state() {
             ClientState::Connecting => NetStatus::Connecting,
             ClientState::Connected(id) if self.replication.prediction().is_some() => {

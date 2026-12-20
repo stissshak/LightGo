@@ -231,23 +231,19 @@ engine's config folder (`~/.config/lightgo/`), shared by every game for now.
 
 ## 8. Not there yet (and the plan)
 
-- **Server-side game code.** Plugins run on the client and in the editor; the server
-  runs the engine's built-in rules (`GameServer`: movement, combat, pickups, volumes). A
-  game cannot add a rule (a game mode, a new pickup effect) without changing `lg_game`.
-  Next: server hooks (per tick, on kill, on spawn) that run identically in
-  `LocalHost`, editor Play and the dedicated server.
+- **Server-side game code**: done in doc 24 (server hooks, game modes, replicated
+  components).
 - **Headless tools without the game's code.** `lightgo-mcp` offline and the engine's
   test bot (`apps/server/examples/bot_client.rs`) only know the engine's components, so
   they refuse a scene that uses a game component ("unknown component type `Spinner`").
   Live MCP (connected to the game's client or editor) sees them. A game that needs a
   headless bot writes one against `lightgo` (it is ~100 lines on `lg_game::NetSession`).
-- **Weapons as data per game.** The weapon table (`lg_engine::combat::WEAPONS`) is part
-  of the wire format (ammo bytes per weapon, 2-bit weapon slot); a game can only choose
-  the starting loadout.
+- **Weapons as data per game**: done in doc 24 (`weapons.json`, sent to clients in the
+  welcome handshake).
 - **HUD and menu hooks.** The HUD and pause menu are the engine's; no game text or
   widgets yet.
-- **Movement tuning per game** (`lg_game::move_config()` is the engine default), player
-  count, tick rate.
+- **Movement tuning per game**: done in doc 24 (`Game::with_move_config`, sent in the
+  welcome). Still fixed: player count, tick rate.
 - **Per-game settings folder**, per-file sound overrides.
 - **Hot reload / hot patching** (the next Stage 3 step). Plan: data first (watch the
   scene file and reload it, as live MCP edits already do in memory), then Rust code by

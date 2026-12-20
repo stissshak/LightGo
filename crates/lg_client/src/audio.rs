@@ -24,7 +24,7 @@
 use std::time::Duration;
 
 use lg_audio::{Audio, FootstepTracker, MovementSound, Sfx, SoundBank, Volumes};
-use lg_engine::combat::{FireMode, WEAPONS};
+use lg_engine::combat::WeaponTable;
 use lg_game::GameSound;
 
 use crate::session::{Session, View};
@@ -68,8 +68,9 @@ impl GameAudio {
         // The ears are where the eyes are.
         self.audio.set_listener(&view.camera);
 
+        let weapons = session.weapons();
         for s in session.drain_sounds() {
-            self.play_event(s);
+            self.play_event(&weapons, s);
         }
 
         match session.own_movement() {
@@ -92,14 +93,14 @@ impl GameAudio {
         }
     }
 
-    fn play_event(&mut self, s: GameSound) {
+    fn play_event(&mut self, weapons: &WeaponTable, s: GameSound) {
         // `RUST_LOG=client::audio=debug` lists every sound event.
         log::debug!("sound: {s:?}");
         let (a, b) = (&mut self.audio, &self.bank);
         match s {
-            GameSound::OwnShot { weapon } => b.play_2d(a, shot_sfx(weapon), 0.55),
+            GameSound::OwnShot { weapon } => b.play_2d(a, shot_sfx(weapons, weapon), 0.55),
             GameSound::RemoteShot { weapon, position } => {
-                b.play_3d(a, shot_sfx(weapon), position, 1.0);
+                b.play_3d(a, shot_sfx(weapons, weapon), position, 1.0);
             }
             GameSound::Explosion { position } => b.play_3d(a, Sfx::Explosion, position, 1.0),
             GameSound::HitConfirmed { headshot, killed } => {
@@ -120,12 +121,13 @@ impl GameAudio {
     }
 }
 
-/// Which sound a weapon's shot makes.
-fn shot_sfx(weapon: u8) -> Sfx {
-    match WEAPONS.get(usize::from(weapon)).map(|w| w.fire) {
-        Some(FireMode::Projectile(_)) => Sfx::RocketLaunch,
-        _ => Sfx::RifleShot,
-    }
+/// Which sound a weapon's shot makes: the weapon file's `sound` name (a sound stem,
+/// `WeaponDef::sound_name`); an unknown weapon or name gets a generic shot.
+pub(crate) fn shot_sfx(weapons: &WeaponTable, weapon: u8) -> Sfx {
+    weapons
+        .get(weapon)
+        .and_then(|w| Sfx::from_stem(w.sound_name()))
+        .unwrap_or(Sfx::RifleShot)
 }
 
 #[cfg(test)]
@@ -135,11 +137,14 @@ mod tests {
     #[test]
     fn weapons_map_to_sounds() {
         // Every weapon has a sound; the hitscan rifle and the rocket launcher differ.
-        let sounds: Vec<Sfx> = (0..WEAPONS.len() as u8).map(shot_sfx).collect();
+        let table = WeaponTable::builtin();
+        let sounds: Vec<Sfx> = (0..table.len() as u8)
+            .map(|w| shot_sfx(&table, w))
+            .collect();
         assert!(sounds.contains(&Sfx::RifleShot));
         assert!(sounds.contains(&Sfx::RocketLaunch));
         assert_eq!(
-            shot_sfx(255),
+            shot_sfx(&table, 255),
             Sfx::RifleShot,
             "unknown weapon: a generic shot"
         );

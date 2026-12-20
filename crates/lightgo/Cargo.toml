@@ -34,6 +34,8 @@ lg_assets.workspace = true
 lg_engine.workspace = true
 lg_net.workspace = true
 lg_game.workspace = true
+# Game modes (Deathmatch, Team Deathmatch): headless, so always re-exported.
+lg_fpskit.workspace = true
 log.workspace = true
 anyhow.workspace = true
 # Ctrl+C / SIGTERM handler for the dedicated server (clean shutdown: send disconnects).

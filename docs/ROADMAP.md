@@ -55,6 +55,15 @@ This supersedes the stage order below where they differ; the stage sections rema
   Still open in A: the asset database (GUIDs, cook/pack, BC7, LODs), sound hot reload,
   Rust hot patching at `GamePlugin` boundaries (plan in docs/learn/23), editing a prefab
   "in isolation" in the editor, multi-select.
+- B done (2026-12-20): weapons as data (`WeaponTable`, `weapons.json`), welcome handshake
+  sending weapons + movement + loadout + replicated types with a content hash (protocol
+  `0x4C470005`), server hooks (`on_server_start/tick/player_join/leave/damage/kill/pickup/
+  trigger`, `is_relevant`), game modes (`ModeRules`; Deathmatch / TDM in `lg_fpskit`; the
+  arena plays deathmatch), Tab scoreboard, `#[derive(Replicate)]` (whole-component deltas),
+  MCP `get_game_data`/`set_game_data`, `TestMatch`. See docs/learn/24. Still open in B:
+  per-field replication deltas + quantized floats, interest management behind
+  `is_relevant`, client keys for weapon slots 3..7, game-defined sounds/effects, rules hot
+  reload, HUD hooks (stage D).
 
 ### Decided
 - "Bigger" first means more features for game makers (2026-12-14).

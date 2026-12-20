@@ -1,0 +1,10 @@
+{
+  "score_limit": 20,
+  "time_limit_ticks": 38400,
+  "warmup_ticks": 640,
+  "end_ticks": 512,
+  "respawn_ticks": 192,
+  "teams": 0,
+  "friendly_fire": false,
+  "min_players": 1
+}

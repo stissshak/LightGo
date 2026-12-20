@@ -15,11 +15,12 @@
 //! | 5     | `move_axis.y`  | `i8`, same                                                |
 //! | 6..8  | `look_delta.x` | `i16`, units of pi/32768 rad (~0.0055 deg), range +-pi    |
 //! | 8..10 | `look_delta.y` | `i16`, same                                               |
-//! | 10    | flags          | bit0 jump, bit1 crouch, bit2 fire, bit3 alt-fire, bit4 reload, bits 5-6 `weapon_slot` (0..=3), bit 7 must be 0 |
+//! | 10    | flags          | bit0 jump, bit1 crouch, bit2 fire, bit3 alt-fire, bit4 reload, bits 5-7 `weapon_slot` (0..=7) |
 //! | 11    | `view_age`     | `u8`, quarter ticks (see [`PlayerInput::view_age`])       |
 //!
 //! Milestone 6 grew the format by exactly one byte (`view_age`, for lag compensation);
-//! weapon selection fits in the two spare flag bits, so it costs nothing.
+//! weapon selection fits in the spare flag bits, so it costs nothing. (Data-driven weapons,
+//! `docs/learn/24`, widened it from 2 to 3 bits: a game may have up to 7 weapons.)
 //!
 //! **Quantization rule:** the client must simulate the *decoded* input (see
 //! [`PlayerInput::quantized`]), never the raw floats, otherwise its prediction drifts from
@@ -101,8 +102,8 @@ pub struct PlayerInput {
     pub jump: bool,
     pub crouch: bool,
     pub buttons: Buttons,
-    /// Weapon selection request: 0 = keep the current weapon, `n` in 1..=3 = switch to
-    /// weapon slot `n - 1` (keys 1, 2, 3). Two bits on the wire.
+    /// Weapon selection request: 0 = keep the current weapon, `n` in 1..=7 = switch to
+    /// weapon slot `n - 1` (keys 1..7). Three bits on the wire.
     ///
     /// Why a *slot number* and not a "next weapon" bit? A "next" toggle applied twice (the
     /// server repeats a missing input!) would switch twice; "select slot 2" applied twice is
@@ -128,8 +129,9 @@ pub enum InputDecodeError {
     UnknownFlags(u8),
 }
 
-/// Largest `weapon_slot` value (2 bits on the wire).
-pub const MAX_WEAPON_SLOT_REQUEST: u8 = 3;
+/// Largest `weapon_slot` value (3 bits on the wire): slot requests 1..=7, so a game has at
+/// most 7 weapons (`lg_engine::combat::MAX_WEAPONS`).
+pub const MAX_WEAPON_SLOT_REQUEST: u8 = 7;
 
 impl std::fmt::Display for InputDecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -158,8 +160,7 @@ const FLAG_JUMP: u8 = 1 << 0;
 const FLAG_CROUCH: u8 = 1 << 1;
 const BUTTONS_SHIFT: u32 = 2;
 const SLOT_SHIFT: u32 = 5;
-const SLOT_MASK: u8 = 0b11;
-const FLAG_UNUSED: u8 = 1 << 7;
+const SLOT_MASK: u8 = 0b111;
 
 fn quantize_axis(v: f32) -> i8 {
     // `as` from f32 saturates (and maps NaN to 0) in Rust, so this never panics.
@@ -218,9 +219,6 @@ impl PlayerInput {
             return Err(InputDecodeError::TooShort { len: bytes.len() });
         };
         let flags = b[10];
-        if flags & FLAG_UNUSED != 0 {
-            return Err(InputDecodeError::UnknownFlags(flags));
-        }
         let buttons = Buttons::from_bits((flags >> BUTTONS_SHIFT) & Buttons::ALL.bits())
             .ok_or(InputDecodeError::UnknownFlags(flags))?;
         Ok(Self {
@@ -358,12 +356,14 @@ mod tests {
             PlayerInput::from_bytes(&[0; 5]),
             Err(InputDecodeError::TooShort { len: 5 })
         );
-        let mut bytes = sample().to_bytes();
-        bytes[10] |= 0b1000_0000;
-        assert!(matches!(
-            PlayerInput::from_bytes(&bytes),
-            Err(InputDecodeError::UnknownFlags(_))
-        ));
+        // Since the slot took bits 5-7 every bit of the flag byte has a meaning, so any
+        // flag byte decodes (and re-encodes to itself: nothing is silently changed).
+        for flags in 0..=255u8 {
+            let mut bytes = sample().to_bytes();
+            bytes[10] = flags;
+            let d = PlayerInput::from_bytes(&bytes).unwrap();
+            assert_eq!(d.to_bytes()[10], flags);
+        }
         // A hostile -128 axis value still decodes to at most magnitude 1.
         let mut bytes = sample().to_bytes();
         bytes[4] = 0x80;

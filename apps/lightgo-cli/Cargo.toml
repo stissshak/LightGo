@@ -24,6 +24,7 @@ lg_engine.workspace = true
 lg_command.workspace = true
 lg_reflect.workspace = true
 lg_math.workspace = true
+lg_game.workspace = true
 
 [lints]
 workspace = true

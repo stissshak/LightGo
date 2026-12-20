@@ -152,6 +152,13 @@ fn main() -> Result<()> {
                 log::error!("Bot: disconnected: {why:?}");
                 std::process::exit(2);
             }
+            NetStatus::Rejected => {
+                log::error!(
+                    "Bot: refused the server's rules: {}",
+                    session.rejected().unwrap_or("?")
+                );
+                std::process::exit(2);
+            }
             NetStatus::Connecting | NetStatus::Joining(_) => {
                 if now - start > JOIN_TIMEOUT {
                     log::error!("Bot: never got into the game within {JOIN_TIMEOUT:?}");
@@ -221,6 +228,15 @@ fn main() -> Result<()> {
         net.rtt.as_secs_f64() * 1e3,
         net.packet_loss * 100.0,
     );
+    // The match as the server replicated it (`lg_game::rules`).
+    let board = session.scoreboard();
+    for line in board.lines(
+        session.replication().current_tick().unwrap_or_default(),
+        lg_game::TICK_RATE_HZ,
+        session.player_id(),
+    ) {
+        log::info!("Scoreboard: {line}");
+    }
     session.disconnect(Instant::now());
     if rep.corrections > limit {
         log::error!("Bot: too many prediction corrections");
@@ -239,6 +255,19 @@ fn avg_snapshot(session: &NetSession) -> u64 {
 fn log_stats(session: &NetSession) {
     let rep = session.replication();
     let net = session.transport_stats().unwrap_or_default();
+    let board = session.scoreboard();
+    if let Some(state) = &board.state {
+        log::info!(
+            "Bot: match {} {:?}, scores {:?}",
+            state.mode,
+            state.phase,
+            board
+                .rows
+                .iter()
+                .map(|r| (r.player, r.score))
+                .collect::<Vec<_>>()
+        );
+    }
     log::info!(
         "Bot: {:?} | tick {} | rtt {:.1} ms | loss {:.1}% | corrections {} | remote players {}",
         session.status(),

@@ -21,7 +21,7 @@
 //!
 //! Controls: click to capture the mouse, WASD to move, Space to jump, Ctrl or C to crouch,
 //! mouse to look, left mouse fires, R reloads, 1 / 2 select rifle / rocket launcher
-//! (online), F3 cycles the perf overlay (off, FPS line, detailed panel; saved). Graphics: F4 cycles the quality
+//! (online), Tab (held) shows the scoreboard (with a game mode), F3 cycles the perf overlay (off, FPS line, detailed panel; saved). Graphics: F4 cycles the quality
 //! presets (Competitive, Balanced, Performance), F5 the anti-aliasing (Off, FXAA, SMAA,
 //! TAA), F6 the render scale (100, 83, 67, 50%); the choice is saved (`settings.rs`).
 //! Escape opens the pause menu (`menu.rs`): Resume, Settings (quality preset, AA, render
@@ -97,6 +97,7 @@
 //! - `LIGHTGO_CONNECT=host:port` is the same as `--connect host:port`.
 //! - `LIGHTGO_HUD_DEMO=1` fills the HUD (`hud.rs`) with demo values (health, ammo, kill
 //!   feed, hit marker) for screenshots; `LIGHTGO_HUD_DEMO=dead` shows the death screen.
+//! - `LIGHTGO_SCOREBOARD=1` shows the scoreboard as if Tab were held (screenshots).
 //!   F3 cycles the perf overlay.
 //! - `LIGHTGO_MENU_OPEN=1` starts with the pause menu open (`=settings`: on the settings
 //!   page), for screenshots of the menu. `LIGHTGO_MENU_HOVER=4` adds a pretend cursor
@@ -212,6 +213,8 @@ struct Client {
     screenshot: Option<PathBuf>,
     /// `LIGHTGO_SCREENSHOT_DELAY_SECS` (default [`SCREENSHOT_DELAY`]).
     screenshot_delay: Duration,
+    /// `LIGHTGO_SCOREBOARD=1`: scoreboard always shown.
+    force_scoreboard: bool,
     /// `LIGHTGO_AUTO_STRAFE`: seconds between strafe direction changes (scripted input).
     auto_strafe: Option<f32>,
     /// `LIGHTGO_CAMERA_PATH` / `LIGHTGO_CAPTURE*`: a frame-indexed scripted camera and
@@ -340,6 +343,7 @@ impl Client {
                     resized: false,
                 }),
             screenshot: std::env::var_os("LIGHTGO_SCREENSHOT").map(PathBuf::from),
+            force_scoreboard: std::env::var("LIGHTGO_SCOREBOARD").is_ok_and(|v| v == "1"),
             screenshot_delay: std::env::var("LIGHTGO_SCREENSHOT_DELAY_SECS")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
@@ -734,9 +738,12 @@ impl App for Client {
             }
         }
         self.perf.phase("hud");
-        let mut overlay = self
-            .hud
-            .overlay(time, renderer.surface_size(), |h| session.fill_hud(h));
+        // Tab (held) shows the scoreboard; `LIGHTGO_SCOREBOARD=1` always (screenshots).
+        let tab = input.is_key_down(KeyCode::Tab) || self.force_scoreboard;
+        let mut overlay = self.hud.overlay(time, renderer.surface_size(), |h| {
+            session.fill_hud(h);
+            h.show_scoreboard |= tab;
+        });
         self.perf.draw(&mut overlay);
         // The menu goes on top of the HUD, in the same overlay (drawn in order).
         self.menu.set_screen(renderer.surface_size());

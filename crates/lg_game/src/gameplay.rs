@@ -100,3 +100,31 @@ pub fn level_pickups(level: &LoadedLevel) -> anyhow::Result<PickupItems> {
     spawn_level(&mut world, level)?;
     Ok(PickupItems::from_world(&world, crate::TICK_RATE_HZ))
 }
+
+/// The `Name`s of a level's gameplay-volume entities (entity -> name), for the server's
+/// `on_trigger` hook ([`crate::TriggerEvent::name`]). The entities are those of
+/// [`level_simulation`]'s scratch world: spawning the same file gives the same entities.
+///
+/// # Errors
+/// If a scene level fails to spawn.
+pub fn level_volume_names(
+    level: &LoadedLevel,
+) -> anyhow::Result<std::collections::BTreeMap<lg_ecs::Entity, String>> {
+    let mut out = std::collections::BTreeMap::new();
+    if !level.is_scene_file() {
+        return Ok(out);
+    }
+    let mut world = World::new();
+    register_world_types(&mut world);
+    spawn_level(&mut world, level)?;
+    let volumes: Vec<lg_ecs::Entity> = world
+        .query_ref::<(lg_ecs::Entity, &lg_engine::TriggerVolume)>()
+        .map(|(e, _)| e)
+        .collect();
+    for e in volumes {
+        if let Some(name) = lg_command::identity::name_of(&world, e) {
+            out.insert(e, name);
+        }
+    }
+    Ok(out)
+}

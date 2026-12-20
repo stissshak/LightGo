@@ -1440,6 +1440,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lg_fpskit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "lg_core",
+ "lg_ecs",
+ "lg_engine",
+ "lg_game",
+ "lg_net",
+ "log",
+]
+
+[[package]]
 name = "lg_game"
 version = "0.1.0"
 dependencies = [
@@ -1600,6 +1613,7 @@ dependencies = [
  "lg_ecs",
  "lg_editor",
  "lg_engine",
+ "lg_fpskit",
  "lg_game",
  "lg_math",
  "lg_net",
@@ -1616,6 +1630,7 @@ dependencies = [
  "lg_command",
  "lg_ecs",
  "lg_engine",
+ "lg_game",
  "lg_math",
  "lg_reflect",
 ]
