@@ -30,6 +30,7 @@
 //! `docs/learn/03-ray-tracing-basics.md`, `docs/learn/05-scenes-and-shadows.md` and
 //! `docs/learn/08-overlay-and-hud.md`.
 
+pub mod blue_noise;
 pub mod denoise;
 mod dynamic;
 #[cfg(feature = "egui")]
@@ -60,7 +61,10 @@ pub use gpu_timer::GpuPassTime;
 pub use lights::{Environment, Light, LightType, MAX_LIGHTS};
 pub use overlay::{Anchor, Color, Overlay, OverlayVertex, srgb_to_linear, text_size};
 pub use perf_overlay::draw_perf_overlay;
-pub use post::{AntiAliasing, DEFAULT_REFLECTION_CUTOFF, PostSettings, PrimaryVisibility};
+pub use post::{
+    AntiAliasing, DEFAULT_REFLECTION_BIAS, DEFAULT_REFLECTION_CUTOFF, PostSettings,
+    PrimaryVisibility,
+};
 pub use renderer::{
     FrameParams, LevelInstance, PresentModePreference, Renderer, RendererOptions, Screenshot,
     Viewport, WaitStats,

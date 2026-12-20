@@ -1195,6 +1195,7 @@ fn post_settings(world: &World) -> lg_render::PostSettings {
         },
         reflections: s.reflections,
         reflection_cutoff: s.reflection_cutoff,
+        reflection_bias: s.reflection_bias,
     }
 }
 

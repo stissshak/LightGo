@@ -23,7 +23,8 @@ layout(push_constant) uniform DenoisePush {
     vec4 camera_position;  // xyz: this frame's camera position
     // Reflections (docs/learn/19, "Noise while moving"): x = radians one render pixel
     // spans (turns a lobe angle into pixels), y = neighbor rays the resolve pass reuses
-    // (0 = off), z = frame counter (rotates the reuse pattern), w = unused.
+    // (0 = off), z = frame counter (rotates the reuse pattern), w = the reflection rays'
+    // sample bias (docs/learn/19, "Round 2": their density is 1 / (1 - bias) times VNDF's).
     vec4 reflect_params;
 } pc;
 

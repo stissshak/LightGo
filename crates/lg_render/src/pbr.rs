@@ -227,6 +227,35 @@ pub fn sample_ggx_vndf(v: Vec3, alpha: f32, u: Vec2) -> Vec3 {
     Vec3::new(alpha * nh.x, alpha * nh.y, nh.z.max(1e-6)).normalize()
 }
 
+/// Largest reflection sample bias (`MAX_REFLECTION_BIAS` < 1: at 1 every ray would be
+/// the mirror ray and its density infinite).
+pub const MAX_REFLECTION_BIAS: f32 = 0.95;
+
+/// Pull a reflection sample toward the mirror direction (Stachowiak 2015, Frostbite's
+/// "BRDF bias"; docs/learn/19, "Round 2"). In [`sample_ggx_vndf`], `u.x` is the squared
+/// radius of a point on the disk of visible microfacet normals: 0 = the center = the
+/// normal facing the viewer straight on = the mirror direction, 1 = the rim = the
+/// grazing tail of the lobe. Scaling it by `1 - bias` samples only the inner `1 - bias`
+/// of the disk's area, i.e. the brightest core of the lobe: the rare tail directions
+/// (one ray hitting the bright floor while its neighbors hit the dark wall) are what
+/// makes a glossy reflection grainy, and they contribute little to its look.
+/// GPU copy: `scene_shading.glsl` (the reflection ray).
+#[must_use]
+pub fn biased_vndf_u(u: Vec2, bias: f32) -> Vec2 {
+    Vec2::new(u.x * (1.0 - bias.clamp(0.0, MAX_REFLECTION_BIAS)), u.y)
+}
+
+/// Density of a biased sample relative to the unbiased one: the disk points are uniform
+/// over `1 - bias` of the area instead of all of it, so (inside that part, where every
+/// biased sample lies) the density is `1 / (1 - bias)` times [`ggx_vndf_pdf`]. The
+/// reflection resolve divides by it (`denoise_reflect.comp`): the ratio estimator stays
+/// consistent, now for the lobe's core. Equal for all pixels with the same bias, so it
+/// cancels between them; it matters only for its correctness (tests).
+#[must_use]
+pub fn biased_pdf_scale(bias: f32) -> f32 {
+    1.0 / (1.0 - bias.clamp(0.0, MAX_REFLECTION_BIAS))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,5 +504,67 @@ mod tests {
             assert!(b <= last);
             last = b;
         }
+    }
+
+    #[test]
+    fn biased_sampling_has_the_scaled_pdf() {
+        // Importance sampling identity: E_biased[g / pdf_b] = integral of g over the
+        // region biased samples can reach = E_unbiased[g / pdf * (u.x < 1 - bias)].
+        // Holds only with pdf_b = pdf / (1 - bias).
+        let v = Vec3::new(0.5, 0.1, 0.86).normalize();
+        let alpha = 0.25f32 * 0.25;
+        let g = |h: Vec3| {
+            // Any smooth function of the direction: the reflected ray's height.
+            let l = (-v).reflect(h);
+            1.0 + l.z + 0.5 * l.x
+        };
+        let n = 200_000;
+        for bias in [0.0, 0.3, 0.7] {
+            let mut biased = 0.0f64;
+            let mut reference = 0.0f64;
+            for i in 0..n {
+                let u = r2(i);
+                let h = sample_ggx_vndf(v, alpha, biased_vndf_u(u, bias));
+                let pdf_b = ggx_vndf_pdf(v, h, alpha) * biased_pdf_scale(bias);
+                biased += f64::from(g(h) / pdf_b);
+                if u.x < 1.0 - bias {
+                    let h = sample_ggx_vndf(v, alpha, u);
+                    reference += f64::from(g(h) / ggx_vndf_pdf(v, h, alpha));
+                }
+            }
+            let (a, b) = (biased / f64::from(n), reference / f64::from(n));
+            assert!((a - b).abs() < 0.01 * b, "bias {bias}: {a} vs {b}");
+        }
+        assert_eq!(biased_vndf_u(Vec2::new(0.6, 0.3), 0.0), Vec2::new(0.6, 0.3));
+        assert_eq!(biased_pdf_scale(0.0), 1.0);
+        assert!(biased_pdf_scale(1.0).is_finite());
+    }
+
+    #[test]
+    fn bias_narrows_the_lobe_and_cuts_the_variance() {
+        // Light that is dark around the mirror direction and bright in the lobe's tail
+        // (the pillar: wall in the mirror direction, the bright floor further down): the
+        // biased estimate varies much less from sample to sample.
+        let v = Vec3::new(0.6, 0.0, 0.8);
+        let alpha = 0.25f32 * 0.25;
+        let mirror = Vec3::new(-0.6, 0.0, 0.8);
+        let light = |l: Vec3| if l.dot(mirror) < 0.995 { 10.0f32 } else { 1.0 };
+        let stats = |bias: f32| {
+            let n = 20_000;
+            let (mut m, mut m2) = (0.0f64, 0.0f64);
+            for i in 0..n {
+                let h = sample_ggx_vndf(v, alpha, biased_vndf_u(r2(i), bias));
+                let x = f64::from(light((-v).reflect(h)));
+                m += x;
+                m2 += x * x;
+            }
+            let mean = m / f64::from(n);
+            (mean, (m2 / f64::from(n) - mean * mean).sqrt())
+        };
+        let (mean0, sd0) = stats(0.0);
+        let (mean7, sd7) = stats(0.7);
+        assert!(sd7 < 0.6 * sd0, "sd {sd0} -> {sd7}");
+        // Biased toward the mirror (dark) part: a sharper, slightly different reflection.
+        assert!(mean7 < mean0);
     }
 }

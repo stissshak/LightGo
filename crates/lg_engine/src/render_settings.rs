@@ -63,6 +63,12 @@ pub struct RenderSettings {
     /// ~0.1-0.3 ms at 1080p. See docs/learn/19-rt-reflections.md, "Noise while moving".
     #[reflect(range(0, 16))]
     pub reflection_reuse: u32,
+    /// Reflection sample bias, 0..0.95: how far each reflection ray is pulled toward the
+    /// mirror direction. Higher = much less noise (grain and boiling) on mid-rough metals,
+    /// and a slightly sharper reflection; 0 = the exact GGX lobe. See
+    /// docs/learn/19-rt-reflections.md, "Round 2".
+    #[reflect(range(0.0, 0.95))]
+    pub reflection_bias: f32,
     /// Dynamic diffuse global illumination (bounce light, docs/learn/20): Off = the flat
     /// hemisphere ambient of `Environment`; Ddgi = a grid of ray traced light probes (the
     /// level's `GiVolume`, or one fitted around the level). Set by the quality preset.
@@ -131,6 +137,10 @@ pub const DEFAULT_REFLECTION_CUTOFF: f32 = 0.6;
 /// The default [`RenderSettings::reflection_reuse`] (same as
 /// `lg_render::DEFAULT_REFLECTION_REUSE`).
 pub const DEFAULT_REFLECTION_REUSE: u32 = 4;
+
+/// The default [`RenderSettings::reflection_bias`] (same as
+/// `lg_render::DEFAULT_REFLECTION_BIAS`).
+pub const DEFAULT_REFLECTION_BIAS: f32 = 0.5;
 
 /// How the renderer finds the surface each pixel sees (same variants as
 /// `lg_render::PrimaryVisibility`). See `docs/learn/18-hybrid-rendering.md`.
@@ -209,6 +219,7 @@ impl RenderSettings {
             reflections: preset.reflections(),
             reflection_cutoff: DEFAULT_REFLECTION_CUTOFF,
             reflection_reuse: DEFAULT_REFLECTION_REUSE,
+            reflection_bias: DEFAULT_REFLECTION_BIAS,
             gi: preset.gi(),
             gi_rays_per_probe: preset.gi_rays_per_probe(),
             gi_probes: false,
@@ -599,6 +610,21 @@ mod tests {
         );
         assert!(
             r.set_path(&mut world, "reflection_reuse", Value::Int(17))
+                .is_err()
+        );
+        // Reflection sample bias: 0.5 by default, 0..0.95.
+        assert_eq!(
+            RenderSettings::default().reflection_bias,
+            DEFAULT_REFLECTION_BIAS
+        );
+        r.set_path(&mut world, "reflection_bias", Value::Float(0.0))
+            .unwrap();
+        assert_eq!(
+            world.resource::<RenderSettings>().unwrap().reflection_bias,
+            0.0
+        );
+        assert!(
+            r.set_path(&mut world, "reflection_bias", Value::Float(1.0))
                 .is_err()
         );
         let built: RenderSettings = lg_reflect::from_json(r#"{"primary": "RayTraced"}"#).unwrap();

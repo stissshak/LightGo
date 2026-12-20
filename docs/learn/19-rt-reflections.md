@@ -84,9 +84,11 @@ The tests in `pbr.rs` check that `D_v` integrates to 1 (it is a proper pdf), tha
 mean of many samples matches the mean under the pdf (the sampler draws *from* that pdf),
 and that a near-mirror sample is `h = n`.
 
-Random numbers: the same per-pixel interleaved gradient noise + golden-ratio-per-frame
-sequence as the soft shadows (`shadow_base_sample`, at a "light index" no light uses), so
-neighboring pixels and successive frames get well-spread samples (`14`, `12`).
+Random numbers: spatiotemporal blue noise (`stbn_sample`, `blue_noise.rs`), with the first
+number scaled by `1 - reflection_bias` (a "sample bias" toward the mirror direction). Both
+came with M7f; why is in "Round 2" (section 6). Before that the reflection used the soft
+shadows' interleaved gradient noise + golden ratio per frame (`shadow_base_sample`), which
+turned out to be what made the reflections boil.
 
 ## 3. Why one ray per pixel is noisy at mid roughness
 
@@ -441,6 +443,154 @@ Presets: Balanced keeps reflections on with `reflection_reuse` 4 (8 and 16 are a
 cleaner and cost ~0.08 ms per extra ray; see "Cost of the motion fix"); Competitive and Performance keep reflections
 off, so the new passes do not run at all (the resolve is skipped when the cutoff is 0).
 
+### Round 2: what other engines do about moving noise (M7f)
+
+**Symptom** (owner report after M7e, debug client, Balanced = TAA + CAS 0.5 at 1080p,
+reflections on, reuse 4): the pillars' reflection "breaks into flickering patches", soft
+blotches 30-60 px wide that change shape from frame to frame. M7e's numbers had improved,
+but the image had not visibly changed.
+
+**What the person sees, measured.** M7e's metric (RMS of the error against a held
+reference, split into grain and lag) does not capture patches that *change over time*, so
+two more numbers were added (scratch scripts, same captures):
+
+- **boil (still)**: the camera stands still for 30 frames; the image is blurred with a
+  15x15 box (only patches survive, fine grain is averaged away) and we take the per-pixel
+  standard deviation over time. 0 = perfectly stable patches.
+- **boil (moving)**: the same idea on a moving camera: how much the 15x15-blurred error
+  against the reference changes from one frame to the next.
+
+Plus frame strips: 8 consecutive frames of the pillar, contrast x4, and for a still camera
+"frame minus the 30-frame mean, x8", which shows only what flickers
+(`target/screenshots/reflections_motion2/`, `*_dev_x8.png`, GIFs).
+
+The owner's screen recording (VP9, so its blocks are compression) was mostly a nearly still
+camera close to a pillar, so the scenes were: `close` (1.6 m from the pillar's face,
+strafing at 4 m/s, and `closestill`), `graze` (a face seen at a grazing angle, like the
+editor screenshot with blotchy side pillars), M7e's `strafe`/`walk`, lights_demo and
+pbr_demo. The debug build behaves like release here: the shaders are the same SPIR-V, and
+the debug client ran at the 120 Hz vsync cap on the dev machine, so the camera moves the
+same distance per frame.
+
+**Attribution** (close strafe, pillar; boil / RMSE / grain / lag in 8-bit levels; each a
+separate build or setting, reference re-rendered with the same setting):
+
+| change | boil | RMSE | grain | lag |
+|---|---|---|---|---|
+| M7e (before) | 1.03 | 2.37 | 1.23 | 2.03 |
+| reflections off | 0.36 | 0.94 | 0.79 | 0.62 |
+| GI off | 1.05 | 2.41 | 1.19 | 2.09 |
+| AA off | 1.18 | 3.42 | 2.75 | 2.03 |
+| CAS off | 1.03 | 2.20 | 0.83 | 2.03 |
+| A-SVGF gradients off | 1.02 | 2.35 | 1.22 | 2.02 |
+| reuse 0 | 0.99 | 2.71 | 1.64 | 2.16 |
+| no specular neighborhood clamp | 0.98 | 3.04 | 1.25 | 2.78 |
+| no spatial specular filter | 0.97 | 3.47 | 2.65 | 2.23 |
+| clamp box from the resolved specular | 1.25 | 2.36 | 1.22 | 2.02 |
+
+So the patches are the **reflection signal itself**, not GI (DDGI), not TAA (it halves the
+grain), not the A-SVGF gradients, not CAS (it sharpens grain, not patches), and no single
+denoiser stage makes them: removing the clamp, the filter or the reuse changes the boil by
+a few percent. With a still camera the M7e build boils at 0.216 on the pillar, more than
+the reflections-off image (0.145, its shadows and TAA), and the `_dev_x8` strip shows dark
+bands 50-100 px wide crawling across the upper half of the pillar from frame to frame.
+
+**Why.** The denoiser averages each pixel over ~10 frames; whatever error is left is the
+part of the per-frame noise that the running average and the small spatial filters cannot
+remove: its *low* frequencies, in space and in time. The reflection's random numbers came
+from interleaved gradient noise shifted by the golden ratio each frame (the soft shadows'
+`shadow_base_sample`). IGN is well spread between neighbors, but the per-frame shift is the
+*same for every pixel*: frame to frame, whole regions move through the [0, 1) range
+together, so their errors are correlated over many pixels and many frames. That is a
+low-frequency error that a 10-frame average leaves over and that changes slowly: patches
+that boil.
+
+**What other engines do, and what each did here.** (Pillar numbers; "still" = grain / boil
+with the still camera.)
+
+1. **Spatiotemporal blue noise** (Wolfe et al. 2022, "Spatiotemporal Blue Noise Masks",
+   NVIDIA). A stack of blue noise textures that is blue in space (every neighborhood holds
+   well-spread numbers) *and* along time at every pixel (a pixel's numbers in consecutive
+   frames are well spread too), designed for exactly our case: random numbers whose result
+   is filtered spatially and accumulated with an exponential moving average.
+   `blue_noise.rs` generates our own 64 x 64 x 32 texture of 2D values (NVIDIA's textures
+   are under a non-commercial license): Georgiev & Fajardo's swap optimization with
+   Wolfe's split spatial + temporal energy, every frame exactly stratified. The shader reads
+   it from a storage buffer (`stbn_sample`, trace set binding 13).
+   Result: still boil **0.216 -> 0.082**, grain 0.47 -> 0.42; close strafe boil
+   1.03 -> 0.71, lag 2.03 -> 1.68. The single biggest fix, and free (one buffer load).
+2. **Sample bias toward the mirror direction** (Stachowiak 2015, Frostbite SSSR, "BRDF
+   bias"). In VNDF sampling the first random number is the squared radius on the disk of
+   visible normals (0 = the mirror direction); scaling it by `1 - bias` samples only the
+   inner `1 - bias` of the disk: the lobe's core. The rare tail directions (one ray
+   reaches the bright floor while its neighbors see the dark wall) are most of the
+   variance and little of the look. The density of the biased samples is the VNDF's times
+   `1 / (1 - bias)` (`biased_pdf_scale`; the resolve pass uses it, the test
+   `biased_sampling_has_the_scaled_pdf` checks it with the importance sampling identity,
+   `bias_narrows_the_lobe_and_cuts_the_variance` that it helps). Setting
+   `RenderSettings.reflection_bias` (0..0.95, default **0.5**; editor slider, MCP,
+   `LIGHTGO_REFLECTION_BIAS`). The cost is bias in the literal sense: the reflection is a
+   little sharper (the horizon line and the staircase in the pillar are more defined).
+   With IGN: bias 0.5 / 0.7 = boil 0.85 / 0.80. With STBN: 0.5 -> close strafe boil 0.67,
+   RMSE 1.96 (grain 1.31, lag 1.49), still 0.28 / 0.074; 0.7 -> 0.68, 1.90, not worth the
+   extra sharpening. *Bounded VNDF sampling* (Tokuyoshi & Eto 2024, GPUOpen) is the
+   unbiased cousin: it stops sampling microfacets whose reflection would go below the
+   surface. It only matters at grazing angles on rough surfaces, where our rays fall back
+   to the mirror direction anyway; not done.
+3. **ReBLUR ideas** (Zhdan, NVIDIA NRD, GTC 2020 / Ray Tracing Gems II ch. 49):
+   - *History fix*: where the history is short (disocclusion, fast sliding), reconstruct
+     from a wider neighborhood. Our composite filter now goes up to 16 px with 24 taps on a
+     1-frame history (8 px, 12 taps from 8 frames on; `FILTER_SHORT_MAX_RADIUS`,
+     `specular_filter_taps`). Close strafe RMSE 1.96 -> 1.91, graze 1.95 -> 1.88, boil
+     unchanged. **Kept** (small, measurable, ~0.05-0.1 ms).
+   - *Hit distance from history*: averaging the hit distance over time too (stored in the
+     fraction part of `hist_specular.a`) made the pillar *worse* while moving (close strafe
+     boil 0.67 -> 0.88, graze RMSE 1.95 -> 2.26): the averaged distance lags behind when
+     the camera moves, and it drives the virtual reprojection. **Not kept**; the resolve
+     pass's spatial average is enough.
+   - *Anti-firefly*: clamping the new sample's luminance to mean + 2.5 sigma of its 3x3
+     neighborhood changed nothing measurable (0.68 / 1.96): the resolve pass's weight cap
+     and the ray's own 16x luminance clamp already do it. **Not kept.**
+   - *Virtual motion while strafing* (Mara et al. 2017, "An Efficient Denoising
+     Algorithm for Global Illumination"; ReBLUR): checked with the Reflection history view
+     and by trusting it more: keeping a longer history whenever the virtual reprojection
+     succeeded did not lower the boil (0.71 vs 0.67) and raised the lag on the grazing
+     face: the blur-sized parallax rule from M7e stays.
+4. **TAA**: a looser variance clip (gamma 1.25 -> 2.0) made things worse while moving
+   (0.72 / 2.07), and the still boil equal: TAA does not re-introduce the flicker, it
+   removes about half of it. Unchanged.
+5. **2 spp at half resolution**: not needed after 1 and 2.
+
+**Results** (M7e -> M7f, pillar mask; moving = boil / RMSE (grain / lag), still = grain /
+boil):
+
+| scene | M7e | M7f |
+|---|---|---|
+| close, still | 0.47 / 0.216 | **0.28 / 0.074** |
+| graze, still | 0.46 / 0.222 | **0.27 / 0.059** |
+| close strafe | 1.03 / 2.37 (1.23 / 2.03) | **0.67 / 1.91 (1.27 / 1.46)** |
+| graze strafe | 0.85 / 1.91 (0.97 / 1.66) | **0.59 / 1.88 (1.02 / 1.60)** |
+| M7e strafe (3.5 m) | 0.77 / 1.99 (0.93 / 1.77) | 0.49 / 2.03 (0.94 / 1.81) |
+| M7e walk | 0.40 / 1.54 (1.09 / 1.14) | 0.17 / 1.58 (1.11 / 1.18) |
+| lights_demo strafe | 1.19 / 2.46 (1.24 / 2.02) | 1.11 / 2.30 (1.17 / 1.87) |
+| pbr_demo strafe (whole image) | 0.19 / 2.24 (2.14 / 0.64) | 0.18 / 2.24 (2.14 / 0.64) |
+| pbr_demo still | 0.50 / 0.141 | 0.50 / 0.139 |
+
+(The M7e numbers in "Noise while moving" used a slightly different pillar mask: compare
+rows within this table only.) Still, the boiling is now *below* the reflections-off image
+(0.145) and the `_dev_x8` strips show only fine, even grain where the bands crawled.
+Moving, the low-frequency flicker drops by a third to a half on the pillars; what remains
+is mostly lag (the reflection arriving a frame or two late while it slides), which reads
+as softness, not as patches. On M7e's 3.5 m strafe the RMSE is flat (+0.04, within the
+change of look the bias brings) while the boil drops 0.77 -> 0.49. pbr_demo is unchanged
+(its small curved spheres use the old kernels). lights_demo: the bright spot reflection
+on the pillar's side follows the reference like before, with no trail behind it
+(`lights_strafe_*_strip.png`); its error even drops a little.
+
+What is left: the moving lag; a faint fine grain at 4x contrast (0.28 vs 0.20 with
+reflections off, still camera); the sharper look of the bias (set
+`reflection_bias` to 0 for the exact lobe, at the price of more grain).
+
 ## 7. Cost
 
 Measured on the RTX 4060 Laptop, 1920x1080 at native render scale (TAA), spawn view,
@@ -506,6 +656,25 @@ whose blur width is under a pixel (already done) and on rough pixels above the D
 store the curvature once instead of computing it in three passes. With reflections off
 (Competitive, Performance) none of this runs.
 
+### Cost of round 2 (M7f)
+
+Same GPU, 1920x1080 Balanced, uncapped (mailbox), GPU ms averaged over 9-14 log lines, two
+interleaved runs per build (close strafe path; pbr_demo spawn-like still view):
+
+| Scene | build | shade | reflect | temporal | composite | sum |
+|-------|-------|-------|---------|----------|-----------|-----|
+| test level pillar, close strafe | M7e | 3.51 | 0.69 | 0.98 | 1.00 | 6.17 |
+| | M7f | 3.16 | 0.67 | 0.97 | 1.09 | **5.87** |
+| pbr_demo | M7e | 2.48 | 0.38 | 0.72 | 0.68 | 4.26 |
+| | M7f | 2.19 | 0.35 | 0.68 | 0.66 | **3.87** |
+
+The blue noise costs one buffer load per reflection ray; the history fix up to 12 extra
+filter taps on pixels with a short history (composite +0.05-0.1 ms while strafing). The
+shading pass got *faster* (-0.3 ms): with the bias, neighboring reflection rays go in more
+similar directions and most likely walk the same parts of the BVH (ray coherence; not
+profiled further). In all, round 2
+costs less than M7e did. (The laptop GPU's clocks move by ~0.1-0.2 ms between runs.)
+
 ## Status
 
 Reflections are **on by default for the Balanced preset** (`QualityPreset::reflections`)
@@ -515,7 +684,8 @@ valid while the camera moves, and the spatial filter removes most of the remaini
 mirror-smooth surfaces stay sharp.
 
 Since M7e the pillars also stay clean while the camera moves (neighbor ray reuse,
-history and filter sized by the reflection's blur width; "Noise while moving").
+history and filter sized by the reflection's blur width; "Noise while moving"), and since
+M7f they no longer boil (spatiotemporal blue noise, sample bias, history fix; "Round 2").
 
 What is still left: half-resolution tracing, filtering in a view-facing plane (ReBLUR),
 moving reflectors/reflected objects (virtual motion assumes a static
@@ -529,5 +699,16 @@ flat ones), reflections in the A-SVGF gradients, and a second bounce.
 - T. Stachowiak, "Stochastic Screen-Space Reflections", SIGGRAPH 2015 (ray reuse, VNDF).
 - D. Zhdan, "ReBLUR: A Hierarchical Recurrent Denoiser", Ray Tracing Gems II, ch. 49
   (virtual motion, hit-distance-aware reprojection).
+- T. Stachowiak, "Stochastic Screen-Space Reflections", SIGGRAPH 2015 Advances (Frostbite:
+  BRDF sample bias, ray reuse with the ratio estimator).
+- Y. Tokuyoshi, K. Eto, "Bounded VNDF Sampling for Smith-GGX Reflections", SIGGRAPH Asia
+  2023 / GPUOpen 2024.
+- A. Wolfe, N. Morrical, T. Akenine-Möller, R. Ramamoorthi, "Spatiotemporal Blue Noise
+  Masks", EGSR 2022 (NVIDIA).
+- I. Georgiev, M. Fajardo, "Blue-noise Dithered Sampling", SIGGRAPH 2016 Talks (the swap
+  optimization our generator uses).
+- D. Zhdan, "Fast Denoising with Self-Stabilizing Recurrent Blurs" (ReBLUR), GTC 2020.
+- M. Mara, M. McGuire, B. Bitterli, W. Jarosz, "An Efficient Denoising Algorithm for Global
+  Illumination", HPG 2017 (virtual motion / reflection reprojection).
 - T. Akenine-Möller et al., "Texture Level of Detail Strategies for Real-Time Ray
   Tracing", Ray Tracing Gems, ch. 20 (ray cones).

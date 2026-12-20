@@ -68,6 +68,13 @@ const float FILTER_BLUR_FRACTION_SHORT = 0.35;  // with 1 frame
 const float FILTER_SHORT_HISTORY = 8.0;
 const float FILTER_MAX_RADIUS = 8.0;
 const int FILTER_TAPS = 12;
+// History fix (NRD ReBLUR; docs/learn/19, "Round 2"): with a short specular history (a
+// disocclusion, the reflection sliding fast) the accumulated value is close to one frame's
+// noisy samples. ReBLUR then reconstructs it from a wider, blurrier neighborhood instead,
+// until the history has grown. Here: up to twice the radius and twice the taps, blended in
+// with the same "short history" factor as the blur fraction. CPU copy: denoise/math.rs
+// `FILTER_SHORT_MAX_RADIUS`, `specular_filter_radius`, `specular_filter_taps`.
+const float FILTER_SHORT_MAX_RADIUS = 16.0;
 const float FILTER_DENSE_RADIUS = 2.9;  // up to here: the full square (<= 5x5)
 const float GOLDEN_ANGLE = 2.39996323;
 
@@ -113,7 +120,8 @@ vec3 filtered_specular(ivec2 p, float z, vec3 n, float roughness) {
     float floor_radius = roughness < 0.08 ? 0.0 : (roughness < 0.2 ? 1.5 : 2.83);
     float blur = reflection_blur_px_at(p, n, z, roughness, dist, hit,
                                        max(floor_radius, 1.0) / fraction);
-    float radius = clamp(fraction * blur, floor_radius, FILTER_MAX_RADIUS);
+    float radius = clamp(fraction * blur, floor_radius,
+                         mix(FILTER_MAX_RADIUS, FILTER_SHORT_MAX_RADIUS, short_history));
     if (radius < 1.0) {
         return center;
     }
@@ -139,8 +147,9 @@ vec3 filtered_specular(ivec2 p, float z, vec3 n, float roughness) {
     // Rotated per pixel only: a per-frame rotation would make the output itself flicker
     // (this filter's result is not accumulated, it goes straight to the screen).
     float rot = 6.2831853 * ign(vec2(p));
-    for (int k = 0; k < FILTER_TAPS; ++k) {
-        float r = radius * sqrt((float(k) + 0.5) / float(FILTER_TAPS));
+    int taps = short_history > 0.0 ? 2 * FILTER_TAPS : FILTER_TAPS;
+    for (int k = 0; k < taps; ++k) {
+        float r = radius * sqrt((float(k) + 0.5) / float(taps));
         float a = float(k) * GOLDEN_ANGLE + rot;
         ivec2 q = p + ivec2(round(r * vec2(cos(a), sin(a))));
         if (q == p || !inside(q)) {

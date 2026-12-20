@@ -278,6 +278,9 @@ pub struct Renderer {
     /// The probe atlases, buffers and per-frame parameters (bound in the trace pass's
     /// set 0, bindings 6-12).
     gi_resources: GiResources,
+    /// The spatiotemporal blue noise of the reflection rays (`blue_noise.rs`; trace pass
+    /// set 0, binding 13). Never changes.
+    blue_noise: Buffer,
     /// Mesh-info + material tables for the shader: scene meshes, then dynamic meshes.
     tables: ShadingTables,
     /// The loaded scene (empty until [`Renderer::load_scene`]).
@@ -350,6 +353,13 @@ impl Renderer {
         let textures = TextureArray::new(&instance, &device, &allocator)?;
         let gi_resources =
             GiResources::new(&instance.instance, &device, &allocator, FRAMES_IN_FLIGHT)?;
+        let blue_noise = Buffer::new_with_data(
+            &device,
+            &allocator,
+            "stbn",
+            &crate::blue_noise::packed_words(crate::blue_noise::STBN_VEC2),
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
         let denoiser = Denoiser::new(&device)?;
         let post = PostProcessor::new(&device, &allocator, denoiser.set_layout)?;
         let trace_pass = TracePass::new(
@@ -403,6 +413,7 @@ impl Renderer {
             frame_counter: 0,
             gi: GiState::default(),
             gi_resources,
+            blue_noise,
             tables,
             scene,
             dynamic,
@@ -1062,6 +1073,7 @@ impl Renderer {
         push.jitter = jitter.to_array();
         push.lod_bias = pmath::texture_lod_bias(temporal, traced.height, output.height);
         push.reflection_cutoff = post_settings.reflection_cutoff();
+        push.reflection_bias = post_settings.reflection_bias;
         let raster_primary = post_settings.primary == PrimaryVisibility::Raster;
         if let Some(timer) = &mut self.gpu_timer {
             timer.record_start(cmd, self.frame_index);
@@ -1203,7 +1215,8 @@ impl Renderer {
                         0.0
                     },
                     (self.frame_counter % (1 << 20)) as f32,
-                    0.0,
+                    // The resolve pass divides the sample densities by 1 - bias.
+                    push.reflection_bias,
                 ],
                 ..DenoisePush::default()
             },
@@ -1531,6 +1544,7 @@ impl Renderer {
                 gi_distance: self.gi_resources.distance.view,
                 gi_probes: self.gi_resources.probes.buffer,
                 gi_rays: self.gi_resources.rays.buffer,
+                blue_noise: self.blue_noise.buffer,
             },
             FrameBindings {
                 tlas: instances.tlas.accel.handle,
@@ -1616,6 +1630,7 @@ fn frame_push_constants(
         gradient_mode: 0,
         reflection_cutoff: 0.0,
         instances_address: 0,
+        reflection_bias: 0.0,
     }
 }
 
