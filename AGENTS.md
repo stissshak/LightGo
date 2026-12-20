@@ -196,7 +196,7 @@ writes a G-buffer + split lighting (`shaders/gbuffer.glsl`, one descriptor set);
 compute passes (`denoise_*.comp`) filter it, plus A-SVGF temporal gradients (the trace's
 `gradient_mode` dispatch before the trace + `denoise_gradient.comp`; docs/learn/14 9b).
 The binding table in `denoise/pass.rs`, the
-push constants (`DenoisePush` 64 B, trace push 248 B) and the CPU math copies in
+push constants (`DenoisePush` 64 B, trace push 256 B) and the CPU math copies in
 `denoise/math.rs` have tests that tie them to the shaders: change both together. Moving
 things need a stable `key` (`LevelInstance`/`DynamicInstance`) for motion vectors; a
 teleport/cut of the camera sets `FrameParams::reset_history`. Debug with

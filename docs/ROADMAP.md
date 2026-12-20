@@ -88,6 +88,11 @@ Next:
   2. Done (M7e): hit-distance-driven spatial filter (ReBLUR-style blur width, limited
      by curvature) and history length sized by the same width. Not done: filtering in a
      view-facing plane (taps are screen-space).
+  2b. Done (M7f): the boiling patches. Spatiotemporal blue noise for the reflection rays
+     (our own texture, `blue_noise.rs`), BRDF sample bias toward the mirror direction
+     (`reflection_bias`, default 0.5), ReBLUR-style history fix in the spatial filter.
+     Tried and dropped: hit distance averaged over time, anti-firefly clamp, looser TAA
+     clip (docs/learn/19, "Round 2"). Left: lag while the reflection slides.
   3. Rough reflections from the GI radiance cache (Lumen) instead of one ray per pixel.
   4. Local reflection probes as the fallback indoors instead of the sky.
   5. DLSS Ray Reconstruction as an optional plugin (replaces our denoisers on NVIDIA).

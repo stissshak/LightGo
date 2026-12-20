@@ -507,6 +507,21 @@ pub const FILTER_SHORT_HISTORY: f32 = 8.0;
 pub const FILTER_MAX_RADIUS: f32 = 8.0;
 /// Taps of the spatial specular filter (Vogel disk, rotated per pixel) besides the center.
 pub const FILTER_TAPS: u32 = 12;
+/// History fix (ReBLUR; docs/learn/19, "Round 2"): the largest radius with a one-frame
+/// history (blended toward [`FILTER_MAX_RADIUS`] as the history grows to
+/// [`FILTER_SHORT_HISTORY`] frames); such pixels also take twice the taps.
+pub const FILTER_SHORT_MAX_RADIUS: f32 = 16.0;
+
+/// Taps of the sparse specular filter: twice [`FILTER_TAPS`] while the history is short
+/// (the history fix), so the wider disk is not sampled more sparsely.
+#[must_use]
+pub fn specular_filter_taps(history_frames: f32) -> u32 {
+    if history_frames < FILTER_SHORT_HISTORY {
+        2 * FILTER_TAPS
+    } else {
+        FILTER_TAPS
+    }
+}
 /// Up to this radius the filter takes every pixel of the square (at most 5x5) instead
 /// of the sparse disk: a few sparse taps print a dither pattern on small highlights.
 pub const FILTER_DENSE_RADIUS: f32 = 2.9;
@@ -552,7 +567,8 @@ pub fn specular_filter_radius(
         curvature,
         pixel_angle,
     );
-    (fraction * blur).clamp(specular_filter_floor(roughness), FILTER_MAX_RADIUS)
+    let max_radius = FILTER_MAX_RADIUS + (FILTER_SHORT_MAX_RADIUS - FILTER_MAX_RADIUS) * short;
+    (fraction * blur).clamp(specular_filter_floor(roughness), max_radius)
 }
 
 /// Edge-stopping weight of one spatial specular tap: same surface (normal, depth within
@@ -1407,9 +1423,18 @@ mod tests {
         let long = specular_filter_radius(0.25, 3.5, 0.5, 0.0, 10.0, PIXEL_ANGLE);
         let short = specular_filter_radius(0.25, 3.5, 0.5, 0.0, 1.0, PIXEL_ANGLE);
         assert!(long >= 2.0 && short > long, "{long} {short}");
+        // History fix: a far, blurry reflection with a fresh history may use up to twice
+        // the radius (and twice the taps); with a long history the old cap holds.
+        let fresh = specular_filter_radius(0.5, 3.5, 1000.0, 0.0, 1.0, PIXEL_ANGLE);
         assert!(
-            specular_filter_radius(0.5, 3.5, 1000.0, 0.0, 1.0, PIXEL_ANGLE) <= FILTER_MAX_RADIUS
+            fresh > FILTER_MAX_RADIUS && fresh <= FILTER_SHORT_MAX_RADIUS,
+            "{fresh}"
         );
+        assert!(
+            specular_filter_radius(0.5, 3.5, 1000.0, 0.0, 10.0, PIXEL_ANGLE) <= FILTER_MAX_RADIUS
+        );
+        assert_eq!(specular_filter_taps(1.0), 2 * FILTER_TAPS);
+        assert_eq!(specular_filter_taps(10.0), FILTER_TAPS);
     }
 
     #[test]

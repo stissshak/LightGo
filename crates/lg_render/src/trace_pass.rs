@@ -59,6 +59,8 @@ const GROUP_SIZE: u32 = 8;
 /// | 232    | gradient_mode (1: the A-SVGF temporal gradient pass, one invocation per 3x3) |
 /// | 236    | reflection_cutoff (ray traced reflections below this roughness; 0 = off) |
 /// | 240    | instances_address (uvec2: raster path's TLAS instance array) |
+/// | 248    | reflection_bias (GGX sample bias toward the mirror direction, docs/learn/19) |
+/// | 252    | (padding: the block is 256 bytes, the most every RT-capable GPU offers) |
 ///
 /// Lighting (sun, lights, sky, exposure) used to live here too; it moved into the
 /// lighting buffer (binding 5, see `lights.rs`), which has room for hundreds of lights.
@@ -101,14 +103,20 @@ pub struct TracePushConstants {
     /// instance array, where the shading pass finds the transform and mesh of the
     /// instance id the visibility buffer names (0 in the ray traced path).
     pub instances_address: u64,
+    /// Reflection rays (docs/learn/19, "Round 2"): how far the GGX sample is pulled
+    /// toward the mirror direction, 0 = the true lobe, 1 = always the mirror direction
+    /// (Stachowiak 2015's "BRDF bias"). Trades a slightly sharper reflection for much less
+    /// noise.
+    pub reflection_bias: f32,
 }
 
 impl TracePushConstants {
     /// Size in bytes: three 4x4 float matrices, a uvec2, two floats, a uint, a float and
     /// a vec2 (8-byte aligned: it lands at 216 right after `lod_bias`), a vec2, a uint,
     /// a float (the reflection cutoff, in what was the padding before the 8-byte aligned
-    /// uvec2), a uvec2 (the address, at 240).
-    pub(crate) const SIZE: u32 = 3 * 64 + 2 * 4 + 2 * 4 + 4 + 4 + 2 * 4 + 2 * 4 + 4 + 4 + 8;
+    /// uvec2), a uvec2 (the address, at 240), the reflection bias and 4 bytes of padding:
+    /// 256 in all, the most every ray tracing GPU offers.
+    pub(crate) const SIZE: u32 = 3 * 64 + 2 * 4 + 2 * 4 + 4 + 4 + 2 * 4 + 2 * 4 + 4 + 4 + 8 + 4 + 4;
 
     /// Serialize in the shader's layout. Built field by field rather than by casting the
     /// struct to bytes, so no `unsafe` (and no padding surprises) are involved.
@@ -131,6 +139,8 @@ impl TracePushConstants {
             // uvec2 (low, high) = a little-endian u64 on every GPU we run on.
             .chain((self.instances_address as u32).to_ne_bytes())
             .chain(((self.instances_address >> 32) as u32).to_ne_bytes())
+            .chain(self.reflection_bias.to_ne_bytes())
+            .chain(0u32.to_ne_bytes())
             .collect()
     }
 }
@@ -147,6 +157,8 @@ pub struct TraceResources {
     pub gi_distance: vk::ImageView,
     pub gi_probes: vk::Buffer,
     pub gi_rays: vk::Buffer,
+    /// The reflection rays' spatiotemporal blue noise (binding 13, `blue_noise.rs`).
+    pub blue_noise: vk::Buffer,
 }
 
 /// What only one frame's descriptor set points at.
@@ -199,7 +211,7 @@ impl TracePass {
         texture_layout: vk::DescriptorSetLayout,
         gbuffer_layout: vk::DescriptorSetLayout,
     ) -> Result<Self> {
-        // Vulkan only guarantees 128 bytes of push constants; our block is 224. Every GPU
+        // Vulkan only guarantees 128 bytes of push constants; our block is 256. Every GPU
         // with hardware ray tracing offers at least 256, but check instead of assuming.
         anyhow::ensure!(
             device.limits.max_push_constants_size >= TracePushConstants::SIZE,
@@ -271,6 +283,11 @@ impl TracePass {
             binding(10, vk::DescriptorType::STORAGE_BUFFER),
             binding(11, vk::DescriptorType::STORAGE_IMAGE),
             binding(12, vk::DescriptorType::STORAGE_IMAGE),
+            // Binding 13: the spatiotemporal blue noise texture of the reflection rays
+            // (`blue_noise.rs`), as a plain storage buffer of packed bytes: a fixed
+            // lookup table indexed by pixel and frame, never filtered, so it needs no
+            // image or sampler.
+            binding(13, vk::DescriptorType::STORAGE_BUFFER),
         ];
         // SAFETY: valid device and create info. Every handle created below is stored in
         // `this` immediately, so `Drop` cleans up if a later step fails (null handles are
@@ -328,7 +345,7 @@ impl TracePass {
                 .descriptor_count(count),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(5 * count),
+                .descriptor_count(6 * count),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(count),
@@ -376,6 +393,7 @@ impl TracePass {
         let gi_params_info = whole(bindings.gi_params);
         let gi_probes_info = whole(res.gi_probes);
         let gi_rays_info = whole(res.gi_rays);
+        let blue_noise_info = whole(res.blue_noise);
         let image = |view| {
             [vk::DescriptorImageInfo::default()
                 .image_view(view)
@@ -423,6 +441,7 @@ impl TracePass {
             storage(10, &gi_rays_info),
             image_write(11, vk::DescriptorType::STORAGE_IMAGE, &irradiance),
             image_write(12, vk::DescriptorType::STORAGE_IMAGE, &distance),
+            storage(13, &blue_noise_info),
         ];
         // SAFETY: the set is not in use by the GPU (see doc comment); the TLAS and
         // buffers are valid and outlive every use of the set (the renderer rewrites the
@@ -597,6 +616,7 @@ mod tests {
             gradient_mode: 1,
             reflection_cutoff: 0.6,
             instances_address: 0x1234_5678_9abc_def0,
+            reflection_bias: 0.375,
         };
         let bytes = push.to_bytes();
         assert_eq!(bytes.len(), TracePushConstants::SIZE as usize);
@@ -618,5 +638,6 @@ mod tests {
         assert_eq!(float_at(236), 0.6); // reflection_cutoff
         // instances_address: uvec2 at 240 (8-byte aligned), low half first.
         assert_eq!((u32_at(240), u32_at(244)), (0x9abc_def0, 0x1234_5678));
+        assert_eq!(float_at(248), 0.375); // reflection_bias
     }
 }

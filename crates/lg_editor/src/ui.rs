@@ -1724,6 +1724,16 @@ fn anti_aliasing_menu(ui: &mut egui::Ui, s: &mut RenderSettings) {
         "Each pixel also uses this many neighbors' reflection rays (weighted by its own \
          BRDF): much less grain on mid-rough metals, also while moving. 0 = off",
     );
+    ui.add_enabled(
+        s.reflections,
+        egui::Slider::new(&mut s.reflection_bias, 0.0..=0.95)
+            .text("Reflection sample bias")
+            .fixed_decimals(2),
+    )
+    .on_hover_text(
+        "Pulls reflection rays toward the mirror direction: much less grain and boiling \
+         on mid-rough metals, slightly sharper reflections. 0 = the exact lobe",
+    );
     ui.separator();
     ui.add(
         egui::Slider::new(&mut s.render_scale, 0.5..=1.0)
