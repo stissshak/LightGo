@@ -11,7 +11,7 @@
 //!
 //! ```text
 //! my_game/
-//!   Cargo.toml            lightgo (features client, editor) + lg_reflect, by path or git
+//!   Cargo.toml            lightgo + lg_reflect, by path or git; features client, editor
 //!   Cargo.lock            the engine's lock file: the exact versions the engine is tested with
 //!   rust-toolchain.toml   the engine's Rust version
 //!   .gitignore
@@ -211,12 +211,10 @@ pub fn generate(req: &NewProject) -> Result<Vec<PathBuf>> {
         (Some(parent), Some(leaf)) if parent.exists() => parent.canonicalize()?.join(leaf),
         _ => dir.clone(),
     };
-    let lightgo = dependency(
-        "lightgo",
-        ", features = [\"client\", \"editor\"]",
-        &engine,
-        &project_abs,
-    );
+    // No features on the dependency line: the project's own `client`/`editor` features
+    // switch them on, so `lightgo package` can build without the editor (template
+    // Cargo.toml).
+    let lightgo = dependency("lightgo", "", &engine, &project_abs);
     let reflect = dependency("lg_reflect", "", &engine, &project_abs);
     let source = match &engine {
         EngineSource::Path(p) => format!("path: {}", p.display()),

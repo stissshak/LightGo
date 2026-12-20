@@ -58,7 +58,14 @@ fn generates_a_complete_project() {
         cargo.contains("lightgo = { path = \"") && cargo.contains("crates/lightgo\""),
         "{cargo}"
     );
-    assert!(cargo.contains("features = [\"client\", \"editor\"]"));
+    // The engine's windowed parts are the project's own features (so `lightgo package`
+    // can leave the editor out, or build a headless server).
+    assert!(
+        cargo.contains("default = [\"client\", \"editor\"]")
+            && cargo.contains("client = [\"lightgo/client\"]")
+            && cargo.contains("editor = [\"lightgo/editor\"]"),
+        "{cargo}"
+    );
     let main = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
     assert!(main.contains("Game::new(\"Rocket Arena\""));
     // The project folder must not exist or be empty.
