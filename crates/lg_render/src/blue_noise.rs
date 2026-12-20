@@ -203,7 +203,7 @@ pub fn generate(seed: u64, rounds: u32) -> Vec<u8> {
 
 /// Seed and number of rounds of the committed texture.
 pub const DEFAULT_SEED: u64 = 0x5747_424e; // "STBN"
-pub const DEFAULT_ROUNDS: u32 = 24;
+pub const DEFAULT_ROUNDS: u32 = 64;
 
 #[cfg(test)]
 mod tests {
