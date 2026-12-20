@@ -9,8 +9,9 @@
 //!   a test checks it against a copy of the table the arena shipped with before weapons
 //!   became data).
 //! - `games/arena/mode.json`: free-for-all deathmatch ([`lightgo::lg_fpskit`]), first to
-//!   20, 10 minutes, 10 s warmup. Its content predates game projects and
-//! stays where every tool, test and doc already expects it: `scenes/` and `assets/` at
+//!   20, 10 minutes, 10 s warmup.
+//!
+//! Its content predates game projects and stays where every tool, test and doc already expects it: `scenes/` and `assets/` at
 //! the repository root, which is therefore this game's root folder too.
 //!
 //! Launchers: `apps/client` (`cargo run -p client`), `apps/server` (`cargo run -p

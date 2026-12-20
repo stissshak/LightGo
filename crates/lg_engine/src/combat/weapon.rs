@@ -157,7 +157,8 @@ pub struct RecoilDef {
 ///
 /// The fields below are *simulation* data, except `sound` and `effect`, which only the
 /// client's presentation reads. All of it is part of the welcome message and of
-/// [`WeaponTable::content_hash`]: a client predicts with exactly the server's numbers.
+/// its content hash (`lg_net::replication::Welcome::content_hash`): a client predicts with
+/// exactly the server's numbers.
 #[derive(Debug, Clone, PartialEq, lg_reflect::Reflect)]
 #[reflect(default)]
 pub struct WeaponDef {
@@ -390,7 +391,8 @@ impl WeaponTable {
                     floats.extend([h.range, h.falloff_start, h.falloff_end, h.min_falloff]);
                 }
                 FireMode::Projectile(p) => {
-                    if !(p.speed > 0.0) || p.radius < 0.0 || p.splash_radius < 0.0 {
+                    if p.speed.is_nan() || p.speed <= 0.0 || p.radius < 0.0 || p.splash_radius < 0.0
+                    {
                         return Err(format!("{at}: projectile speed must be > 0, radii >= 0"));
                     }
                     floats.extend([

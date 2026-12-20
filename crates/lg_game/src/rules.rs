@@ -5,7 +5,7 @@
 //! concrete modes (Deathmatch, Team Deathmatch in the optional `lg_fpskit` crate) build on.
 //!
 //! See `docs/learn/24-gameplay-framework.md` for the big picture, and
-//! [`GamePlugin`](crate::GamePlugin) for where and when each hook runs.
+//! [`GamePlugin`] for where and when each hook runs.
 //!
 //! # Why game state lives in an ECS world on the server
 //!
@@ -524,10 +524,11 @@ pub trait GameMode: Send + Sync + 'static {
             .filter(|&p| ctx.score(p).score == best)
             .collect();
         let reached = limit > 0 && best >= limit;
-        (reached || time_up).then(|| match leaders.as_slice() {
+        let winner = match leaders.as_slice() {
             [one] => Winner::Player(*one),
             _ => Winner::Draw,
-        })
+        };
+        (reached || time_up).then_some(winner)
     }
 }
 

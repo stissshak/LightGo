@@ -346,11 +346,13 @@ fn snapshot_fits_with_16_players_and_20_projectiles() {
             -18.0 * sim_math::cos(angle),
         );
         rep.connect(id, pos);
-        let mut weapon = WeaponState::default();
-        weapon.ammo = [17; MAX_WEAPONS];
-        weapon.reserve = [19; MAX_WEAPONS];
-        weapon.owned = 0b11;
-        weapon.cooldown = 5;
+        let weapon = WeaponState {
+            ammo: [17; MAX_WEAPONS],
+            reserve: [19; MAX_WEAPONS],
+            owned: 0b11,
+            cooldown: 5,
+            ..WeaponState::default()
+        };
         rep.set_combat(
             id,
             OwnCombat {

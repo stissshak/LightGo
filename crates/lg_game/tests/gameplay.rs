@@ -171,8 +171,7 @@ fn damage_hooks_can_modify_and_cancel() {
         .query_ref::<(&lg_game::PlayerInfo, &PlayerScore)>()
         .find(|(p, _)| p.id == 0)
         .unwrap()
-        .1
-        .clone();
+        .1;
     assert_eq!(usize::from(a.kills), kills);
 }
 
@@ -442,7 +441,7 @@ fn replicated_bandwidth() {
         }
         let mut brains: Vec<Box<dyn Brain>> = vec![Box::new(Idle), Box::new(Idle)];
         assert!(m.run_until(Duration::from_secs(3), &mut brains, TestMatch::all_playing));
-        let before = m.clients[0].replication().stats().clone();
+        let before = m.clients[0].replication().stats();
         m.run(Duration::from_secs(10), &mut brains);
         let after = m.clients[0].replication().stats();
         (after.snapshot_bytes - before.snapshot_bytes) as f64

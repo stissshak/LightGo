@@ -176,8 +176,7 @@ impl ClientReplicator {
     /// Mirror `entities` (a snapshot's full, id-sorted list): spawn new ones, update
     /// changed components, remove dropped components and entities.
     pub fn apply(&mut self, entities: &[NetEntity]) {
-        let find =
-            |list: &[NetEntity], id: u32| list.binary_search_by_key(&id, |e| e.id).ok().map(|i| i);
+        let find = |list: &[NetEntity], id: u32| list.binary_search_by_key(&id, |e| e.id).ok();
         // Gone entities.
         let gone: Vec<u32> = self
             .last

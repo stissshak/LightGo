@@ -133,7 +133,7 @@ impl<'a> NetReader<'a> {
     ///
     /// # Errors
     /// Malformed, or longer than the cap.
-    pub fn len(&mut self) -> Result<usize, NetError> {
+    pub fn read_len(&mut self) -> Result<usize, NetError> {
         let n = self.varint()?;
         usize::try_from(n)
             .ok()
@@ -277,7 +277,7 @@ impl NetField for String {
         w.extend_from_slice(&self.as_bytes()[..end]);
     }
     fn net_read(r: &mut NetReader<'_>) -> Result<Self, NetError> {
-        let n = r.len()?;
+        let n = r.read_len()?;
         String::from_utf8(r.take(n)?.to_vec()).map_err(|_| NetError::BadValue)
     }
 }
@@ -310,7 +310,7 @@ impl<T: NetField> NetField for Vec<T> {
         }
     }
     fn net_read(r: &mut NetReader<'_>) -> Result<Self, NetError> {
-        let n = r.len()?;
+        let n = r.read_len()?;
         // Each item takes at least one byte: never allocate more than the input could hold.
         let mut out = Vec::with_capacity(n.min(r.remaining()));
         for _ in 0..n {
@@ -421,6 +421,10 @@ pub const fn net_id(name: &str) -> u32 {
     h
 }
 
+/// `ReplicaRegistration::collect`: appends `(entity, encoded component)` for every entity
+/// with the component.
+pub type CollectFn = fn(&World, &mut Vec<(Entity, Vec<u8>)>);
+
 /// One registered replicated type: its id, name and type-erased operations on a World.
 #[derive(Clone)]
 pub struct ReplicaRegistration {
@@ -428,7 +432,7 @@ pub struct ReplicaRegistration {
     name: &'static str,
     type_id: TypeId,
     /// Every entity with this component and the component's bytes.
-    collect: fn(&World, &mut Vec<(Entity, Vec<u8>)>),
+    collect: CollectFn,
     /// Decode bytes and insert (or replace) the component on an entity.
     apply: fn(&mut World, Entity, &[u8]) -> Result<(), NetError>,
     /// Remove the component from an entity.
