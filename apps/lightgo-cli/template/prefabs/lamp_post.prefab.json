@@ -1,0 +1,25 @@
+{
+  "format": "lightgo.prefab",
+  "format_version": 1,
+  "entities": [
+    {
+      "id": 1,
+      "name": "post",
+      "components": {
+        "Transform": {"translation": [0, 1.25, 0], "scale": [0.3, 2.5, 0.3]},
+        "StaticMesh": {"mesh": "pillar_cube/0"},
+        "BoxCollider": {}
+      }
+    },
+    {
+      "id": 2,
+      "name": "lamp",
+      "components": {
+        "Transform": {"translation": [0, 2.65, 0], "scale": [0.5, 0.3, 0.5]},
+        "StaticMesh": {"mesh": "crate_cube/0"},
+        "MaterialOverride": {"base_color": [1, 0.9, 0.7, 1], "emissive": [2, 1.6, 0.9]},
+        "PointLight": {"color": [1, 0.85, 0.6], "intensity": 6, "range": 8, "radius": 0.2}
+      }
+    }
+  ]
+}

@@ -85,6 +85,11 @@ impl PlaySession {
 
         let mut app = App::new(lg_game::TICK_RATE_HZ);
         register_world_types(app.world_mut());
+        // The snapshot keeps prefab instances collapsed (prefab path + overrides): the
+        // play world expands them from the same prefab files (a copy of the cache).
+        if let Some(lib) = edit_world.resource::<lg_command::PrefabLibrary>() {
+            app.world_mut().insert_resource(lib.clone());
+        }
         lg_command::load_scene(app.world_mut(), &scene)
             .map_err(|e| anyhow::anyhow!("cannot start play mode: {e}"))?;
         // Registration order = run order (lg_ecs has no system ordering): collision first,

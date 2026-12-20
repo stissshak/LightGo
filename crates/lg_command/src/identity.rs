@@ -48,8 +48,17 @@ impl IdAllocator {
 
     /// Record that `id` is in use (loaded from a file, restored by undo), so `alloc`
     /// never hands it out again.
+    ///
+    /// A derived prefab member id (`instance << 32 | key`, see `crate::prefab`) reserves
+    /// its *instance* id instead: derived ids never come from the allocator, but the
+    /// instance id they encode must never be handed out to another entity.
     pub fn reserve(&mut self, id: EntityId) {
-        self.next = self.next.max(id.0 + 1);
+        let plain = if id.0 >= crate::prefab::DERIVED_ID_START {
+            id.0 >> 32
+        } else {
+            id.0
+        };
+        self.next = self.next.max(plain + 1);
     }
 }
 
@@ -64,12 +73,11 @@ fn allocator(world: &mut World) -> &mut IdAllocator {
 pub fn ensure_ids(world: &mut World) {
     // Make sure ids already in the world (e.g. spawned with explicit ids by game code)
     // are never handed out again.
-    let max = world
-        .query_ref::<&EntityId>()
-        .map(|id| id.0)
-        .max()
-        .unwrap_or(0);
-    allocator(world).reserve(EntityId(max));
+    let ids: Vec<EntityId> = world.query_ref::<&EntityId>().copied().collect();
+    let alloc = allocator(world);
+    for id in ids {
+        alloc.reserve(id);
+    }
     // Collect first, then insert: inserting moves entities between archetypes, which we
     // can't do while a query is iterating over them.
     let missing: Vec<Entity> = world

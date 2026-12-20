@@ -10,6 +10,7 @@ use lg_reflect::{Map, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::event::ChangeEvent;
+use crate::prefab::{InstanceRecord, Prefab};
 use crate::scene::Scene;
 
 /// How a command names an entity: by stable id (`3`) or by unique name (`"Crate"`).
@@ -119,6 +120,60 @@ pub enum Command {
         value: Value,
     },
 
+    // ---- prefabs (mutations, undoable; see `crate::prefab`) ------------------------
+    /// Place an instance of a prefab file: its entities are spawned (root first) with
+    /// deterministic ids and names (`<name>/<prefab entity name>`).
+    InstantiatePrefab {
+        /// Prefab file, e.g. `prefabs/pillar.prefab.json`.
+        prefab: String,
+        /// Instance (root) name; default `<file stem>_<n>`, the first free one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Explicit root id (undo, scene loading). Normally omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        /// Placement (a partial `Transform`): prefab space -> world. Default identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transform: Option<Value>,
+    },
+    /// Save entities as a new prefab file (the first one becomes the root, placed at
+    /// the origin of prefab space) and replace them with an instance of it.
+    CreatePrefabFromEntities {
+        entities: Vec<EntityRef>,
+        /// New prefab file, e.g. `prefabs/pillar.prefab.json` (must not exist yet).
+        path: String,
+        /// Instance name; default the root entity's name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Write an instance's overrides into its prefab file (every other instance is
+    /// updated, keeping its own overrides).
+    ApplyOverridesToPrefab {
+        /// The instance (its root or any of its entities).
+        entity: EntityRef,
+    },
+    /// Put a field, a component or a whole instance back to the prefab's values.
+    RevertOverride {
+        /// An instance entity. With no `component`: every override of that entity (the
+        /// root: of the whole instance, deleted entities included).
+        entity: EntityRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        component: Option<String>,
+        /// Field path inside the component; `""` = the whole component.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        path: String,
+    },
+    /// Turn an instance into plain entities (no link to the prefab any more).
+    UnpackPrefab {
+        entity: EntityRef,
+    },
+    /// Write a whole prefab document (create or replace the file) and update every
+    /// instance, keeping their overrides.
+    SavePrefab {
+        path: String,
+        prefab: Prefab,
+    },
+
     // ---- history (need a `History`) ----------------------------------------------
     Undo,
     Redo,
@@ -164,6 +219,16 @@ pub enum Command {
         #[serde(default)]
         path: String,
     },
+    /// A prefab document.
+    GetPrefab {
+        path: String,
+    },
+    /// The instance an entity belongs to, as its record (prefab, placement, overrides).
+    GetInstance {
+        entity: EntityRef,
+    },
+    /// Prefab files of the project and how many instances of each this world has.
+    ListPrefabs,
 }
 
 fn empty_object() -> Value {
@@ -199,6 +264,15 @@ impl Command {
             Command::ExportScene { .. } => "export_scene",
             Command::ListResources => "list_resources",
             Command::GetResource { .. } => "get_resource",
+            Command::InstantiatePrefab { .. } => "instantiate_prefab",
+            Command::CreatePrefabFromEntities { .. } => "create_prefab_from_entities",
+            Command::ApplyOverridesToPrefab { .. } => "apply_overrides_to_prefab",
+            Command::RevertOverride { .. } => "revert_override",
+            Command::UnpackPrefab { .. } => "unpack_prefab",
+            Command::SavePrefab { .. } => "save_prefab",
+            Command::GetPrefab { .. } => "get_prefab",
+            Command::GetInstance { .. } => "get_instance",
+            Command::ListPrefabs => "list_prefabs",
         }
     }
 
@@ -217,6 +291,12 @@ impl Command {
                 | Command::Batch { .. }
                 | Command::ImportScene { .. }
                 | Command::SetResource { .. }
+                | Command::InstantiatePrefab { .. }
+                | Command::CreatePrefabFromEntities { .. }
+                | Command::ApplyOverridesToPrefab { .. }
+                | Command::RevertOverride { .. }
+                | Command::UnpackPrefab { .. }
+                | Command::SavePrefab { .. }
         )
     }
 
@@ -347,6 +427,47 @@ pub enum Response {
     Resources {
         resources: Vec<ResourceInfo>,
     },
+    /// A prefab instance was placed (or created from entities).
+    Instantiated {
+        /// The root's id (= the instance id).
+        id: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        prefab: String,
+        /// Ids of the other entities of the instance.
+        members: Vec<u64>,
+    },
+    Prefab {
+        path: String,
+        prefab: Prefab,
+    },
+    Instance {
+        /// The instance as a scene file would store it.
+        instance: InstanceRecord,
+        /// Its entities: id, name and key (the `entity` of overrides).
+        members: Vec<MemberInfo>,
+    },
+    Prefabs {
+        prefabs: Vec<PrefabInfo>,
+    },
+}
+
+/// One entity of a prefab instance (`get_instance`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MemberInfo {
+    pub id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The prefab entity's key (what overrides call `entity`).
+    pub key: u64,
+}
+
+/// A prefab file (`list_prefabs`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PrefabInfo {
+    pub path: String,
+    /// Instances of it in this world.
+    pub instances: usize,
 }
 
 /// An entity as tools see it.

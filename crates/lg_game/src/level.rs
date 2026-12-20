@@ -315,6 +315,36 @@ pub fn load_mesh_libraries(
     }
 }
 
+/// Load every mesh again from disk (hot reload of a glTF file, see `crate::hot_reload`):
+/// the level's base glTF (`level` itself for a glTF level, [`DEFAULT_LEVEL`] for a scene
+/// level) followed by `libraries` in order, exactly as at startup. Same file list = same
+/// mesh names, so entities' `StaticMesh` names keep resolving (indices may move if a
+/// file gained or lost meshes; apps look names up each frame).
+///
+/// The caller uploads the result with `Renderer::load_scene`, which waits for the GPU to
+/// be idle before freeing the old buffers, textures and BLASes (see
+/// `docs/learn/23-prefabs-and-hot-reload.md`).
+///
+/// # Errors
+/// If the base glTF cannot be read (libraries that fail are recorded, as at startup).
+pub fn reload_meshes(
+    level: &Path,
+    libraries: &[String],
+    paths_policy: &lg_command::ScenePaths,
+) -> anyhow::Result<(SceneAsset, MeshLibrary)> {
+    use anyhow::Context;
+    let base = if is_scene_path(level) {
+        resolve_from_root(PathBuf::from(DEFAULT_LEVEL))
+    } else {
+        level.to_owned()
+    };
+    let mut meshes = lg_assets::load_gltf(&base)
+        .with_context(|| format!("failed to load {}", base.display()))?;
+    let mut library = MeshLibrary::from_scene(&meshes);
+    load_mesh_libraries(&mut meshes, &mut library, libraries, paths_policy);
+    Ok((meshes, library))
+}
+
 /// A level ready to be spawned: the mesh library (the glTF file the renderer uploads)
 /// and, for scene-file levels, the entities to spawn.
 #[derive(Debug, Clone)]
@@ -435,6 +465,12 @@ pub fn spawn_level(world: &mut World, level: &LoadedLevel) -> anyhow::Result<usi
     };
     // Remember the scene's libraries (missing ones too), so saving writes them back.
     world.insert_resource(lg_command::MeshLibraries(scene.mesh_libraries.clone()));
+    // Prefab instances are expanded on load: the server, local play and collision see
+    // plain entities. Their files come from the game's folders (same allowlist as
+    // scenes), unless the caller already gave the world a library.
+    if world.resource::<lg_command::PrefabLibrary>().is_none() {
+        world.insert_resource(lg_command::PrefabLibrary::new(crate::project::scene_paths()));
+    }
     let mut scene = scene.clone();
     // Part of the scene being loaded (not spawned afterwards), so it gets an id like
     // every other scene entity and a later save writes it out.
@@ -485,6 +521,60 @@ pub fn spawn_level(world: &mut World, level: &LoadedLevel) -> anyhow::Result<usi
     let ids = lg_command::load_scene(world, &scene)
         .map_err(|e| anyhow::anyhow!("{}: {e}", level.path.display()))?;
     Ok(ids.len())
+}
+
+/// Replace the level entities of `world` with `scene` (hot reload of a scene file):
+/// every entity with an id except players is despawned, then the scene is imported with
+/// its ids (plus the default sun, like every level load), as **one** command batch. With
+/// a `history` the reload is one undo step (the editor); without, it is not recorded.
+/// All-or-nothing: if the new file does not load, the world is unchanged.
+///
+/// Ids are kept, so tools, the editor's selection and undo steps still address the same
+/// entities when the file kept them.
+///
+/// # Errors
+/// If the scene does not fit the registered types (nothing changes then).
+pub fn reload_scene(
+    world: &mut World,
+    mut scene: lg_command::Scene,
+    history: Option<&mut lg_command::History>,
+) -> anyhow::Result<usize> {
+    use lg_command::{Command, EntityRef};
+    add_default_sun(&mut scene);
+    scene
+        .entities
+        .retain(|e| !e.components.contains_key("Player"));
+    lg_command::identity::ensure_ids(world);
+    // Instance members go with their root (despawning the root despawns them).
+    let mut ids: Vec<u64> = world
+        .query_ref::<(
+            &lg_command::EntityId,
+            Option<&lg_engine::Player>,
+            Option<&lg_command::PrefabMember>,
+        )>()
+        .filter(|(_, player, _)| player.is_none())
+        .filter(|(id, _, member)| member.is_none_or(|m| m.instance == id.0))
+        .map(|(id, _, _)| id.0)
+        .collect();
+    ids.sort_unstable();
+    let count = scene.entities.len() + scene.instances.len();
+    let mut commands: Vec<Command> = ids
+        .into_iter()
+        .map(|id| Command::Despawn {
+            entity: EntityRef::Id(id),
+        })
+        .collect();
+    commands.push(Command::ImportScene {
+        scene,
+        keep_ids: true,
+    });
+    let batch = Command::Batch { commands };
+    match history {
+        Some(h) => h.execute(world, &batch),
+        None => lg_command::execute(world, &batch),
+    }
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(count)
 }
 
 /// One entity per glTF node: `Name` (the node name, made unique with `_2`, `_3`...),
@@ -569,7 +659,7 @@ pub fn ensure_default_lighting(world: &mut World) -> Option<Entity> {
 
 /// Scene-file version of [`ensure_default_lighting`]'s sun: if no entity of `scene` has a
 /// `DirectionalLight`, append a default "Sun" entity (with an id one above the largest
-/// in the scene). Returns whether it added one.
+/// in the scene, prefab instances included). Returns whether it added one.
 pub fn add_default_sun(scene: &mut lg_command::Scene) -> bool {
     use lg_reflect::Reflect;
     if scene
@@ -588,7 +678,24 @@ pub fn add_default_sun(scene: &mut lg_command::Scene) -> bool {
     let mut components = lg_reflect::Map::new();
     components.insert("Transform", transform.to_value());
     components.insert("DirectionalLight", light.to_value());
-    let id = scene.entities.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+    // Above every id in the file: entities and prefab instances (whose members derive
+    // their ids from the instance id; plain entity ids may be such derived ids too, after
+    // an unpack, so map those back to their instance id).
+    let id = scene
+        .entities
+        .iter()
+        .map(|e| e.id)
+        .chain(scene.instances.iter().map(|i| i.id))
+        .map(|id| {
+            if id >= lg_command::prefab::DERIVED_ID_START {
+                id >> 32
+            } else {
+                id
+            }
+        })
+        .max()
+        .unwrap_or(0)
+        + 1;
     scene.entities.push(lg_command::SceneEntity {
         id,
         name: Some(unique_name(DEFAULT_SUN_NAME, &mut used)),
@@ -1505,5 +1612,80 @@ mod tests {
         assert_eq!(errors.len(), 2);
         assert!(errors[0].contains("`..` is not allowed"), "{errors:?}");
         assert!(errors[1].contains("only .glb/.gltf files"), "{errors:?}");
+    }
+
+    /// A scene with a prefab instance loads expanded (collision included), and a hot
+    /// reload of the scene file replaces the level in a headless world, keeping ids.
+    #[test]
+    fn prefab_scenes_load_expanded_and_reload_in_place() {
+        let root = std::env::temp_dir().join(format!("lg_game_reload_{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(root.join("scenes")).unwrap();
+        std::fs::create_dir_all(root.join("prefabs")).unwrap();
+        std::fs::write(
+            root.join("prefabs/block.prefab.json"),
+            serde_json::json!({"format": "lightgo.prefab", "format_version": 1, "entities": [
+                {"id": 1, "name": "body", "components": {"Transform": {},
+                    "StaticMesh": {"mesh": "crate_cube/0"}, "BoxCollider": {}}},
+                {"id": 2, "name": "top", "components": {"Transform": {"translation": [0, 1, 0]},
+                    "StaticMesh": {"mesh": "crate_cube/0"}, "BoxCollider": {}}}]})
+            .to_string(),
+        )
+        .unwrap();
+        let scene = |x: f32| {
+            serde_json::json!({"format": "lightgo.scene", "format_version": 2,
+                "entities": [{"id": 1, "name": "floor", "components": {
+                    "Transform": {"scale": [20, 1, 20]}, "StaticMesh": {"mesh": "floor_cube/0"},
+                    "BoxCollider": {}}}],
+                "instances": [{"id": 2, "name": "block_1", "prefab": "prefabs/block.prefab.json",
+                    "transform": {"translation": [x, 1, 0]}}]})
+            .to_string()
+        };
+        let file = root.join("scenes/r.json");
+        std::fs::write(&file, scene(3.0)).unwrap();
+        let policy = lg_command::ScenePaths::new(&root);
+        let level = load_level_with(&file, &policy).unwrap();
+        let mut world = World::new();
+        register_world_types(&mut world);
+        world.insert_resource(lg_command::PrefabLibrary::new(policy.clone()));
+        spawn_level(&mut world, &level).unwrap();
+        // floor + 2 block entities + the default sun.
+        assert_eq!(world.len(), 4);
+        assert_eq!(
+            collision_boxes(&world).len(),
+            3,
+            "instances collide like any entity"
+        );
+        let top = lg_command::identity::find_by_name(&world, "block_1/top")[0];
+        let top_id = lg_command::identity::id_of(&world, top).unwrap();
+        assert_eq!(world.get::<Transform>(top).unwrap().translation.x, 3.0);
+
+        // The file changes on disk: reload it into the same world.
+        std::fs::write(&file, scene(-5.0)).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut history = History::new();
+        let n = reload_scene(
+            &mut world,
+            lg_command::Scene::from_json(&text).unwrap(),
+            Some(&mut history),
+        )
+        .unwrap();
+        assert_eq!(n, 3, "floor + instance + sun");
+        let top = lg_command::identity::find_by_id(&world, top_id).expect("same id");
+        assert_eq!(world.get::<Transform>(top).unwrap().translation.x, -5.0);
+        assert_eq!(world.len(), 4);
+        // One undo step back to the old file's state.
+        history.undo(&mut world).unwrap();
+        let top = lg_command::identity::find_by_id(&world, top_id).unwrap();
+        assert_eq!(world.get::<Transform>(top).unwrap().translation.x, 3.0);
+        // A broken file changes nothing.
+        let mut bad = lg_command::Scene::from_json(&scene(1.0)).unwrap();
+        bad.entities[0].components.insert(
+            "BoxCollider",
+            lg_reflect::Value::from_json(&serde_json::json!({"bogus": 1})),
+        );
+        assert!(reload_scene(&mut world, bad, None).is_err());
+        assert_eq!(world.len(), 4);
+        std::fs::remove_dir_all(&root).ok();
     }
 }

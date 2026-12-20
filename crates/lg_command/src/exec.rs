@@ -14,18 +14,20 @@ use std::any::TypeId;
 
 use lg_ecs::{Entity, World};
 use lg_reflect::{
-    ComponentRegistration, Map, ReflectWorldExt, TypeRegistry, Value, path, suggestion_suffix,
+    ComponentRegistration, Map, Reflect, ReflectWorldExt, TypeRegistry, Value, path,
+    suggestion_suffix,
 };
 
 use crate::command::{
-    Command, CompareOp, ComponentTypeInfo, EntityFilter, EntityInfo, EntityRef, Outcome,
-    ResourceInfo, Response,
+    Command, CompareOp, ComponentTypeInfo, EntityFilter, EntityInfo, EntityRef, MemberInfo,
+    Outcome, PrefabInfo, ResourceInfo, Response,
 };
 use crate::error::CommandError;
 use crate::event::ChangeEvent;
 use crate::identity::{
     EntityId, Name, all_names, ensure_ids, find_by_id, find_by_name, id_of, name_of, take_id,
 };
+use crate::prefab::{self, InstanceRecord, PrefabInstance, PrefabMember, PrefabSource};
 use crate::scene::{Scene, SceneEntity};
 
 /// What running one command produced.
@@ -68,12 +70,33 @@ pub fn execute_with_events(world: &mut World, cmd: &Command) -> Result<Outcome, 
 }
 
 pub(crate) fn apply(world: &mut World, cmd: &Command) -> Result<Applied, CommandError> {
-    // Entities spawned by game code get their stable id on first contact.
+    with_registry(world, |world, reg| apply_inner(world, reg, cmd))
+}
+
+/// Prepare `world` for commands and run `f` with a copy of its registry: entities
+/// spawned by game code get their stable id on first contact, and the prefab
+/// bookkeeping components are registered (so no app has to remember to).
+pub(crate) fn with_registry<R>(
+    world: &mut World,
+    f: impl FnOnce(&mut World, &TypeRegistry) -> Result<R, CommandError>,
+) -> Result<R, CommandError> {
     ensure_ids(world);
+    if let Some(reg) = world.resource_mut::<TypeRegistry>() {
+        prefab::register_types(reg);
+    }
     // A cheap clone (`Arc`s inside): we need the registry *and* `&mut World` at once,
     // and the registry lives inside the world.
     let registry = world.registry().cloned().ok_or(CommandError::NoRegistry)?;
-    apply_inner(world, &registry, cmd)
+    f(world, &registry)
+}
+
+/// Run commands as one all-or-nothing batch; return the events.
+pub(crate) fn run_batch(
+    world: &mut World,
+    reg: &TypeRegistry,
+    commands: &[Command],
+) -> Result<Vec<ChangeEvent>, CommandError> {
+    batch(world, reg, commands).map(|a| a.events)
 }
 
 fn apply_inner(
@@ -137,7 +160,22 @@ fn apply_inner(
                 }
                 world.insert_resource(list);
             }
-            batch(world, reg, &scene.to_spawn_commands(*keep_ids))
+            let mut commands = scene.to_spawn_commands(*keep_ids);
+            // Prefab instances: expanded into spawns (ids derived from the instance id).
+            let mut records = scene.instances.clone();
+            if !*keep_ids {
+                for r in &mut records {
+                    r.id = take_id(world, None).0;
+                }
+            }
+            let spawns = prefab::with_library(world, |_, lib| {
+                records
+                    .iter()
+                    .map(|r| prefab::spawn_commands(reg, lib, r))
+                    .collect::<Result<Vec<_>, _>>()
+            })?;
+            commands.extend(spawns.into_iter().flatten());
+            batch(world, reg, &commands)
         }
         Command::SetResource {
             resource,
@@ -199,15 +237,9 @@ fn apply_inner(
             }))
         }
         Command::ExportScene { filter } => {
-            let entities = list(world, reg, filter, true)?
-                .into_iter()
-                .map(|info| SceneEntity {
-                    id: info.id,
-                    name: info.name,
-                    components: info.values.unwrap_or_default(),
-                })
-                .collect();
+            let (entities, instances) = export_entities(world, reg, filter)?;
             let mut scene = Scene::new(entities);
+            scene.instances = instances;
             // A filtered export is a selection of entities (copy/paste, prefabs): it
             // must not carry, and on import overwrite, the level's sky.
             if *filter == EntityFilter::default() {
@@ -233,6 +265,59 @@ fn apply_inner(
                 })
                 .collect(),
         })),
+        Command::InstantiatePrefab {
+            prefab,
+            name,
+            id,
+            transform,
+        } => instantiate(world, reg, prefab, name.clone(), *id, transform.as_ref()),
+        Command::CreatePrefabFromEntities {
+            entities,
+            path,
+            name,
+        } => create_prefab(world, reg, entities, path, name.clone()),
+        Command::ApplyOverridesToPrefab { entity } => apply_to_prefab(world, reg, entity),
+        Command::RevertOverride {
+            entity,
+            component,
+            path,
+        } => revert_override(world, reg, entity, component.as_deref(), path),
+        Command::UnpackPrefab { entity } => unpack(world, reg, entity),
+        Command::SavePrefab { path, prefab } => save_prefab(world, path, prefab),
+        Command::GetPrefab { path } => {
+            let path = prefab::normalize_prefab_path(path)?;
+            let doc = prefab::with_library(world, |_, lib| lib.get(&path).cloned())?;
+            Ok(Applied::query(Response::Prefab { path, prefab: doc }))
+        }
+        Command::GetInstance { entity } => {
+            let (e, _) = resolve(world, entity)?;
+            let (root, id) = require_instance(world, e)?;
+            let record = prefab::with_library(world, |w, lib| prefab::collapse(w, reg, lib, root))?;
+            let members = prefab::members_of(world, id)
+                .into_iter()
+                .map(|(key, e)| MemberInfo {
+                    id: id_of(world, e).unwrap_or_default(),
+                    name: name_of(world, e),
+                    key,
+                })
+                .collect();
+            Ok(Applied::query(Response::Instance {
+                instance: record,
+                members,
+            }))
+        }
+        Command::ListPrefabs => {
+            let roots = prefab::instance_roots(world);
+            let paths = prefab::with_library(world, |_, lib| lib.list());
+            let prefabs = paths
+                .into_iter()
+                .map(|path| PrefabInfo {
+                    instances: roots.iter().filter(|(_, _, p)| *p == path).count(),
+                    path,
+                })
+                .collect();
+            Ok(Applied::query(Response::Prefabs { prefabs }))
+        }
         Command::GetResource { resource, path } => {
             let r = resource_reg(reg, resource)?;
             if r.get(world).is_none() {
@@ -489,21 +574,48 @@ fn check_name_free(world: &World, name: &str, except: Option<Entity>) -> Result<
 
 fn despawn(world: &mut World, reg: &TypeRegistry, r: &EntityRef) -> Result<Applied, CommandError> {
     let (e, id) = resolve(world, r)?;
+    // Deleting a prefab instance's root deletes the whole instance: its other entities
+    // first (they are meaningless without the root, which holds the placement).
+    let mut extra: Vec<Entity> = Vec::new();
+    if world.contains::<PrefabInstance>(e) {
+        extra = prefab::members_of(world, id)
+            .into_values()
+            .filter(|m| *m != e)
+            .collect();
+    }
     let name = name_of(world, e);
     let components = component_values(world, reg, e);
     let lost_components = unreflected(world, reg, e);
+    let mut restore = vec![Command::Spawn {
+        name,
+        id: Some(id),
+        components,
+    }];
+    let mut events = Vec::new();
+    for m in extra {
+        let mid = id_of(world, m).unwrap_or_default();
+        restore.push(Command::Spawn {
+            name: name_of(world, m),
+            id: Some(mid),
+            components: component_values(world, reg, m),
+        });
+        world.despawn(m);
+        events.push(ChangeEvent::EntityDespawned { id: mid });
+    }
     world.despawn(e);
+    events.push(ChangeEvent::EntityDespawned { id });
+    let inverse = if restore.len() == 1 {
+        restore.pop().expect("one")
+    } else {
+        Command::Batch { commands: restore }
+    };
     Ok(Applied {
         response: Response::Despawned {
             id,
             lost_components,
         },
-        inverse: Some(Command::Spawn {
-            name,
-            id: Some(id),
-            components,
-        }),
-        events: vec![ChangeEvent::EntityDespawned { id }],
+        inverse: Some(inverse),
+        events,
     })
 }
 
@@ -513,6 +625,17 @@ fn rename(world: &mut World, r: &EntityRef, name: Option<&str>) -> Result<Applie
         check_name_free(world, name, Some(e))?;
     }
     let old = name_of(world, e);
+    // An instance root's members are named `<root>/<entity>`: rename them along.
+    let mut members = Vec::new();
+    if let (Some(o), Some(n), true) = (&old, name, world.contains::<PrefabInstance>(e)) {
+        let prefix = format!("{o}/");
+        for m in prefix_members(world, id, &prefix) {
+            let mname = name_of(world, m).unwrap_or_default();
+            let new_name = format!("{n}/{}", &mname[prefix.len()..]);
+            check_name_free(world, &new_name, Some(m))?;
+            members.push((m, new_name));
+        }
+    }
     match name {
         Some(n) => {
             world.insert(e, Name(n.to_owned()));
@@ -521,17 +644,65 @@ fn rename(world: &mut World, r: &EntityRef, name: Option<&str>) -> Result<Applie
             world.remove::<Name>(e);
         }
     }
+    let mut events = vec![ChangeEvent::EntityRenamed {
+        id,
+        name: name.map(str::to_owned),
+    }];
+    for (m, new_name) in members {
+        events.push(ChangeEvent::EntityRenamed {
+            id: id_of(world, m).unwrap_or_default(),
+            name: Some(new_name.clone()),
+        });
+        world.insert(m, Name(new_name));
+    }
     Ok(Applied {
         response: Response::Done,
         inverse: Some(Command::Rename {
             entity: EntityRef::Id(id),
             name: old,
         }),
-        events: vec![ChangeEvent::EntityRenamed {
-            id,
-            name: name.map(str::to_owned),
-        }],
+        events,
     })
+}
+
+/// Members (not the root) of instance `id` whose name starts with `prefix`.
+fn prefix_members(world: &World, id: u64, prefix: &str) -> Vec<Entity> {
+    prefab::members_of(world, id)
+        .into_values()
+        .filter(|m| id_of(world, *m) != Some(id))
+        .filter(|m| name_of(world, *m).is_some_and(|n| n.starts_with(prefix)))
+        .collect()
+}
+
+/// If `e` is a prefab instance root, move its other entities rigidly along with its
+/// Transform change `before` -> now (a one-level transform hierarchy limited to
+/// instances; see `prefab`). Returns the change events.
+fn carry_members(
+    world: &mut World,
+    e: Entity,
+    id: u64,
+    before: Option<lg_math::Transform>,
+) -> Vec<ChangeEvent> {
+    let (Some(before), Some(after)) = (before, world.get::<lg_math::Transform>(e).copied()) else {
+        return Vec::new();
+    };
+    if before == after || !world.contains::<PrefabInstance>(e) {
+        return Vec::new();
+    }
+    let mut events = Vec::new();
+    for m in prefab::members_of(world, id)
+        .into_values()
+        .filter(|m| *m != e)
+    {
+        if let Some(t) = world.get_mut::<lg_math::Transform>(m) {
+            *t = prefab::compose(&after, &prefab::relative(&before, t));
+            events.push(ChangeEvent::ComponentChanged {
+                id: id_of(world, m).unwrap_or_default(),
+                component: "Transform".into(),
+            });
+        }
+    }
+    events
 }
 
 fn add_component(
@@ -576,8 +747,14 @@ fn set_component(
     require_component(world, reg, &cr, e)?;
     // The *full* old value: applied as a patch, it restores every reflected field.
     let old = cr.get(world, e).expect("checked above");
+    let before = world.get::<lg_math::Transform>(e).copied();
     cr.patch(world, e, value)
         .map_err(|error| invalid(component, error))?;
+    let mut events = vec![ChangeEvent::ComponentChanged {
+        id,
+        component: component.to_owned(),
+    }];
+    events.extend(carry_members(world, e, id, before));
     Ok(Applied {
         response: Response::Done,
         inverse: Some(Command::SetComponent {
@@ -585,10 +762,7 @@ fn set_component(
             component: component.to_owned(),
             value: old,
         }),
-        events: vec![ChangeEvent::ComponentChanged {
-            id,
-            component: component.to_owned(),
-        }],
+        events,
     })
 }
 
@@ -603,9 +777,15 @@ fn set_field(
     let (e, id) = resolve(world, r)?;
     let cr = component_reg(reg, component)?;
     require_component(world, reg, &cr, e)?;
+    let before = world.get::<lg_math::Transform>(e).copied();
     let old = cr
         .set_path(world, e, path, value.clone())
         .map_err(|error| invalid(component, error))?;
+    let mut events = vec![ChangeEvent::ComponentChanged {
+        id,
+        component: component.to_owned(),
+    }];
+    events.extend(carry_members(world, e, id, before));
     Ok(Applied {
         response: Response::Done,
         inverse: Some(Command::SetField {
@@ -614,10 +794,7 @@ fn set_field(
             path: path.to_owned(),
             value: old,
         }),
-        events: vec![ChangeEvent::ComponentChanged {
-            id,
-            component: component.to_owned(),
-        }],
+        events,
     })
 }
 
@@ -684,6 +861,471 @@ fn batch(
         // A batch of only queries changes nothing: no undo step.
         inverse: (!inverses.is_empty()).then_some(Command::Batch { commands: inverses }),
         events,
+    })
+}
+
+// ---- prefabs -------------------------------------------------------------------------------
+
+/// The scene form of the entities matching `filter`: plain entities, and prefab
+/// instances collapsed into records (an instance is exported if its root matches; its
+/// other entities then go with it). An instance entity exported without its root (a
+/// filtered copy) loses its prefab link and is written as a plain entity.
+fn export_entities(
+    world: &mut World,
+    reg: &TypeRegistry,
+    filter: &EntityFilter,
+) -> Result<(Vec<SceneEntity>, Vec<InstanceRecord>), CommandError> {
+    let infos = list(world, reg, filter, true)?;
+    let roots: Vec<u64> = infos
+        .iter()
+        .filter(|i| i.components.iter().any(|c| c == "PrefabInstance"))
+        .map(|i| i.id)
+        .collect();
+    let mut entities = Vec::new();
+    for info in infos {
+        let mut components = info.values.unwrap_or_default();
+        if roots.contains(&info.id) {
+            continue;
+        }
+        let member_of = components
+            .get("PrefabMember")
+            .and_then(|v| PrefabMember::from_value(v).ok())
+            .map(|m| m.instance);
+        if member_of.is_some_and(|i| roots.contains(&i)) {
+            continue; // part of an exported instance
+        }
+        for b in prefab::BOOKKEEPING {
+            components.remove(b);
+        }
+        entities.push(SceneEntity {
+            id: info.id,
+            name: info.name,
+            components,
+        });
+    }
+    let instances = prefab::with_library(world, |w, lib| {
+        roots
+            .iter()
+            .filter_map(|id| find_by_id(w, *id))
+            .map(|root| prefab::collapse(w, reg, lib, root))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    Ok((entities, instances))
+}
+
+/// The instance root and id of the instance `e` belongs to, or an error saying so.
+fn require_instance(world: &World, e: Entity) -> Result<(Entity, u64), CommandError> {
+    prefab::instance_of(world, e).ok_or_else(|| {
+        CommandError::InvalidCommand(format!(
+            "entity {} is not part of a prefab instance (get_entity shows a PrefabMember \
+             component on instance entities)",
+            describe(world, e)
+        ))
+    })
+}
+
+fn instantiate(
+    world: &mut World,
+    reg: &TypeRegistry,
+    prefab_path: &str,
+    name: Option<String>,
+    id: Option<u64>,
+    transform: Option<&Value>,
+) -> Result<Applied, CommandError> {
+    let p = prefab::normalize_prefab_path(prefab_path)?;
+    let placement = match transform {
+        Some(v) => prefab::transform_of(v)?,
+        None => lg_math::Transform::IDENTITY,
+    };
+    if let Some(id) = id.filter(|id| find_by_id(world, *id).is_some()) {
+        return Err(CommandError::IdTaken { id });
+    }
+    // Load (and validate) before allocating anything.
+    prefab::with_library(world, |_, lib| lib.flatten(reg, &p))?;
+    let name =
+        name.unwrap_or_else(|| prefab::unique_instance_name(world, &prefab::prefab_stem(&p)));
+    let id = take_id(world, id).0;
+    let record = InstanceRecord::new(id, Some(name.clone()), &p, &placement);
+    let commands = prefab::with_library(world, |_, lib| prefab::spawn_commands(reg, lib, &record))?;
+    let applied = batch(world, reg, &commands)?;
+    let members = commands
+        .iter()
+        .filter_map(|c| match c {
+            Command::Spawn { id: Some(m), .. } if *m != id => Some(*m),
+            _ => None,
+        })
+        .collect();
+    Ok(Applied {
+        response: Response::Instantiated {
+            id,
+            name: Some(name),
+            prefab: p,
+            members,
+        },
+        inverse: applied.inverse,
+        events: applied.events,
+    })
+}
+
+fn create_prefab(
+    world: &mut World,
+    reg: &TypeRegistry,
+    refs: &[EntityRef],
+    path: &str,
+    name: Option<String>,
+) -> Result<Applied, CommandError> {
+    let p = prefab::normalize_prefab_path(path)?;
+    if prefab::with_library(world, |_, lib| lib.exists(&p)) {
+        return Err(CommandError::InvalidCommand(format!(
+            "prefab {p} already exists; pick another path, or use save_prefab to replace it"
+        )));
+    }
+    let mut picked: Vec<(Entity, u64)> = Vec::new();
+    for r in refs {
+        let found = resolve(world, r)?;
+        if !picked.contains(&found) {
+            picked.push(found);
+        }
+    }
+    let Some(&(root, root_id)) = picked.first() else {
+        return Err(CommandError::InvalidCommand(
+            "entities is empty: give at least one entity (the first becomes the root)".into(),
+        ));
+    };
+    for &(e, _) in &picked {
+        if world.contains::<PrefabMember>(e) && !world.contains::<PrefabInstance>(e) {
+            return Err(CommandError::InvalidCommand(format!(
+                "entity {} is part of a prefab instance; select the instance root (to nest \
+                 the whole instance) or unpack_prefab it first",
+                describe(world, e)
+            )));
+        }
+    }
+    if world.contains::<PrefabInstance>(root) {
+        return Err(CommandError::InvalidCommand(
+            "the first entity becomes the prefab's root and must be a plain entity, not a \
+             prefab instance (put the instance later in the list to nest it)"
+                .into(),
+        ));
+    }
+    let Some(root_xf) = world.get::<lg_math::Transform>(root).copied() else {
+        return Err(CommandError::InvalidCommand(format!(
+            "the first entity ({}) becomes the root and needs a Transform",
+            describe(world, root)
+        )));
+    };
+    // Prefab space: the root's position and rotation (not its scale, which stays the
+    // root's own, so other entities are not stored in a squashed space).
+    let space = lg_math::Transform {
+        translation: root_xf.translation,
+        rotation: root_xf.rotation,
+        scale: lg_math::Vec3::ONE,
+    };
+    let mut doc = prefab::Prefab::new(Vec::new());
+    let mut local = 0u64;
+    for &(e, _) in &picked {
+        local += 1;
+        if world.contains::<PrefabInstance>(e) {
+            let mut rec = prefab::with_library(world, |w, lib| prefab::collapse(w, reg, lib, e))?;
+            let placed = prefab::transform_of(&rec.transform)?;
+            rec.id = local;
+            rec.transform = prefab::relative(&space, &placed).to_value();
+            doc.instances.push(rec);
+        } else {
+            let mut components = component_values(world, reg, e);
+            for b in prefab::BOOKKEEPING {
+                components.remove(b);
+            }
+            if let Some(t) = components.get_mut("Transform") {
+                *t = prefab::relative(&space, &prefab::transform_of(t)?).to_value();
+            }
+            doc.entities.push(SceneEntity {
+                id: local,
+                name: name_of(world, e),
+                components,
+            });
+        }
+    }
+    // Validate (cycles, ids) with the document cached but not yet written.
+    prefab::with_library(world, |_, lib| {
+        lib.insert(&p, doc.clone())?;
+        lib.flatten(reg, &p)
+            .map(|_| ())
+            .inspect_err(|_| lib.forget(&p))
+    })?;
+    let mut commands: Vec<Command> = picked
+        .iter()
+        .map(|(_, id)| Command::Despawn {
+            entity: EntityRef::Id(*id),
+        })
+        .collect();
+    commands.push(Command::InstantiatePrefab {
+        prefab: p.clone(),
+        name: name.or_else(|| name_of(world, root)),
+        id: Some(root_id),
+        transform: Some(space.to_value()),
+    });
+    let applied = match batch(world, reg, &commands) {
+        Ok(a) => a,
+        Err(e) => {
+            prefab::with_library(world, |_, lib| lib.forget(&p));
+            return Err(e);
+        }
+    };
+    if let Err(e) = prefab::with_library(world, |_, lib| lib.write(&p, &doc)) {
+        // Roll the world back too: no instance of a file that does not exist.
+        if let Some(inv) = &applied.inverse {
+            apply_inner(world, reg, inv).expect("rolling back create_prefab (lg_command bug)");
+        }
+        prefab::with_library(world, |_, lib| lib.forget(&p));
+        return Err(e);
+    }
+    let response = match applied.response {
+        Response::Batch { mut results } => results.pop().unwrap_or(Response::Done),
+        other => other,
+    };
+    Ok(Applied {
+        response,
+        inverse: applied.inverse,
+        events: applied.events,
+    })
+}
+
+/// Spawn commands that recreate the entities `ids` exactly as they are now.
+fn snapshot_spawns(world: &World, reg: &TypeRegistry, entities: &[Entity]) -> Vec<Command> {
+    entities
+        .iter()
+        .map(|&e| Command::Spawn {
+            name: name_of(world, e),
+            id: id_of(world, e),
+            components: component_values(world, reg, e),
+        })
+        .collect()
+}
+
+fn apply_to_prefab(
+    world: &mut World,
+    reg: &TypeRegistry,
+    r: &EntityRef,
+) -> Result<Applied, CommandError> {
+    let (e, _) = resolve(world, r)?;
+    let (root, id) = require_instance(world, e)?;
+    let (record, old_doc, new_doc) = prefab::with_library(world, |w, lib| {
+        let record = prefab::collapse(w, reg, lib, root)?;
+        let old_doc = lib.get(&record.prefab)?.clone();
+        let flat = lib.flatten(reg, &record.prefab)?;
+        let new_doc = prefab::apply_record_to_doc(reg, lib, &old_doc, &flat, &record)?;
+        Ok::<_, CommandError>((record, old_doc, new_doc))
+    })?;
+    if record.is_pristine() {
+        return Ok(Applied::query(Response::Done));
+    }
+    // Undo = the old prefab back (every instance refreshed with it), then this
+    // instance's entities exactly as they were (the old prefab alone would lose them).
+    let mut root_first: Vec<Entity> = vec![root];
+    root_first.extend(
+        prefab::members_of(world, id)
+            .into_values()
+            .filter(|m| *m != root),
+    );
+    let mut inverse = vec![
+        Command::SavePrefab {
+            path: record.prefab.clone(),
+            prefab: old_doc,
+        },
+        Command::Despawn {
+            entity: EntityRef::Id(id),
+        },
+    ];
+    inverse.extend(snapshot_spawns(world, reg, &root_first));
+    let events = prefab::refresh_prefab(world, &record.prefab, PrefabSource::Write(new_doc))?
+        .unwrap_or_default();
+    Ok(Applied {
+        response: Response::Done,
+        inverse: Some(Command::Batch { commands: inverse }),
+        events,
+    })
+}
+
+fn save_prefab(
+    world: &mut World,
+    path: &str,
+    doc: &prefab::Prefab,
+) -> Result<Applied, CommandError> {
+    let p = prefab::normalize_prefab_path(path)?;
+    let old = prefab::with_library(world, |_, lib| {
+        if lib.exists(&p) {
+            lib.get(&p).cloned().map(Some)
+        } else {
+            Ok(None)
+        }
+    })?;
+    let events =
+        prefab::refresh_prefab(world, &p, PrefabSource::Write(doc.clone()))?.unwrap_or_default();
+    Ok(Applied {
+        response: Response::Done,
+        // A new file is not deleted by undo (only its content is versioned).
+        inverse: Some(match old {
+            Some(old) => Command::SavePrefab {
+                path: p,
+                prefab: old,
+            },
+            None => Command::Batch {
+                commands: Vec::new(),
+            },
+        }),
+        events,
+    })
+}
+
+fn revert_override(
+    world: &mut World,
+    reg: &TypeRegistry,
+    r: &EntityRef,
+    component: Option<&str>,
+    field: &str,
+) -> Result<Applied, CommandError> {
+    let (e, eid) = resolve(world, r)?;
+    let (root, id) = require_instance(world, e)?;
+    let is_root = e == root;
+    let commands = match component {
+        Some(c) => {
+            if is_root && c == "Transform" {
+                return Err(CommandError::InvalidCommand(
+                    "the root's Transform is the instance's placement, not an override; move \
+                     the instance with set_field instead"
+                        .into(),
+                ));
+            }
+            revert_component(world, reg, e, eid, c, field)?
+        }
+        None if is_root => {
+            // The whole instance: rebuild it from the prefab at the same placement.
+            let mut record =
+                prefab::with_library(world, |w, lib| prefab::collapse(w, reg, lib, root))?;
+            record.overrides.clear();
+            record.added.clear();
+            record.removed.clear();
+            record.removed_entities.clear();
+            let mut commands = vec![Command::Despawn {
+                entity: EntityRef::Id(id),
+            }];
+            commands.extend(prefab::with_library(world, |_, lib| {
+                prefab::spawn_commands(reg, lib, &record)
+            })?);
+            commands
+        }
+        None => {
+            let record = prefab::with_library(world, |w, lib| prefab::collapse(w, reg, lib, root))?;
+            let key = world
+                .get::<PrefabMember>(e)
+                .map(|m| m.local)
+                .unwrap_or_default();
+            let mut changed: Vec<String> = Vec::new();
+            for c in record
+                .overrides
+                .iter()
+                .filter(|o| o.entity == key)
+                .map(|o| &o.component)
+                .chain(
+                    record
+                        .added
+                        .iter()
+                        .filter(|a| a.entity == key)
+                        .map(|a| &a.component),
+                )
+                .chain(
+                    record
+                        .removed
+                        .iter()
+                        .filter(|a| a.entity == key)
+                        .map(|a| &a.component),
+                )
+            {
+                if !changed.contains(c) {
+                    changed.push(c.clone());
+                }
+            }
+            let mut commands = Vec::new();
+            for c in changed {
+                commands.extend(revert_component(world, reg, e, eid, &c, "")?);
+            }
+            commands
+        }
+    };
+    if commands.is_empty() {
+        return Ok(Applied::query(Response::Done));
+    }
+    let applied = batch(world, reg, &commands)?;
+    Ok(Applied {
+        response: Response::Done,
+        inverse: applied.inverse,
+        events: applied.events,
+    })
+}
+
+/// The command putting component `c` (or its field `field`) of instance entity `e` back
+/// to the prefab's value.
+fn revert_component(
+    world: &mut World,
+    reg: &TypeRegistry,
+    e: Entity,
+    eid: u64,
+    c: &str,
+    field: &str,
+) -> Result<Vec<Command>, CommandError> {
+    let cr = component_reg(reg, c)?;
+    let expected = prefab::with_library(world, |w, lib| prefab::prefab_value(w, reg, lib, e, c))?;
+    let has = cr.contains(world, e);
+    let entity = EntityRef::Id(eid);
+    let component = c.to_owned();
+    Ok(match (expected, has) {
+        (None, true) => vec![Command::RemoveComponent { entity, component }],
+        (None, false) => Vec::new(),
+        (Some(value), false) => vec![Command::AddComponent {
+            entity,
+            component,
+            value,
+        }],
+        (Some(value), true) if field.trim().is_empty() => vec![Command::SetComponent {
+            entity,
+            component,
+            value,
+        }],
+        (Some(value), true) => {
+            let v = prefab::value_path(&value, field).ok_or_else(|| {
+                CommandError::InvalidCommand(format!("the prefab's `{c}` has no field `{field}`"))
+            })?;
+            vec![Command::SetField {
+                entity,
+                component,
+                path: field.to_owned(),
+                value: v,
+            }]
+        }
+    })
+}
+
+fn unpack(world: &mut World, reg: &TypeRegistry, r: &EntityRef) -> Result<Applied, CommandError> {
+    let (e, _) = resolve(world, r)?;
+    let (root, id) = require_instance(world, e)?;
+    let root_id = id_of(world, root).unwrap_or(id);
+    // The root's PrefabInstance first: without it, removing the rest cascades nothing.
+    let mut commands = vec![Command::RemoveComponent {
+        entity: EntityRef::Id(root_id),
+        component: "PrefabInstance".into(),
+    }];
+    for m in prefab::members_of(world, id).into_values() {
+        commands.push(Command::RemoveComponent {
+            entity: EntityRef::Id(id_of(world, m).unwrap_or_default()),
+            component: "PrefabMember".into(),
+        });
+    }
+    let applied = batch(world, reg, &commands)?;
+    Ok(Applied {
+        response: Response::Done,
+        inverse: applied.inverse,
+        events: applied.events,
     })
 }
 

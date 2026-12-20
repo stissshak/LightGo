@@ -96,6 +96,7 @@ fn guide_recipes_build_a_level_the_client_can_play() {
         "duplicate_group",
         "verify",
         "save",
+        "prefab_pillars",
     ] {
         assert!(recipes.contains(&expected), "recipe {expected} missing");
     }
@@ -177,6 +178,38 @@ fn guide_recipes_build_a_level_the_client_can_play() {
         s2.on_ground && (s2.position.y - 1.51).abs() < 0.01,
         "{s2:?}"
     );
+
+    // The prefab recipe: 8 instances saved collapsed, expanded on load, the prefab edit
+    // reached every instance and the recolored one kept its override.
+    let text = std::fs::read_to_string(root.join("scenes/llm_prefabs.json")).unwrap();
+    let scene = lg_command::Scene::from_json(&text).unwrap();
+    assert_eq!(scene.instances.len(), 8, "{text}");
+    assert_eq!(
+        scene.entities.len(),
+        15,
+        "the pillars are instances, not entities"
+    );
+    let level = lg_game::load_level(&root.join("scenes/llm_prefabs.json")).unwrap();
+    let mut world = World::new();
+    register_world_types(&mut world);
+    world.insert_resource(lg_command::PrefabLibrary::new(ScenePaths::new(&root)));
+    let n = lg_game::spawn_level(&mut world, &level).expect("prefab level loads");
+    assert_eq!(
+        n,
+        15 + 8 * 2 + 1,
+        "15 pieces + 8 two-entity instances + the Sun"
+    );
+    for i in 2..=8 {
+        let e = lg_command::identity::find_by_name(&world, &format!("pillar_{i}/shaft"))[0];
+        let t = world.get::<lg_math::Transform>(e).unwrap();
+        assert!((t.scale.y - 3.4).abs() < 1e-4, "pillar_{i}: {t:?}");
+        assert!((t.translation.y - 1.9).abs() < 1e-4, "pillar_{i}: {t:?}");
+    }
+    let red = lg_command::identity::find_by_name(&world, "pillar_4/shaft")[0];
+    assert!(world.get::<lg_engine::MaterialOverride>(red).is_some());
+    let plain = lg_command::identity::find_by_name(&world, "pillar_5/shaft")[0];
+    assert!(world.get::<lg_engine::MaterialOverride>(plain).is_none());
+    assert_eq!(collision_boxes(&world).len(), 15 + 16, "instances collide");
     let _ = std::fs::remove_dir_all(&root);
 }
 

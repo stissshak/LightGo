@@ -17,6 +17,10 @@
 //!   file, or client prediction disagrees with the server's collision). Default: the
 //!   game's `default_level`.
 //! - `LIGHTGO_NETSIM`: network simulator on the server socket (see `docs/learn/06`).
+//! - `LIGHTGO_HOT_RELOAD=1`: watch the level file (and the prefabs and meshes it uses)
+//!   and rebuild collision, volumes and pickups when it changes (off by default: a
+//!   production server must not change its level under connected players;
+//!   `docs/learn/23-prefabs-and-hot-reload.md`).
 //! - `RUST_LOG`: log verbosity.
 
 use std::net::SocketAddr;
@@ -101,7 +105,17 @@ pub fn run_server(game: Game, args: Vec<String>) -> Result<()> {
     server.set_volumes(volumes);
     // Pickup items: numbered the same way on both sides (same file, entity order).
     server.set_pickups(lg_game::level_pickups(&level)?);
-    run(&mut server, &stop);
+    // Opt-in only on the server (see the module docs).
+    let hot = lg_game::hot_reload::enabled(false)
+        .then(|| match lg_game::hot_reload::HotReload::for_project() {
+            Ok(h) => Some(h),
+            Err(e) => {
+                log::warn!("LIGHTGO_HOT_RELOAD: cannot watch files: {e:#}");
+                None
+            }
+        })
+        .flatten();
+    run(&mut server, &stop, hot.map(|h| (h, level_path)));
 
     log::info!(
         "Shutting down: disconnecting {} player(s)",
@@ -118,7 +132,11 @@ pub fn run_server(game: Game, args: Vec<String>) -> Result<()> {
 }
 
 /// The fixed-rate loop: one `tick` every 1/64 s on the wall clock, until `stop`.
-fn run(server: &mut GameServer, stop: &AtomicBool) {
+fn run(
+    server: &mut GameServer,
+    stop: &AtomicBool,
+    mut hot: Option<(lg_game::hot_reload::HotReload, std::path::PathBuf)>,
+) {
     let tick_len = Duration::from_secs(1) / TICK_RATE_HZ;
     // Ticks are scheduled on absolute deadlines (`next += tick_len`), not "sleep 15.6 ms
     // after each tick": then the time a tick takes doesn't add up into drift.
@@ -151,6 +169,9 @@ fn run(server: &mut GameServer, stop: &AtomicBool) {
         next += tick_len;
 
         if now >= report_at {
+            if let Some((watcher, level_path)) = &mut hot {
+                reload_level_if_changed(server, watcher, level_path, now);
+            }
             report(server, ticks_since_report);
             ticks_since_report = 0;
             report_at += Duration::from_secs(1);
@@ -158,6 +179,47 @@ fn run(server: &mut GameServer, stop: &AtomicBool) {
                 report_at = now + Duration::from_secs(1);
             }
         }
+    }
+}
+
+/// Hot reload (polled once a second, between ticks): if a scene, prefab or mesh file
+/// changed, load the level again and swap its collision, volumes and pickups in. A level
+/// that fails to load keeps the old one running.
+fn reload_level_if_changed(
+    server: &mut GameServer,
+    watcher: &mut lg_game::hot_reload::HotReload,
+    level_path: &std::path::Path,
+    now: Instant,
+) {
+    use lg_game::hot_reload::ChangeKind;
+    let changes = watcher.poll(now);
+    let relevant = changes.iter().any(|c| {
+        matches!(c.kind, ChangeKind::Prefab | ChangeKind::Asset)
+            || (c.kind == ChangeKind::Scene
+                && c.file.canonicalize().ok() == level_path.canonicalize().ok())
+    });
+    if !relevant {
+        return;
+    }
+    let loaded = lg_game::load_level(level_path).and_then(|level| {
+        let (world, volumes) = lg_game::level_simulation(&level)?;
+        Ok((world, volumes, lg_game::level_pickups(&level)?))
+    });
+    match loaded {
+        Ok((world, volumes, pickups)) => {
+            log::info!(
+                "Hot reload: {} reloaded ({} collision box(es)); clients must reload it too",
+                level_path.display(),
+                world.boxes.len()
+            );
+            server.set_level(world);
+            server.set_volumes(volumes);
+            server.set_pickups(pickups);
+        }
+        Err(e) => log::warn!(
+            "Hot reload of {} failed, keeping the old level: {e:#}",
+            level_path.display()
+        ),
     }
 }
 

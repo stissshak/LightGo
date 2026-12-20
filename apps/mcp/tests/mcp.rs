@@ -886,3 +886,102 @@ fn lost_connection_falls_back_to_offline() {
     assert!(!s.is_live());
     assert_eq!(ok(&mut s, "list_entities", json!({}))["count"], 0);
 }
+
+/// The prefab tools offline: build a prefab, instance it, override a field, edit the
+/// prefab through another instance, and check the result (files, overrides, undo).
+#[test]
+fn prefab_tools_build_instance_override_and_edit() {
+    let root = temp_root("prefabs");
+    let mut s = offline_server(&root);
+    ok(
+        &mut s,
+        "spawn",
+        json!({"name": "post", "components": {
+            "Transform": {"translation": [0, 1, 0], "scale": [0.3, 2, 0.3]},
+            "StaticMesh": {"mesh": "crate_cube/0"}, "BoxCollider": {}}}),
+    );
+    ok(
+        &mut s,
+        "create_prefab_from_entities",
+        json!({"entities": ["post"], "path": "prefabs/post.prefab.json"}),
+    );
+    assert!(root.join("prefabs/post.prefab.json").is_file());
+    let placed = ok(
+        &mut s,
+        "instantiate_prefab",
+        json!({"prefab": "prefabs/post.prefab.json", "transform": {"translation": [5, 1, 0]}}),
+    );
+    assert_eq!(placed["name"], "post_1", "{placed}");
+    // Override one field of the second instance (the root's Transform is its placement,
+    // not an override: use another component).
+    ok(
+        &mut s,
+        "set_field",
+        json!({"entity": "post_1", "component": "BoxCollider", "path": "half_extents.y", "value": 0.25}),
+    );
+    let inst = ok(&mut s, "get_instance", json!({"entity": "post_1"}));
+    let overrides = inst["instance"]["overrides"].as_array().unwrap();
+    assert_eq!(overrides.len(), 1, "{inst}");
+    // Vectors are overridden as a whole (x, y, z belong together).
+    assert_eq!(overrides[0]["path"], "half_extents");
+    // Edit the prefab through the first instance: the second keeps its override.
+    ok(
+        &mut s,
+        "set_field",
+        json!({"entity": "post", "component": "StaticMesh", "path": "mesh", "value": "wall_cube/0"}),
+    );
+    ok(
+        &mut s,
+        "apply_overrides_to_prefab",
+        json!({"entity": "post"}),
+    );
+    let field = |s: &mut McpServer, e: &str, c: &str, p: &str| {
+        ok(
+            s,
+            "get_field",
+            json!({"entity": e, "component": c, "path": p}),
+        )["value"]
+            .clone()
+    };
+    assert_eq!(field(&mut s, "post_1", "StaticMesh", "mesh"), "wall_cube/0");
+    assert_eq!(
+        field(&mut s, "post_1", "BoxCollider", "half_extents.y"),
+        0.25
+    );
+    let file = std::fs::read_to_string(root.join("prefabs/post.prefab.json")).unwrap();
+    assert!(file.contains("wall_cube/0"), "{file}");
+    let list = ok(&mut s, "list_prefabs", json!({}));
+    assert_eq!(
+        list["prefabs"][0]["path"], "prefabs/post.prefab.json",
+        "{list}"
+    );
+    assert_eq!(list["prefabs"][0]["instances"], 2);
+    // Revert the override, then undo the revert.
+    ok(
+        &mut s,
+        "revert_override",
+        json!({"entity": "post_1", "component": "BoxCollider", "path": "half_extents"}),
+    );
+    assert_eq!(
+        field(&mut s, "post_1", "BoxCollider", "half_extents.y"),
+        0.5
+    );
+    ok(&mut s, "undo", json!({}));
+    assert_eq!(
+        field(&mut s, "post_1", "BoxCollider", "half_extents.y"),
+        0.25
+    );
+    // Saved scenes hold instances; unpacking makes plain entities.
+    let saved = ok(&mut s, "save_scene", json!({"path": "scenes/posts.json"}));
+    assert_eq!(saved["prefab_instances"], 2, "{saved}");
+    ok(&mut s, "unpack_prefab", json!({"entity": "post_1"}));
+    let saved = ok(&mut s, "save_scene", json!({"path": "scenes/posts.json"}));
+    assert_eq!(saved["prefab_instances"], 1, "{saved}");
+    let err = fails(
+        &mut s,
+        "get_prefab",
+        json!({"path": "prefabs/nope.prefab.json"}),
+    );
+    assert!(err.contains("nope"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}

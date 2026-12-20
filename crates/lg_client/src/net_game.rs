@@ -300,6 +300,34 @@ impl Session for NetGame {
     /// entities. (Edits change what is drawn; the in-process server keeps the collision it
     /// was started with, like a real server does. `LIGHTGO_SIMPLE_OFFLINE=1` gives the
     /// old local simulation whose collision follows edits.)
+    fn reload_level(&mut self, level: &LoadedLevel) -> Result<()> {
+        let Some(scene) = level.scene.clone() else {
+            anyhow::bail!("glTF levels reload their meshes only (node placement is fixed)");
+        };
+        let (world, volumes) = lg_game::level_simulation(level)?;
+        let items = lg_game::level_pickups(level)?;
+        // Everything first, then swap: a failing file leaves the old level running.
+        lg_game::reload_scene(&mut self.level, scene, None)?;
+        if let Some(host) = &mut self.local {
+            // Local play: the in-process server gets the same level, so server and
+            // prediction agree. Online, the real server must reload the same file
+            // (`LIGHTGO_HOT_RELOAD=1` on the server).
+            let server = host.server_mut();
+            server.set_level(world.clone());
+            server.set_volumes(volumes.clone());
+            server.set_pickups(items.clone());
+        } else {
+            log::warn!(
+                "Online: reloaded the level locally; the server must reload the same file or \
+                 prediction will disagree"
+            );
+        }
+        self.session.set_level(world);
+        self.session.set_volumes(volumes);
+        self.session.set_pickups(items);
+        Ok(())
+    }
+
     fn is_online(&self) -> bool {
         self.local.is_none()
     }

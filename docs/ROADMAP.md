@@ -47,6 +47,15 @@ This supersedes the stage order below where they differ; the stage sections rema
 - E: animation + physics upgrade (character controller on meshes, rigid bodies).
 - F: under the hood when needed: job system + render graph, then streaming, net scale, LOD/culling.
 
+### Progress
+- A1 done (2026-12-20): versioned scene files (`format_version` + migration chain),
+  prefabs (files, instances with diffed overrides, nesting, editor browser/inspector,
+  MCP tools), hot reload of scenes, prefabs, glTF meshes and textures (editor on by
+  default, client/server opt-in). See `docs/learn/23-prefabs-and-hot-reload.md`.
+  Still open in A: the asset database (GUIDs, cook/pack, BC7, LODs), sound hot reload,
+  Rust hot patching at `GamePlugin` boundaries (plan in docs/learn/23), editing a prefab
+  "in isolation" in the editor, multi-select.
+
 ### Decided
 - "Bigger" first means more features for game makers (2026-12-14).
 
@@ -80,7 +89,7 @@ Done: CI (Linux + Windows); game project API v0 (`lightgo` facade, `Game` data +
 `GamePlugin` hooks, `run`/`run_client`/`run_server`/`run_editor`, asset roots), the arena
 as the first game crate (`games/arena`), client and editor as libraries, `lightgo new`
 template + generator (`apps/lightgo-cli`); `docs/learn/21-game-projects.md`.
-Next: hot reload (scene files, then Rust hot patching at `GamePlugin` boundaries),
+Next: Rust hot patching at `GamePlugin` boundaries (scene/prefab/asset hot reload done, A1),
 server-side game hooks (rules, modes), weapons/HUD/movement per game, packaging
 (exe/AppImage) from the editor, "first game in 30 minutes" tutorial.
 

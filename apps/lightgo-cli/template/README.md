@@ -21,7 +21,8 @@ The first build compiles the whole engine (a few minutes); later builds only you
 | path | what |
 |---|---|
 | `src/main.rs` | the game: `game()` (name, folder, first level) and its plugins (`Spinner`) |
-| `scenes/main.json` | the first level: floor, walls, sun, spawn pad, a spinning beacon |
+| `scenes/main.json` | the first level: floor, walls, sun, spawn pad, a spinning beacon, 4 lamp posts |
+| `prefabs/lamp_post.prefab.json` | a prefab (post + glowing lamp + light) the level places 4 times: edit it once (in a text editor, or an instance in the editor + "Apply to prefab") and every lamp changes; the editor reloads it live |
 | `assets/` | your own files (sounds in `assets/sounds/` replace the engine's set) |
 | `Cargo.toml` | the engine dependency ({{ENGINE_SOURCE}}) |
 | `rust-toolchain.toml` | the Rust version the engine is built and tested with |

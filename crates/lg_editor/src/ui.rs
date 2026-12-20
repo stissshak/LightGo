@@ -46,13 +46,23 @@ use crate::volumes;
 pub enum BottomTab {
     Console,
     Assets,
+    /// The prefab browser (`prefabs/*.prefab.json`).
+    Prefabs,
 }
 
 /// A modal dialog.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Dialog {
-    Open { path: String },
-    SaveAs { path: String },
+    Open {
+        path: String,
+    },
+    SaveAs {
+        path: String,
+    },
+    /// Edit > "Create prefab from selection": where to write the file.
+    CreatePrefab {
+        path: String,
+    },
     Help,
 }
 
@@ -142,6 +152,10 @@ pub struct EditorUi {
     import_path: String,
     /// glTF files found in the allowed folders (refreshed when the tab opens a picker).
     import_candidates: Vec<String>,
+    /// Prefab files found in the allowed folders (refreshed by the Prefabs tab).
+    prefab_files: Option<Vec<String>>,
+    /// Prefab selected in the Prefabs tab.
+    prefab: Option<String>,
 }
 
 impl Default for EditorUi {
@@ -170,6 +184,8 @@ impl Default for EditorUi {
             asset: None,
             import_path: String::new(),
             import_candidates: Vec::new(),
+            prefab_files: None,
+            prefab: None,
         }
     }
 }
@@ -230,9 +246,13 @@ impl EditorUi {
     /// Returns the spawned id for spawns.
     pub fn run(&mut self, doc: &mut Doc, cmd: &Command) -> Option<u64> {
         match doc.execute(cmd) {
-            Ok(lg_command::Response::Spawned { id, .. }) => Some(id),
+            Ok(
+                lg_command::Response::Spawned { id, .. }
+                | lg_command::Response::Instantiated { id, .. },
+            ) => Some(id),
             Ok(lg_command::Response::Batch { results }) => results.iter().find_map(|r| match r {
-                lg_command::Response::Spawned { id, .. } => Some(*id),
+                lg_command::Response::Spawned { id, .. }
+                | lg_command::Response::Instantiated { id, .. } => Some(*id),
                 _ => None,
             }),
             Ok(_) => None,
@@ -491,6 +511,34 @@ impl EditorUi {
                         self.delete_selected(doc);
                         ui.close();
                     }
+                    ui.separator();
+                    let plain = self.selected.is_some_and(|id| {
+                        lg_command::identity::find_by_id(doc.world(), id).is_some_and(|e| {
+                            doc.world().get::<lg_command::PrefabMember>(e).is_none()
+                        })
+                    });
+                    if ui
+                        .add_enabled(
+                            plain && !doc.is_playing(),
+                            egui::Button::new("Create prefab from selection…"),
+                        )
+                        .on_hover_text(
+                            "Save the selected entity as a prefab file and replace it by an \
+                             instance of it (undoable). Several entities: MCP \
+                             create_prefab_from_entities.",
+                        )
+                        .clicked()
+                    {
+                        let stem = self
+                            .selected
+                            .and_then(|id| lg_command::identity::find_by_id(doc.world(), id))
+                            .and_then(|e| lg_command::identity::name_of(doc.world(), e))
+                            .unwrap_or_else(|| "new".to_owned());
+                        self.dialog = Some(Dialog::CreatePrefab {
+                            path: format!("prefabs/{stem}.prefab.json"),
+                        });
+                        ui.close();
+                    }
                 });
                 ui.menu_button("Create", |ui| {
                     for kind in lights::Kind::ALL {
@@ -685,11 +733,133 @@ impl EditorUi {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, BottomTab::Console, "Console");
             ui.selectable_value(&mut self.tab, BottomTab::Assets, "Assets");
+            if ui
+                .selectable_value(&mut self.tab, BottomTab::Prefabs, "Prefabs")
+                .clicked()
+            {
+                self.prefab_files = None; // re-scan the folders
+            }
         });
         ui.separator();
         match self.tab {
             BottomTab::Console => console_ui(ui, &mut self.console),
             BottomTab::Assets => self.assets_ui(ui, doc, req),
+            BottomTab::Prefabs => self.prefabs_ui(ui, doc),
+        }
+    }
+
+    /// The Prefabs tab: every `*.prefab.json` in the allowed folders, with how many
+    /// instances the scene has. Double-click (or "Place at camera") puts an instance in
+    /// front of the camera; drag one into the view to drop it where the cursor points.
+    fn prefabs_ui(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
+        let files = self.prefab_files.get_or_insert_with(|| {
+            doc.world()
+                .resource::<lg_command::PrefabLibrary>()
+                .cloned()
+                .unwrap_or_else(|| lg_command::PrefabLibrary::new(doc.paths.clone()))
+                .list()
+        });
+        let files = files.clone();
+        ui.horizontal(|ui| {
+            let can = self.prefab.is_some() && !doc.is_playing();
+            if ui
+                .add_enabled(can, egui::Button::new("Place at camera"))
+                .on_hover_text("New instance in front of the camera, selected (undoable)")
+                .clicked()
+                && let Some(p) = self.prefab.clone()
+            {
+                self.place_prefab(doc, &p, None);
+            }
+            if ui.button("Refresh").clicked() {
+                self.prefab_files = None;
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Double-click or drag into the view to place. Edit > Create prefab from \
+                     selection makes new ones.",
+                )
+                .weak(),
+            );
+        });
+        let counts: std::collections::BTreeMap<String, usize> =
+            lg_command::prefab::instance_roots(doc.world())
+                .into_iter()
+                .fold(Default::default(), |mut m, (_, _, p)| {
+                    *m.entry(p).or_default() += 1;
+                    m
+                });
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if files.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "No *.prefab.json in {}/",
+                            doc.paths.allowed().join("/, ")
+                        ))
+                        .weak(),
+                    );
+                }
+                for p in files {
+                    let n = counts.get(&p).copied().unwrap_or(0);
+                    let text = format!("{p}   {n} instance(s)");
+                    let id = egui::Id::new(("prefab_drag", &p));
+                    let selected = self.prefab.as_ref() == Some(&p);
+                    // A drag source: dropping it on the viewport places an instance there
+                    // (`viewport_ui`). The payload is the prefab path.
+                    let r = ui
+                        .dnd_drag_source(id, p.clone(), |ui| ui.selectable_label(selected, &text))
+                        .inner;
+                    if r.clicked() {
+                        self.prefab = Some(p.clone());
+                    }
+                    if r.double_clicked() && !doc.is_playing() {
+                        self.place_prefab(doc, &p, None);
+                    }
+                }
+            });
+    }
+
+    /// New instance of `prefab` at `at` (or in front of the camera), selected.
+    fn place_prefab(&mut self, doc: &mut Doc, prefab: &str, at: Option<Vec3>) {
+        let at = at.unwrap_or_else(|| spawn_position(&self.camera, None));
+        let cmd = Command::InstantiatePrefab {
+            prefab: prefab.to_owned(),
+            name: None,
+            id: None,
+            transform: Some(lg_reflect::Value::from_json(&serde_json::json!({
+                "translation": [at.x, at.y, at.z]
+            }))),
+        };
+        if let Some(id) = self.run(doc, &cmd) {
+            self.select(Some(id));
+        }
+    }
+
+    /// Edit > Create prefab from selection: write the selected (plain) entity as a prefab
+    /// file and replace it by an instance of it, as one undo step.
+    fn create_prefab(&mut self, doc: &mut Doc, path: &str) -> bool {
+        let Some(id) = self.selected else {
+            return false;
+        };
+        let cmd = Command::CreatePrefabFromEntities {
+            entities: vec![EntityRef::Id(id)],
+            path: path.trim().to_owned(),
+            name: None,
+        };
+        match doc.execute(&cmd) {
+            Ok(_) => {
+                self.message(
+                    format!("Created {path}: the selection is now an instance"),
+                    false,
+                );
+                self.prefab_files = None;
+                true
+            }
+            Err(e) => {
+                self.message(format!("create_prefab_from_entities: {e}"), true);
+                false
+            }
         }
     }
 
@@ -914,7 +1084,19 @@ impl EditorUi {
             return;
         };
         let meshes = doc.library.names().to_vec();
-        let actions = inspector::inspector_ui(ui, doc.world(), e, id, &mut self.inspector, &meshes);
+        let prefab = inspector::prefab_view(doc.world(), e);
+        if let Some(p) = &prefab {
+            self.prefab_header(ui, doc, p);
+        }
+        let actions = inspector::inspector_ui(
+            ui,
+            doc.world(),
+            e,
+            id,
+            &mut self.inspector,
+            &meshes,
+            prefab.as_ref(),
+        );
         for action in actions {
             let cmd = inspector::action_command(id, &action);
             let result = match &action {
@@ -943,6 +1125,68 @@ impl EditorUi {
             if let Err(e) = result {
                 self.message(format!("{}: {e}", cmd.op()), true);
             }
+        }
+    }
+
+    /// The instance box at the top of the inspector: which prefab, how many overrides,
+    /// and the instance commands (all undoable).
+    fn prefab_header(&mut self, ui: &mut egui::Ui, doc: &mut Doc, p: &inspector::PrefabView) {
+        let root = EntityRef::Id(p.root);
+        let mut cmd = None;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Prefab instance").strong());
+                ui.label(egui::RichText::new(&p.prefab).monospace());
+            });
+            ui.label(
+                egui::RichText::new(match p.total {
+                    0 => "Same as the prefab.".to_owned(),
+                    n => format!("{n} override(s); overridden fields are marked in blue."),
+                })
+                .weak(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if !p.is_root && ui.small_button("Select root").clicked() {
+                    self.select(Some(p.root));
+                }
+                if ui
+                    .add_enabled(p.total > 0, egui::Button::new("Apply to prefab").small())
+                    .on_hover_text(
+                        "Write this instance's overrides into the prefab file: every other \
+                         instance updates (keeping its own overrides)",
+                    )
+                    .clicked()
+                {
+                    cmd = Some(Command::ApplyOverridesToPrefab {
+                        entity: root.clone(),
+                    });
+                }
+                if ui
+                    .add_enabled(p.total > 0, egui::Button::new("Revert all").small())
+                    .on_hover_text("Back to the prefab (placement kept)")
+                    .clicked()
+                {
+                    cmd = Some(Command::RevertOverride {
+                        entity: root.clone(),
+                        component: None,
+                        path: String::new(),
+                    });
+                }
+                if ui
+                    .small_button("Unpack")
+                    .on_hover_text("Turn the instance into plain entities (no link to the file)")
+                    .clicked()
+                {
+                    cmd = Some(Command::UnpackPrefab {
+                        entity: root.clone(),
+                    });
+                }
+            });
+        });
+        if let Some(cmd) = cmd
+            && let Err(e) = doc.execute(&cmd)
+        {
+            self.message(format!("{}: {e}", cmd.op()), true);
         }
     }
 
@@ -1091,6 +1335,20 @@ impl EditorUi {
             }
         }
 
+        // A prefab dragged from the Prefabs tab: place it where the cursor points (on what
+        // is under it, else on the ground plane).
+        if let Some(prefab) = response.dnd_release_payload::<String>()
+            && let Some(p) = response.hover_pos()
+            && !doc.is_playing()
+        {
+            let (o, d) = ray_at(p);
+            let t = picking::pick(doc.world(), o, d, &doc.mesh_bounds)
+                .map(|(_, t)| t)
+                .or_else(|| (d.y < -1e-3).then(|| -o.y / d.y))
+                .unwrap_or(5.0);
+            self.place_prefab(doc, &prefab, Some(o + d * t));
+        }
+
         if doc.world().is_empty() {
             painter.text(
                 rect.center(),
@@ -1199,6 +1457,31 @@ impl EditorUi {
                     });
                 if !close {
                     self.dialog = Some(Dialog::SaveAs { path });
+                }
+            }
+            Dialog::CreatePrefab { mut path } => {
+                egui::Window::new("Create prefab from selection")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .default_width(380.0)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            "New prefab file (must not exist yet), e.g. prefabs/pillar.prefab.json. \
+                             The selected entity becomes its first instance.",
+                        );
+                        let r = ui.text_edit_singleline(&mut path);
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.horizontal(|ui| {
+                            if (ui.button("Create").clicked() || enter) && self.create_prefab(doc, &path) {
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if !close {
+                    self.dialog = Some(Dialog::CreatePrefab { path });
                 }
             }
             Dialog::Help => {

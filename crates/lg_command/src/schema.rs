@@ -29,6 +29,12 @@ pub const OPS: &[&str] = &[
     "batch",
     "import_scene",
     "set_resource",
+    "instantiate_prefab",
+    "create_prefab_from_entities",
+    "apply_overrides_to_prefab",
+    "revert_override",
+    "unpack_prefab",
+    "save_prefab",
     "undo",
     "redo",
     "list_entities",
@@ -39,6 +45,9 @@ pub const OPS: &[&str] = &[
     "export_scene",
     "list_resources",
     "get_resource",
+    "get_prefab",
+    "get_instance",
+    "list_prefabs",
 ];
 
 /// Compile-time reminder: adding a `Command` variant breaks this match until it is
@@ -65,7 +74,16 @@ fn every_variant_has_a_schema(c: &Command) {
         | Command::DescribeType { .. }
         | Command::ExportScene { .. }
         | Command::ListResources
-        | Command::GetResource { .. } => {}
+        | Command::GetResource { .. }
+        | Command::InstantiatePrefab { .. }
+        | Command::CreatePrefabFromEntities { .. }
+        | Command::ApplyOverridesToPrefab { .. }
+        | Command::RevertOverride { .. }
+        | Command::UnpackPrefab { .. }
+        | Command::SavePrefab { .. }
+        | Command::GetPrefab { .. }
+        | Command::GetInstance { .. }
+        | Command::ListPrefabs => {}
     }
 }
 
@@ -133,7 +151,9 @@ pub fn scene_schema() -> J {
         "description": "A scene document, as export_scene returns it.",
         "properties": {
             "format": {"const": crate::scene::SCENE_FORMAT},
-            "version": {"const": crate::scene::SCENE_VERSION},
+            "format_version": {"type": "integer", "minimum": 1, "maximum": crate::scene::SCENE_FORMAT_VERSION,
+                "description": "Format version; older versions are migrated (current: the maximum)."},
+            "version": {"type": "integer", "description": "Format version 1 files used this key instead of format_version (still accepted)."},
             "entities": {
                 "type": "array",
                 "items": {
@@ -146,11 +166,64 @@ pub fn scene_schema() -> J {
                     "required": ["id"],
                     "additionalProperties": false
                 }
-            }
+            },
+            "instances": {"type": "array", "items": instance_schema(),
+                "description": "Prefab instances (expanded into entities on import)."},
+            "resources": {"type": "object", "description": "Scene resources by name, e.g. {\"Environment\": {...}}."},
+            "mesh_libraries": {"type": "array", "items": {"type": "string"}, "description": "Extra glTF files providing meshes."}
         },
-        "required": ["format", "version", "entities"],
+        "required": ["format", "entities"],
         "additionalProperties": false
     })
+}
+
+/// Schema of a prefab instance record (in scenes and prefabs).
+#[must_use]
+pub fn instance_schema() -> J {
+    json!({
+        "type": "object",
+        "description": "A placed prefab: file, placement and per-instance overrides (prefab space).",
+        "properties": {
+            "id": {"type": "integer", "minimum": 1, "description": "Id of the instance root; other entities derive theirs."},
+            "name": {"type": "string"},
+            "prefab": {"type": "string", "description": "Prefab file, e.g. \"prefabs/pillar.prefab.json\"."},
+            "transform": {"type": "object", "description": "Placement (Transform value)."},
+            "overrides": {"type": "array", "items": {"type": "object", "properties": {
+                "entity": {"type": "integer", "description": "Prefab entity key."},
+                "component": {"type": "string"}, "path": {"type": "string"}, "value": {}},
+                "required": ["entity", "component", "value"], "additionalProperties": false}},
+            "added": {"type": "array", "items": {"type": "object"}},
+            "removed": {"type": "array", "items": {"type": "object"}},
+            "removed_entities": {"type": "array", "items": {"type": "integer"}}
+        },
+        "required": ["id", "prefab"],
+        "additionalProperties": false
+    })
+}
+
+/// Schema of a prefab document.
+#[must_use]
+pub fn prefab_schema() -> J {
+    json!({
+        "type": "object",
+        "description": "A prefab document: entities in prefab space (the first one, the root, needs a Transform; ids 1, 2, ...), plus nested prefab instances.",
+        "properties": {
+            "format": {"const": crate::prefab::PREFAB_FORMAT},
+            "format_version": {"const": crate::prefab::PREFAB_FORMAT_VERSION},
+            "entities": {"type": "array", "items": {"type": "object", "properties": {
+                "id": {"type": "integer", "minimum": 1},
+                "name": {"type": "string"},
+                "components": {"type": "object", "description": "Component type name -> value."}},
+                "required": ["id"], "additionalProperties": false}},
+            "instances": {"type": "array", "items": instance_schema()}
+        },
+        "required": ["format", "format_version", "entities"],
+        "additionalProperties": false
+    })
+}
+
+fn prefab_path() -> J {
+    json!({"type": "string", "description": "Prefab file, project-relative, ending in .prefab.json (e.g. \"prefabs/pillar.prefab.json\")."})
 }
 
 /// `(description, properties, required)` of one op. `command` is the schema to use for
@@ -237,6 +310,47 @@ fn op_params(op: &str, command: &J) -> Option<(&'static str, J, Vec<&'static str
                 &["resource", "value"],
             ),
         ),
+        "instantiate_prefab" => (
+            "Place an instance of a prefab file. Its entities get stable ids and names \"<name>/<prefab entity name>\". Moving the instance root (set_field Transform) moves the whole instance. Returns the root id and member ids. Undoable.",
+            p(
+                json!({"prefab": prefab_path(),
+                       "name": {"type": "string", "description": "Instance name; default \"<file stem>_<n>\" (first free)."},
+                       "id": {"type": "integer", "minimum": 1, "description": "Explicit root id; normally omitted."},
+                       "transform": any_value("Placement, a partial Transform, e.g. {\"translation\": [4, 0, 2], \"rotation\": {\"yaw_pitch_roll_deg\": [90, 0, 0]}}. Default: identity.")}),
+                &["prefab"],
+            ),
+        ),
+        "create_prefab_from_entities" => (
+            "Save entities as a NEW prefab file and replace them with an instance of it. The first entity becomes the root (needs a Transform; prefab space is centered on it). Instance roots in the list become nested prefabs. Undoable (the file stays).",
+            p(
+                json!({"entities": {"type": "array", "items": entity(), "description": "Entities to include; the first is the root."},
+                       "path": prefab_path(),
+                       "name": {"type": "string", "description": "Instance name; default the root's name."}}),
+                &["entities", "path"],
+            ),
+        ),
+        "apply_overrides_to_prefab" => (
+            "Write an instance's changes (overridden fields, added/removed components, deleted entities) into its prefab file. Every other instance updates and keeps its own overrides. Undoable.",
+            p(json!({"entity": entity()}), &["entity"]),
+        ),
+        "revert_override" => (
+            "Put an instance entity's field/component back to the prefab's value. Without component: every override of that entity; on the instance root: the whole instance (deleted entities come back). Undoable.",
+            p(
+                json!({"entity": entity(), "component": component(), "path": path("component")}),
+                &["entity"],
+            ),
+        ),
+        "unpack_prefab" => (
+            "Turn a prefab instance into plain entities (same ids and names, no link to the prefab). Undoable.",
+            p(json!({"entity": entity()}), &["entity"]),
+        ),
+        "save_prefab" => (
+            "Create or replace a prefab file with a whole document; every instance updates and keeps its overrides. Use get_prefab, change it, save_prefab to edit a prefab. Undoable (a new file is not deleted).",
+            p(
+                json!({"path": prefab_path(), "prefab": prefab_schema()}),
+                &["path", "prefab"],
+            ),
+        ),
         "undo" => ("Undo the last change.", p(json!({}), &[])),
         "redo" => ("Redo the last undone change.", p(json!({}), &[])),
         "list_entities" => (
@@ -284,6 +398,18 @@ fn op_params(op: &str, command: &J) -> Option<(&'static str, J, Vec<&'static str
                        "path": path("resource")}),
                 &["resource"],
             ),
+        ),
+        "get_prefab" => (
+            "Read a prefab document (entities in prefab space, nested instances).",
+            p(json!({"path": prefab_path()}), &["path"]),
+        ),
+        "get_instance" => (
+            "The prefab instance an entity belongs to: prefab path, placement, overrides (entity = prefab entity key), and its entities' ids, names and keys.",
+            p(json!({"entity": entity()}), &["entity"]),
+        ),
+        "list_prefabs" => (
+            "Prefab files of the project and how many instances of each this world has.",
+            p(json!({}), &[]),
         ),
         _ => return None,
     };
@@ -359,6 +485,12 @@ mod tests {
         if name == "scene" {
             return json!({"format": "lightgo.scene", "version": 1, "entities": []});
         }
+        if name == "prefab" && schema.get("properties").is_some() {
+            return json!({"format": "lightgo.prefab", "format_version": 1, "entities": []});
+        }
+        if name == "entities" {
+            return json!([1]);
+        }
         if let Some(c) = schema.get("const") {
             return c.clone();
         }
@@ -415,6 +547,7 @@ mod tests {
         let branches = s["oneOf"].as_array().unwrap();
         assert_eq!(branches.len(), OPS.len());
         assert_eq!(branches[7]["properties"]["commands"]["items"]["$ref"], "#");
+        assert_eq!(OPS[7], "batch");
         // Declaration order is kept (serde_json `preserve_order`).
         let keys: Vec<&String> = branches[5]["properties"]
             .as_object()

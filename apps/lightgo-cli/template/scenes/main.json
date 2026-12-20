@@ -1,6 +1,6 @@
 {
   "format": "lightgo.scene",
-  "version": 1,
+  "format_version": 2,
   "entities": [
     {
       "id": 1,
@@ -83,5 +83,11 @@
         "DirectionalLight": {"illuminance": 3.0, "cast_shadows": true}
       }
     }
+  ],
+  "instances": [
+    {"id": 10, "name": "lamp_nw", "prefab": "prefabs/lamp_post.prefab.json", "transform": {"translation": [-9, 0, -9]}},
+    {"id": 11, "name": "lamp_ne", "prefab": "prefabs/lamp_post.prefab.json", "transform": {"translation": [9, 0, -9]}},
+    {"id": 12, "name": "lamp_sw", "prefab": "prefabs/lamp_post.prefab.json", "transform": {"translation": [-9, 0, 9]}},
+    {"id": 13, "name": "lamp_se", "prefab": "prefabs/lamp_post.prefab.json", "transform": {"translation": [9, 0, 9]}}
   ]
 }
