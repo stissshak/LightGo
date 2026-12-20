@@ -369,7 +369,9 @@ impl WeaponTable {
                 return Err(format!("{at}: sound/effect names are at most 32 bytes"));
             }
             if w.fire_interval_ticks == 0 || w.magazine == 0 {
-                return Err(format!("{at}: fire_interval_ticks and magazine must be > 0"));
+                return Err(format!(
+                    "{at}: fire_interval_ticks and magazine must be > 0"
+                ));
             }
             if w.spawn_reserve > w.max_reserve {
                 return Err(format!("{at}: spawn_reserve > max_reserve"));
@@ -389,9 +391,7 @@ impl WeaponTable {
                 }
                 FireMode::Projectile(p) => {
                     if !(p.speed > 0.0) || p.radius < 0.0 || p.splash_radius < 0.0 {
-                        return Err(format!(
-                            "{at}: projectile speed must be > 0, radii >= 0"
-                        ));
+                        return Err(format!("{at}: projectile speed must be > 0, radii >= 0"));
                     }
                     floats.extend([
                         p.speed,
@@ -902,7 +902,10 @@ mod tests {
         let mut s = s;
         while s.grant_ammo(&table(), RIFLE, 50) {}
         assert_eq!(s.reserve[0], def.max_reserve);
-        assert!(!s.grant_ammo(&table(), RIFLE, 1), "full: the item stays on the floor");
+        assert!(
+            !s.grant_ammo(&table(), RIFLE, 1),
+            "full: the item stays on the floor"
+        );
         assert!(!s.grant_ammo(&table(), 9, 1), "unknown weapon");
     }
 
@@ -989,8 +992,8 @@ mod tests {
         assert_eq!(t.slot_of("launcher"), Some(LAUNCHER));
         assert_eq!(t.name(9), "?");
         // Partial JSON: missing fields come from the defaults.
-        let one = WeaponTable::from_json(r#"{"weapons": [{"name": "pistol", "damage": 30}]}"#)
-            .unwrap();
+        let one =
+            WeaponTable::from_json(r#"{"weapons": [{"name": "pistol", "damage": 30}]}"#).unwrap();
         assert_eq!(one.weapons[0].damage, 30.0);
         assert_eq!(one.weapons[0].magazine, WeaponDef::default().magazine);
         // Broken tables are refused with a reason.

@@ -49,9 +49,9 @@ pub use messages::{
     NetEntity, OwnCombat, ProjectileState, PublicCombat, ReliableMessage, RemotePlayer, Snapshot,
     move_state_bits_eq,
 };
-pub use welcome::{ComponentInfo, Hello, Welcome, WelcomeAssembler, WelcomeError};
 pub use prediction::{Prediction, Reconcile};
 pub use server::{ClientId, ClientStats as ServerClientStats, ServerConfig, ServerReplication};
+pub use welcome::{ComponentInfo, Hello, Welcome, WelcomeAssembler, WelcomeError};
 
 use lg_core::Tick;
 

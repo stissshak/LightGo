@@ -2,8 +2,10 @@
 //! engine about itself. See `docs/learn/21-game-projects.md`.
 //!
 //! A game is mostly **data** ([`Game`]: a name, its folder, the level to start with, the
-//! folders tools may write, the starting weapons) plus a few **plugins**
-//! ([`GamePlugin`]: register its own components, update them every rendered frame). The
+//! folders tools may write, its weapons, movement tuning and starting weapons) plus a few
+//! **plugins** ([`GamePlugin`]: register its own components, update them every rendered
+//! frame, and run *server hooks* on the authoritative tick: see [`crate::rules`] and
+//! `docs/learn/24-gameplay-framework.md`). The
 //! launchers (`lightgo::run_client`, `run_server`, `run_editor`) [`install`] it once at
 //! startup; the engine code that needs a game setting reads it from here
 //! ([`default_level`], [`scene_paths`], [`crate::loadout`], ...).
@@ -41,17 +43,20 @@
 //! (unit tests, tools) everything falls back to the engine defaults, which are the arena
 //! game's settings.
 //!
-//! What is *not* configurable yet (honest list, see the doc page): the weapon table
-//! (`lg_engine::combat::WEAPONS`, part of the wire format), movement tuning, player
-//! count, the HUD and menu layout, server-side game rules (damage, game modes).
+//! What is *not* configurable yet (honest list, see the doc pages): player count, the HUD
+//! and menu layout, spawn points per team. Weapons, movement tuning, server-side rules
+//! (hooks) and game modes are (docs/learn/24).
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use lg_command::ScenePaths;
-use lg_ecs::World;
-use lg_engine::combat::Loadout;
-use lg_reflect::TypeRegistry;
+use lg_ecs::{Entity, World};
+use lg_engine::MoveConfig;
+use lg_engine::combat::{Loadout, WeaponTable};
+use lg_reflect::{ReplicaRegistry, TypeRegistry};
+
+use crate::rules::{DamageEvent, DamageVerdict, KillEvent, ServerCtx, TriggerEvent};
 
 /// A game built on LightGo: plain data plus [`GamePlugin`]s. Build it with [`Game::new`]
 /// and the `with_*` methods, then hand it to a launcher.
@@ -69,8 +74,14 @@ pub struct Game {
     pub scene_folders: Vec<String>,
     /// The weapons players spawn with, on the server and in every client's prediction.
     pub loadout: Loadout,
-    /// The game's code: components to register, per-frame updates.
-    pub plugins: Vec<Box<dyn GamePlugin>>,
+    /// The game's weapons (default: the engine's built-in rifle + rocket launcher). The
+    /// server sends them to every client in the welcome message.
+    pub weapons: WeaponTable,
+    /// Movement tuning (default: `MoveConfig::default()`), also sent in the welcome.
+    pub movement: MoveConfig,
+    /// The game's code: components to register, per-frame updates, server hooks. `Arc`
+    /// so the server can hold its own list (tests add plugins to one server only).
+    pub plugins: Vec<Arc<dyn GamePlugin>>,
 }
 
 impl Game {
@@ -88,8 +99,39 @@ impl Game {
                 .map(|s| (*s).to_owned())
                 .collect(),
             loadout: Loadout::default(),
+            weapons: WeaponTable::builtin(),
+            movement: MoveConfig::default(),
             plugins: Vec::new(),
         }
+    }
+
+    /// Use this weapon table.
+    #[must_use]
+    pub fn with_weapons(mut self, weapons: WeaponTable) -> Self {
+        self.weapons = weapons;
+        self
+    }
+
+    /// Load the weapon table from a JSON file (`{"weapons": [...]}`, see
+    /// `lg_engine::combat::WeaponTable`), relative to [`Game::root`].
+    ///
+    /// # Errors
+    /// The file is missing, is not valid JSON, or the table is invalid (the message says
+    /// which weapon and field).
+    pub fn with_weapons_file(self, path: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
+        let path = self.root.join(path);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+        let table = WeaponTable::from_json(&text)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        Ok(self.with_weapons(table))
+    }
+
+    /// Use this movement tuning (server and, via the welcome, every client).
+    #[must_use]
+    pub fn with_move_config(mut self, movement: MoveConfig) -> Self {
+        self.movement = movement;
+        self
     }
 
     /// Start with this level (path relative to the asset roots, e.g. `scenes/main.json`).
@@ -120,8 +162,23 @@ impl Game {
     /// Add a plugin (its hooks run in the order plugins were added).
     #[must_use]
     pub fn with_plugin(mut self, plugin: impl GamePlugin) -> Self {
-        self.plugins.push(Box::new(plugin));
+        self.plugins.push(Arc::new(plugin));
         self
+    }
+
+    /// [`Game::with_plugin`] for an already shared plugin (one chosen at run time, e.g.
+    /// from a mode file).
+    #[must_use]
+    pub fn with_plugin_arc(mut self, plugin: Arc<dyn GamePlugin>) -> Self {
+        self.plugins.push(plugin);
+        self
+    }
+
+    /// The game's replicated component types: the engine's built-ins
+    /// ([`crate::rules::register_builtin_replicated`]) plus every plugin's.
+    #[must_use]
+    pub fn replica_registry(&self) -> ReplicaRegistry {
+        replica_registry_with(&self.plugins)
     }
 
     /// Every plugin's [`GamePlugin::register_types`].
@@ -147,6 +204,7 @@ impl std::fmt::Debug for Game {
             .field("default_level", &self.default_level)
             .field("scene_folders", &self.scene_folders)
             .field("loadout", &self.loadout)
+            .field("weapons", &self.weapons.len())
             .field(
                 "plugins",
                 &self.plugins.iter().map(|p| p.name()).collect::<Vec<_>>(),
@@ -160,6 +218,36 @@ impl std::fmt::Debug for Game {
 ///
 /// `Send + Sync + 'static`: the installed game lives for the whole process and may be
 /// read from any thread, so plugins hold no borrowed data and no thread-bound state.
+/// Hooks take `&self`: a plugin keeps its *state* in the server's [`World`]
+/// (`ctx.world`: resources and components), not in itself. That keeps several servers in
+/// one process (tests, offline play) independent, and keeps all game state where the
+/// replication and the tools can see it.
+///
+/// # Where the hooks run
+///
+/// | hook | runs on | in client prediction? |
+/// |------|---------|-----------------------|
+/// | [`register_types`](Self::register_types), [`register_replicated`](Self::register_replicated) | every process | - |
+/// | [`update`](Self::update) | clients and editor Play, every rendered frame | presentation only |
+/// | `on_server_start`, `on_tick`, `on_player_join`, `on_player_leave`, `on_damage`, `on_kill`, `on_pickup`, `on_trigger` | the authoritative server tick only (dedicated server, and the in-process server of offline play) | **never** |
+/// | [`is_relevant`](Self::is_relevant) | server, when building snapshots | - |
+///
+/// Clients never run server hooks; they only see their *results* (snapshots, replicated
+/// components). So a hook that changes something the client predicts (a player's
+/// position via `ctx.teleport`, their weapon ammo) causes one prediction correction for
+/// that player, like any other server decision; that is fine for rare events (a respawn,
+/// a teleport), but per-tick movement changes belong in the predicted simulation
+/// (`lg_engine`), not in a hook.
+///
+/// # Determinism
+///
+/// Server hooks run in a fixed order: plugins in the order they were added; players in
+/// ascending id order; damage in the order combat produced it. They get the tick and the
+/// fixed `dt` from [`ServerCtx`]: never read the wall clock, never use an unseeded random
+/// generator, never iterate a `HashMap` to decide something. Then the same inputs give
+/// the same game, which is what replays, tests and lag compensation rely on. Float math
+/// in `lg_game` is checked by its `clippy.toml` (libm via `lg_engine::sim_math`); game
+/// crates should follow the same rule for anything that feeds back into the simulation.
 pub trait GamePlugin: Send + Sync + 'static {
     /// A short name for logs.
     fn name(&self) -> &str;
@@ -176,9 +264,66 @@ pub trait GamePlugin: Send + Sync + 'static {
     ///
     /// **Presentation only**: spin a decoration, pulse a light. The server never runs
     /// this, so nothing here may change what the simulation sees (collision boxes, jump
-    /// pads, pickups): online it would differ from the server. Real gameplay rules need
-    /// server hooks, which this first version does not have yet.
+    /// pads, pickups): online it would differ from the server. Gameplay rules go in the
+    /// server hooks below.
     fn update(&self, _world: &mut World, _dt: f32) {}
+
+    /// Register the game's `#[derive(Replicate)]` components
+    /// (`registry.register::<Flag>()`): the server sends them to clients in snapshots
+    /// (see [`crate::replicate`]). Server and client must register the same set (the
+    /// handshake checks it).
+    fn register_replicated(&self, _registry: &mut ReplicaRegistry) {}
+
+    /// Once, when the server starts (before any player joins): spawn game entities,
+    /// insert resources (scores, round state).
+    fn on_server_start(&self, _ctx: &mut ServerCtx<'_>) {}
+
+    /// Every server tick, after movement, combat, pickups and triggers.
+    fn on_tick(&self, _ctx: &mut ServerCtx<'_>) {}
+
+    /// A player joined (after the welcome handshake; their entity exists already, see
+    /// [`ServerCtx::player_entity`]).
+    fn on_player_join(&self, _ctx: &mut ServerCtx<'_>, _player: u32) {}
+
+    /// A player left (their entity still exists during this call, then it is despawned).
+    fn on_player_leave(&self, _ctx: &mut ServerCtx<'_>, _player: u32) {}
+
+    /// Damage is about to be applied. Change `event.amount` / `event.knockback` to modify
+    /// it, or return [`DamageVerdict::Cancel`] to drop it (no damage, no knockback, no hit
+    /// marker). The first plugin to cancel wins; later plugins are not asked.
+    fn on_damage(&self, _ctx: &mut ServerCtx<'_>, _event: &mut DamageEvent) -> DamageVerdict {
+        DamageVerdict::Apply
+    }
+
+    /// A player died (after the death was applied; `ctx.set_respawn_tick` can change when
+    /// they come back).
+    fn on_kill(&self, _ctx: &mut ServerCtx<'_>, _kill: &KillEvent) {}
+
+    /// A player took a pickup item.
+    fn on_pickup(&self, _ctx: &mut ServerCtx<'_>, _pickup: &crate::PickupTaken) {}
+
+    /// A living player *entered* a gameplay volume (`TriggerVolume`, with or without a jump
+    /// pad / teleporter on it) this tick. Fires once per entry, not every tick inside.
+    fn on_trigger(&self, _ctx: &mut ServerCtx<'_>, _trigger: &TriggerEvent) {}
+
+    /// Interest management (a stub for now): may `player` receive replicated entity
+    /// `entity`? Default: yes. Return `false` to hide it from that player (it is despawned
+    /// on their client). Called per (entity, player) on snapshot ticks; keep it cheap.
+    fn is_relevant(&self, _world: &World, _entity: Entity, _player: u32) -> bool {
+        true
+    }
+}
+
+/// The engine's built-in replicated types plus `plugins`' (what a server and its clients
+/// agree on in the handshake).
+#[must_use]
+pub fn replica_registry_with(plugins: &[Arc<dyn GamePlugin>]) -> ReplicaRegistry {
+    let mut registry = ReplicaRegistry::new();
+    crate::rules::register_builtin_replicated(&mut registry);
+    for p in plugins {
+        p.register_replicated(&mut registry);
+    }
+    registry
 }
 
 static INSTALLED: OnceLock<Game> = OnceLock::new();
@@ -254,6 +399,18 @@ pub fn scene_paths() -> ScenePaths {
         Some(game) => ScenePaths::with_allowed(root, game.scene_folders.iter().cloned()),
         None => ScenePaths::new(root),
     }
+}
+
+/// The installed game's plugins (empty without a game).
+#[must_use]
+pub fn plugins() -> Vec<Arc<dyn GamePlugin>> {
+    installed().map_or_else(Vec::new, |g| g.plugins.clone())
+}
+
+/// The installed game's replicated types (the built-ins without a game).
+#[must_use]
+pub fn replica_registry() -> ReplicaRegistry {
+    replica_registry_with(&plugins())
 }
 
 /// Run the installed game's per-frame [`GamePlugin::update`]s on `world` (no-op without

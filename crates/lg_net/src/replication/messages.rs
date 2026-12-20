@@ -539,11 +539,12 @@ impl NetEntity {
     /// or two of the real varints): used by the server's per-snapshot budget.
     #[must_use]
     pub fn full_size(&self) -> usize {
-        4 + 2 + self
-            .components
-            .iter()
-            .map(|(_, b)| 3 + b.len())
-            .sum::<usize>()
+        4 + 2
+            + self
+                .components
+                .iter()
+                .map(|(_, b)| 3 + b.len())
+                .sum::<usize>()
     }
 }
 
@@ -1204,7 +1205,11 @@ fn encode_replicated(w: &mut Writer, now: &[NetEntity], base: &[NetEntity]) {
     let mut n = 0u32;
     // Gone since the baseline (ids in `base` only), merged in id order with the rest.
     let mut ids: Vec<u32> = now.iter().map(|e| e.id).collect();
-    ids.extend(base.iter().map(|e| e.id).filter(|id| find_entity(now, *id).is_none()));
+    ids.extend(
+        base.iter()
+            .map(|e| e.id)
+            .filter(|id| find_entity(now, *id).is_none()),
+    );
     ids.sort_unstable();
     for id in ids {
         let (cur, old) = (find_entity(now, id), find_entity(base, id));
@@ -1249,7 +1254,10 @@ fn encode_replicated(w: &mut Writer, now: &[NetEntity], base: &[NetEntity]) {
 }
 
 /// Inverse of [`encode_replicated`]: the baseline's entities with the changes applied.
-fn decode_replicated(r: &mut Reader<'_>, base: &[NetEntity]) -> Result<Vec<NetEntity>, DecodeError> {
+fn decode_replicated(
+    r: &mut Reader<'_>,
+    base: &[NetEntity],
+) -> Result<Vec<NetEntity>, DecodeError> {
     let n = r.count(MAX_NET_ENTITIES, "replicated entities")?;
     let mut out: Vec<NetEntity> = Vec::with_capacity(base.len() + n);
     let mut base_iter = base.iter().peekable();
@@ -1932,11 +1940,12 @@ mod tests {
         };
         assert_eq!(
             same.encode(Some(&now)).len(),
-            empty.encode(Some(&Snapshot {
-                tick: Tick(12),
-                ..Default::default()
-            }))
-            .len()
+            empty
+                .encode(Some(&Snapshot {
+                    tick: Tick(12),
+                    ..Default::default()
+                }))
+                .len()
         );
     }
 

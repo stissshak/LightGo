@@ -27,6 +27,8 @@ lg_reflect_derive = { path = "crates/lg_reflect_derive" }
 lg_command = { path = "crates/lg_command" }
 lg_remote = { path = "crates/lg_remote" }
 lg_audio = { path = "crates/lg_audio" }
+# Optional shooter kit (game modes); games opt in, the core never depends on it.
+lg_fpskit = { path = "crates/lg_fpskit" }
 # No default features here: the simulation crates only need the zone macros. Apps add
 # `features = ["report"]` (benchmark reports) and forward their own `profile` feature.
 lg_profile = { path = "crates/lg_profile", default-features = false }

@@ -395,6 +395,13 @@ impl Sfx {
             Sfx::Pickup => "pickup",
         }
     }
+
+    /// The effect whose [`Sfx::stem`] is `stem` (games name their weapons' sounds this
+    /// way in their weapon files: `"sound": "rocket_launch"`).
+    #[must_use]
+    pub fn from_stem(stem: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.stem() == stem)
+    }
 }
 
 /// [`Sfx`] -> loaded [`Sound`]. A missing file is logged and that effect stays silent.

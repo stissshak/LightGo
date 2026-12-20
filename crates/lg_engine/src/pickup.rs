@@ -276,7 +276,10 @@ mod tests {
         let mut v = vitals(90);
         assert!(apply_pickup(&WeaponTable::builtin(), &small, &mut v));
         assert_eq!(v.health, 100, "normal health caps at 100");
-        assert!(!apply_pickup(&WeaponTable::builtin(), &small, &mut v), "full: not taken");
+        assert!(
+            !apply_pickup(&WeaponTable::builtin(), &small, &mut v),
+            "full: not taken"
+        );
         assert!(apply_pickup(&WeaponTable::builtin(), &mega, &mut v));
         assert_eq!(v.health, 200);
         assert!(!apply_pickup(&WeaponTable::builtin(), &mega, &mut v));
@@ -305,10 +308,22 @@ mod tests {
     #[test]
     fn armor_caps_and_absorbs_two_thirds() {
         let mut v = vitals(100);
-        assert!(apply_pickup(&WeaponTable::builtin(), &PickupKind::Armor { amount: 50 }, &mut v));
-        assert!(apply_pickup(&WeaponTable::builtin(), &PickupKind::Armor { amount: 80 }, &mut v));
+        assert!(apply_pickup(
+            &WeaponTable::builtin(),
+            &PickupKind::Armor { amount: 50 },
+            &mut v
+        ));
+        assert!(apply_pickup(
+            &WeaponTable::builtin(),
+            &PickupKind::Armor { amount: 80 },
+            &mut v
+        ));
         assert_eq!(v.armor, MAX_ARMOR);
-        assert!(!apply_pickup(&WeaponTable::builtin(), &PickupKind::Armor { amount: 5 }, &mut v));
+        assert!(!apply_pickup(
+            &WeaponTable::builtin(),
+            &PickupKind::Armor { amount: 5 },
+            &mut v
+        ));
         assert_eq!(absorb_damage(25, 100), (8, 17));
         assert_eq!(absorb_damage(25, 5), (20, 5));
         assert_eq!(absorb_damage(25, 0), (25, 0));
@@ -320,7 +335,8 @@ mod tests {
     fn ammo_and_weapon_pickups() {
         let mut v = vitals(100);
         assert!(!v.weapon.owns(LAUNCHER));
-        assert!(apply_pickup(&WeaponTable::builtin(), 
+        assert!(apply_pickup(
+            &WeaponTable::builtin(),
             &PickupKind::Ammo {
                 weapon: LAUNCHER,
                 amount: 5
@@ -328,13 +344,21 @@ mod tests {
             &mut v
         ));
         assert_eq!(v.weapon.reserve[1], 5, "rockets without the launcher");
-        assert!(apply_pickup(&WeaponTable::builtin(), &PickupKind::Weapon { slot: LAUNCHER }, &mut v));
+        assert!(apply_pickup(
+            &WeaponTable::builtin(),
+            &PickupKind::Weapon { slot: LAUNCHER },
+            &mut v
+        ));
         assert!(v.weapon.owns(LAUNCHER));
         assert_eq!(v.weapon.ammo[1], WeaponTable::builtin().weapons[1].magazine);
-        assert_eq!(v.weapon.reserve[1], WeaponTable::builtin().weapons[1].spawn_reserve.max(5));
+        assert_eq!(
+            v.weapon.reserve[1],
+            WeaponTable::builtin().weapons[1].spawn_reserve.max(5)
+        );
         let rifle_max = WeaponTable::builtin().weapons[usize::from(RIFLE)].max_reserve;
         v.weapon.reserve[0] = rifle_max;
-        assert!(!apply_pickup(&WeaponTable::builtin(), 
+        assert!(!apply_pickup(
+            &WeaponTable::builtin(),
             &PickupKind::Ammo {
                 weapon: RIFLE,
                 amount: 30

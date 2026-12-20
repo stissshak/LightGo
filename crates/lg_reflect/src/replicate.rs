@@ -609,7 +609,10 @@ mod tests {
         );
         assert_eq!(from_bytes::<u8>(&[1, 2]), Err(NetError::Trailing));
         assert_eq!(from_bytes::<bool>(&[2]), Err(NetError::BadValue));
-        assert_eq!(from_bytes::<u16>(&to_bytes(&70_000u32)), Err(NetError::BadValue));
+        assert_eq!(
+            from_bytes::<u16>(&to_bytes(&70_000u32)),
+            Err(NetError::BadValue)
+        );
         assert_eq!(from_bytes::<u32>(&[0x80, 0x00]), Err(NetError::BadValue));
     }
 
@@ -625,7 +628,13 @@ mod tests {
         let bytes = to_bytes(&m);
         let back: MatchInfo = from_bytes(&bytes).unwrap();
         assert_eq!(back.local_only, 0.0, "skipped: the receiver gets Default");
-        assert_eq!(MatchInfo { local_only: 9.0, ..back }, m);
+        assert_eq!(
+            MatchInfo {
+                local_only: 9.0,
+                ..back
+            },
+            m
+        );
         assert_eq!(bytes[0], 1, "unit enum = one byte, the variant index");
         assert!(from_bytes::<Phase>(&[3]).is_err());
         let p = Pair(7, Some(Quat::IDENTITY));
@@ -643,7 +652,9 @@ mod tests {
     #[test]
     fn registry_collects_and_applies() {
         let mut reg = ReplicaRegistry::new();
-        reg.register::<MatchInfo>().register::<Pair>().register::<Pair>();
+        reg.register::<MatchInfo>()
+            .register::<Pair>()
+            .register::<Pair>();
         assert_eq!(reg.len(), 2);
         let mut server = World::new();
         let e = server.spawn((Pair(1, None),));

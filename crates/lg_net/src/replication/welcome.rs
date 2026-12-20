@@ -374,7 +374,12 @@ fn encode_weapon(w: &mut Writer, def: &WeaponDef) {
                 w.f32(*f);
             }
             w.u32(*lifetime_ticks);
-            for f in [splash_radius, splash_min_factor, self_damage_factor, knockback] {
+            for f in [
+                splash_radius,
+                splash_min_factor,
+                self_damage_factor,
+                knockback,
+            ] {
                 w.f32(*f);
             }
         }

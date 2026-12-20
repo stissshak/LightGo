@@ -222,7 +222,7 @@ impl Session for NetGame {
         hud.ammo_reserve = u32::from(c.reserve);
         hud.armor = f32::from(c.armor);
         hud.reloading = c.reloading;
-        hud.weapon_name = capitalize(c.weapon_name);
+        hud.weapon_name = capitalize(&c.weapon_name);
         hud.alive = c.alive;
         hud.respawn_in_secs = c.respawn_in_secs.unwrap_or(0.0);
         hud.hit_marker_age = c.hit_markers.last().map(|h| h.age_secs);
@@ -250,6 +250,10 @@ impl Session for NetGame {
 
     fn drain_sounds(&mut self) -> Vec<lg_game::GameSound> {
         self.session.drain_sounds()
+    }
+
+    fn weapons(&self) -> std::sync::Arc<lg_engine::combat::WeaponTable> {
+        std::sync::Arc::clone(self.session.weapons())
     }
 
     fn own_movement(&self) -> Option<lg_engine::MoveState> {
@@ -358,6 +362,12 @@ impl Session for NetGame {
                     id.0
                 )
             }
+            NetStatus::Rejected => format!(
+                "{} - {} refused: {}",
+                lg_game::project::name(),
+                self.server,
+                self.session.rejected().unwrap_or("?")
+            ),
             NetStatus::Disconnected(why) => {
                 format!(
                     "{} - disconnected from {} ({why:?})",

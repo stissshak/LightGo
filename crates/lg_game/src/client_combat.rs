@@ -23,12 +23,13 @@
 //! when the server's differs we take it and replay our stored inputs after it.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
 
 use lg_core::Tick;
 use lg_engine::combat::{
-    FireMode, Loadout, MAX_HEALTH, Projectile, Shot, WEAPONS, WeaponState, hitboxes, raycast_world,
-    shot_direction, step_projectile, view_direction, weapon_step,
+    FireMode, Loadout, MAX_HEALTH, Projectile, Shot, WeaponState, WeaponTable, hitboxes,
+    raycast_world, shot_direction, step_projectile, view_direction, weapon_step,
 };
 use lg_engine::{AabbWorld, MoveConfig, MoveState, PlayerInput};
 use lg_math::Vec3;
@@ -148,8 +149,10 @@ pub struct ClientCombat {
     stats: ClientCombatStats,
     /// Sounds for the client to play (see [`GameSound`]).
     sounds: Vec<GameSound>,
-    /// Weapons we respawn with (must match the server's).
+    /// Weapons we respawn with (the server's, from the welcome).
     loadout: Loadout,
+    /// The weapon table we predict with (the server's, from the welcome).
+    weapons: Arc<WeaponTable>,
     /// The level's pickup items (same numbering as the server's).
     items: lg_engine::PickupItems,
     /// Pickup events seen (tests): (tick, item, player).
@@ -180,14 +183,31 @@ impl ClientCombat {
             // The installed game's starting weapons (`crate::loadout`), the same value on
             // the server and every client of this build.
             loadout: crate::loadout(),
+            weapons: crate::weapons(),
             items: lg_engine::PickupItems::default(),
             pickups_seen: Vec::new(),
         }
     }
 
-    /// The weapons we respawn with: must equal the server's (`GameServer::set_loadout`).
+    /// The weapons we respawn with: must equal the server's (the welcome carries it).
     pub fn set_loadout(&mut self, loadout: Loadout) {
         self.loadout = loadout;
+    }
+
+    /// The movement tuning (hitboxes, eye heights): the server's (from the welcome).
+    pub fn set_move_config(&mut self, cfg: MoveConfig) {
+        self.cfg = cfg;
+    }
+
+    /// The weapon table to predict with: the server's (the welcome carries it).
+    pub fn set_weapons(&mut self, weapons: Arc<WeaponTable>) {
+        self.weapons = weapons;
+    }
+
+    /// The weapon table in use.
+    #[must_use]
+    pub fn weapons(&self) -> &Arc<WeaponTable> {
+        &self.weapons
     }
 
     /// The level's pickup items, built from the same file as the server's.
@@ -219,7 +239,7 @@ impl ClientCombat {
             armor: 0,
             weapon: self.ring[i].state,
         };
-        if !lg_engine::pickup::apply_pickup(kind, &mut v) {
+        if !lg_engine::pickup::apply_pickup(&self.weapons, kind, &mut v) {
             return;
         }
         self.ring[i].state = v.weapon;
@@ -289,9 +309,10 @@ impl ClientCombat {
         match self.own.and_then(|o| o.respawn_tick) {
             Some(r) if tick < r => (*prev, None),
             Some(r) if tick == r => {
-                weapon_step(&WeaponState::spawn_with(&self.loadout), input, true)
+                let fresh = WeaponState::spawn_with(&self.weapons, &self.loadout);
+                weapon_step(&self.weapons, &fresh, input, true)
             }
-            _ => weapon_step(prev, input, true),
+            _ => weapon_step(&self.weapons, prev, input, true),
         }
     }
 
@@ -299,7 +320,8 @@ impl ClientCombat {
     /// predicted *movement* inputs must be frozen (we just learned we are dead).
     pub fn on_snapshot(&mut self, snap: &Snapshot, now: Instant) -> Option<(Tick, Tick)> {
         let mut freeze = None;
-        if let Some(c) = snap.own_combat {
+        // A weapon state impossible with our table (a buggy or hostile server) is ignored.
+        if let Some(c) = snap.own_combat.filter(|c| c.weapon.is_valid(&self.weapons)) {
             let was = self.own;
             self.own = Some(c);
             match (was.and_then(|o| o.respawn_tick), c.respawn_tick) {
@@ -470,7 +492,7 @@ impl ClientCombat {
                 ..
             } => {
                 self.stats.kill_messages += 1;
-                let name = WEAPONS.get(usize::from(weapon)).map_or("?", |w| w.name);
+                let name = self.weapons.name(weapon).to_owned();
                 let involves_you = self.me.is_some_and(|m| m == killer || m == victim);
                 log::info!(
                     "Kill feed: player {killer} [{name}{}] player {victim}{}",
@@ -523,11 +545,12 @@ impl ClientCombat {
 
         // Our rockets in flight move one tick (level only: the server decides hits).
         let dt = self.dt;
+        let weapons = Arc::clone(&self.weapons);
         self.predicted_rockets.retain_mut(|p| {
             if p.spawn_tick >= tick {
                 return true;
             }
-            let (moved, impact) = step_projectile(p, tick, world, &[], dt);
+            let (moved, impact) = step_projectile(&weapons, p, tick, world, &[], dt);
             *p = moved;
             impact.is_none()
         });
@@ -541,8 +564,8 @@ impl ClientCombat {
             weapon: shot.weapon,
         });
         let eye = state.eye_position();
-        let dir = shot_direction(state.yaw, state.pitch, shot, tick, me);
-        match WEAPONS[usize::from(shot.weapon)].fire {
+        let dir = shot_direction(&weapons, state.yaw, state.pitch, shot, tick, me);
+        match weapons.def(shot.weapon).fire {
             FireMode::Hitscan(h) => {
                 let mut dist = raycast_world(world, eye, dir, h.range).unwrap_or(h.range);
                 // Stop at remote players as we see them (cosmetic only).
@@ -558,7 +581,7 @@ impl ClientCombat {
                 self.tracers.push_back((now, muzzle, eye + dir * dist));
             }
             FireMode::Projectile(_) => {
-                if let Some(p) = Projectile::launch(0, shot.weapon, me, tick, eye, dir) {
+                if let Some(p) = Projectile::launch(&weapons, 0, shot.weapon, me, tick, eye, dir) {
                     self.stats.rockets_predicted += 1;
                     self.predicted_rockets.push(p);
                 }
@@ -594,14 +617,15 @@ impl ClientCombat {
                     weapon,
                     position: eye,
                 });
-                let hitscan = WEAPONS
-                    .get(usize::from(weapon))
-                    .is_some_and(|w| matches!(w.fire, FireMode::Hitscan(_)));
-                if !hitscan {
+                let hitscan = match self.weapons.get(weapon).map(|w| w.fire) {
+                    Some(FireMode::Hitscan(h)) => Some(h),
+                    _ => None,
+                };
+                let Some(h) = hitscan else {
                     continue;
-                }
+                };
                 let dir = view_direction(r.state.yaw, r.state.pitch);
-                let range = 200.0;
+                let range = h.range;
                 let dist = raycast_world(world, eye, dir, range).unwrap_or(range);
                 self.tracers
                     .push_back((now, eye + dir * 0.5, eye + dir * dist));
@@ -711,7 +735,7 @@ impl ClientCombat {
         let age = |t: Instant| now.saturating_duration_since(t).as_secs_f32();
         let own = self.own.unwrap_or_default();
         let ws = self.weapon();
-        let def = ws.def();
+        let def = ws.def(&self.weapons);
         let respawn_in_secs = own.respawn_tick.map(|r| {
             let left = r.0.saturating_sub(newest_tick.map_or(0, |t| t.0));
             left as f32 * self.dt
@@ -723,7 +747,7 @@ impl ClientCombat {
             alive: own.alive(),
             respawn_in_secs,
             weapon_slot: ws.slot,
-            weapon_name: def.name,
+            weapon_name: def.name.clone(),
             ammo: ws.current_ammo(),
             magazine: def.magazine,
             reserve: ws.current_reserve(),

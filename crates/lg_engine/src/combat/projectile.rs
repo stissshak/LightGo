@@ -201,7 +201,16 @@ mod tests {
     }
 
     fn rocket(dir: Vec3) -> Projectile {
-        Projectile::launch(&table(), 1, LAUNCHER, 7, Tick(10), Vec3::new(0.0, 1.5, 0.0), dir).unwrap()
+        Projectile::launch(
+            &table(),
+            1,
+            LAUNCHER,
+            7,
+            Tick(10),
+            Vec3::new(0.0, 1.5, 0.0),
+            dir,
+        )
+        .unwrap()
     }
 
     #[test]

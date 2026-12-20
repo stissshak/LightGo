@@ -62,11 +62,13 @@ impl PlayAudio {
     /// the game client's `audio.rs` (a small copy: the editor must not depend on the
     /// client binary).
     pub fn game_sounds(&mut self, sounds: Vec<lg_game::GameSound>) {
-        use lg_engine::combat::{FireMode, WEAPONS};
         use lg_game::GameSound;
-        let shot = |weapon: u8| match WEAPONS.get(usize::from(weapon)).map(|w| w.fire) {
-            Some(FireMode::Projectile(_)) => Sfx::RocketLaunch,
-            _ => Sfx::RifleShot,
+        let weapons = lg_game::weapons();
+        let shot = |weapon: u8| {
+            weapons
+                .get(weapon)
+                .and_then(|w| Sfx::from_stem(w.sound_name()))
+                .unwrap_or(Sfx::RifleShot)
         };
         let (a, b) = (&mut self.audio, &self.bank);
         for s in sounds {

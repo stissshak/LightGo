@@ -59,6 +59,8 @@ pub mod level;
 pub mod local;
 pub mod pickups;
 pub mod project;
+pub mod replicate;
+pub mod rules;
 pub mod server;
 pub mod spawn;
 
@@ -70,7 +72,7 @@ pub use client_combat::{
 pub use combat::{Combat, CombatStats, Fighter};
 pub use gameplay::{
     find_named_transform, gameplay_volumes_system, level_pickups, level_simulation,
-    volumes_from_world,
+    level_volume_names, volumes_from_world,
 };
 pub use hud::{CombatHud, DamageTaken, HitMarker, KillFeedEntry};
 pub use level::{
@@ -81,6 +83,10 @@ pub use level::{
 pub use local::LocalHost;
 pub use pickups::{PickupTaken, ServerPickups};
 pub use project::{Game, GamePlugin};
+pub use rules::{
+    DamageEvent, DamageVerdict, KillEvent, MatchPhase, MatchState, PlayerInfo, PlayerScore,
+    Scoreboard, ServerCtx, TriggerEvent,
+};
 pub use server::{GameServer, PlayerReport};
 pub use spawn::{respawn_point, spawn_point};
 
@@ -96,11 +102,33 @@ pub const DEFAULT_PORT: u16 = 27015;
 /// Player slots on a server.
 pub const MAX_PLAYERS: usize = 16;
 
-/// The movement rules of the game. Server and client must use the *same* values or
-/// prediction will never match; that's why both call this instead of building their own.
+/// The movement rules of this process's game (the installed game's, else the engine
+/// default). Server and client must use the *same* values or prediction never matches:
+/// online the client uses the *server's* values from the welcome message
+/// (`NetSession::move_config`), this is what the server (and offline tools) start from.
 #[must_use]
 pub fn move_config() -> MoveConfig {
-    MoveConfig::default()
+    project::installed().map_or_else(MoveConfig::default, |g| g.movement)
+}
+
+/// The weapon table of this process's game (the installed game's, else the engine's
+/// built-in rifle + launcher). The server uses it and sends it to clients in the
+/// welcome; an online client predicts with the server's (`NetSession::weapons`).
+#[must_use]
+pub fn weapons() -> std::sync::Arc<lg_engine::combat::WeaponTable> {
+    static BUILTIN: std::sync::OnceLock<std::sync::Arc<lg_engine::combat::WeaponTable>> =
+        std::sync::OnceLock::new();
+    match project::installed() {
+        Some(g) => {
+            static GAME: std::sync::OnceLock<std::sync::Arc<lg_engine::combat::WeaponTable>> =
+                std::sync::OnceLock::new();
+            GAME.get_or_init(|| std::sync::Arc::new(g.weapons.clone()))
+                .clone()
+        }
+        None => BUILTIN
+            .get_or_init(|| std::sync::Arc::new(lg_engine::combat::WeaponTable::builtin()))
+            .clone(),
+    }
 }
 
 /// The weapons players (re)spawn with: the installed game's ([`project::install`]),

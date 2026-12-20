@@ -72,7 +72,10 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream2> {
                 Fields::Unit => quote!(Self),
                 _ => quote!(Self { #(#reads),* }),
             };
-            (quote!(#(#writes)*), quote!(::core::result::Result::Ok(#build)))
+            (
+                quote!(#(#writes)*),
+                quote!(::core::result::Result::Ok(#build)),
+            )
         }
         Data::Enum(e) => {
             if e.variants.len() > 256 {

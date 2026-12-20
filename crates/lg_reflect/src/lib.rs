@@ -83,9 +83,9 @@ mod tests;
 
 pub use error::{ReflectError, did_you_mean, suggestion_suffix};
 pub use lg_reflect_derive::{Reflect, Replicate};
-pub use replicate::ReplicaRegistry;
 pub use reflect::Reflect;
 pub use registry::{ComponentRegistration, ReflectWorldExt, ResourceRegistration, TypeRegistry};
+pub use replicate::ReplicaRegistry;
 pub use schema::{FieldSchema, Range, Schema, SchemaKind, VariantData, VariantSchema};
 pub use value::{Map, Value};
 
