@@ -18,6 +18,9 @@
 //!   undo/redo (each mutation records its inverse command) and [`ChangeEvent`]s.
 //! - [`scene`]: JSON scene files with a format version and migrations; loading = a batch
 //!   of spawns.
+//! - [`multi`]: several entities at once (top-level selection, copies with overrides,
+//!   group transforms around a pivot): `duplicate`, `transform_entities`, the editor's
+//!   multi-select.
 //! - [`prefab`]: prefab files, instances with overrides, nested prefabs, refresh on edit.
 //!   [`ScenePaths`] confines file access by tools to allowed project folders.
 //! - [`schema`]: JSON Schema of every command (tool input schemas for the MCP server).
@@ -67,6 +70,7 @@ mod event;
 mod exec;
 mod history;
 pub mod identity;
+pub mod multi;
 pub mod prefab;
 pub mod scene;
 pub mod schema;

@@ -104,6 +104,23 @@ fn same_target(a: &Command, b: &Command) -> bool {
                 ..
             },
         ) => r1 == r2 && p1 == p2,
+        // A multi-selection drag: one batch of per-entity edits every frame. Same
+        // entities, same fields, same order: the first batch's revert restores them all.
+        (Command::Batch { commands: a }, Command::Batch { commands: b }) => {
+            !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_target(x, y))
+        }
+        _ => false,
+    }
+}
+
+/// Can this revert command be the open step of a merge? Single-field edits, and batches
+/// made only of them (a group drag).
+fn mergeable(revert: &Command) -> bool {
+    match revert {
+        Command::SetField { .. } | Command::SetComponent { .. } | Command::SetResource { .. } => {
+            true
+        }
+        Command::Batch { commands } => !commands.is_empty() && commands.iter().all(mergeable),
         _ => false,
     }
 }
@@ -161,7 +178,8 @@ impl History {
     /// joins it instead of pushing a new step. See "Merging continuous edits" in the
     /// module docs. Call [`History::end_merge`] when the gesture ends.
     ///
-    /// Only `set_field`, `set_component` and `set_resource` merge; any other command
+    /// Only `set_field`, `set_component`, `set_resource` and batches of them (a group
+    /// drag: the same edits of the same entities every frame) merge; any other command
     /// behaves exactly like `execute_checked`.
     ///
     /// # Errors
@@ -244,12 +262,7 @@ impl History {
                     }
                 }
                 if let Some(revert) = applied.inverse {
-                    let mergeable = matches!(
-                        revert,
-                        Command::SetField { .. }
-                            | Command::SetComponent { .. }
-                            | Command::SetResource { .. }
-                    );
+                    let mergeable = mergeable(&revert);
                     let joins_open_step = merge
                         && mergeable
                         && self

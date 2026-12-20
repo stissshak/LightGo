@@ -103,6 +103,35 @@ pub enum Command {
     Batch {
         commands: Vec<Command>,
     },
+    /// Copy entities (one undo step): plain entities with every component, prefab
+    /// instances as new instances *with their overrides*. Copies get free names and are
+    /// moved by `offset` (default: in place). An instance root's members come along
+    /// with it, so listing them too changes nothing.
+    Duplicate {
+        entities: Vec<EntityRef>,
+        /// World-space move of the copies, a `Vec3` (`[x, y, z]`). Default: none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<Value>,
+    },
+    /// Move, rotate and/or scale several entities together around a pivot (one undo
+    /// step), like the editor's gizmo on a multi-selection. Applied in the order scale,
+    /// rotate, translate; instance roots carry their members.
+    TransformEntities {
+        entities: Vec<EntityRef>,
+        /// World-space move, a `Vec3`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        translate: Option<Value>,
+        /// Rotation about the pivot, a `Quat` (accepts `{"yaw_pitch_roll_deg": [y, p, r]}`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotate: Option<Value>,
+        /// Scale factors along the world axes, a `Vec3` (`[2, 2, 2]` doubles everything).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale: Option<Value>,
+        /// `"center"` (default: the middle of the entities' positions), `"first"`,
+        /// `"individual"` (each around itself) or a point `[x, y, z]`.
+        #[serde(default)]
+        pivot: crate::multi::Pivot,
+    },
     /// Spawn every entity of a scene (one undo step). With `keep_ids: false` the scene's
     /// ids are ignored and fresh ones assigned (to import a scene twice, say).
     ImportScene {
@@ -253,6 +282,8 @@ impl Command {
             Command::RemoveComponent { .. } => "remove_component",
             Command::Batch { .. } => "batch",
             Command::ImportScene { .. } => "import_scene",
+            Command::Duplicate { .. } => "duplicate",
+            Command::TransformEntities { .. } => "transform_entities",
             Command::SetResource { .. } => "set_resource",
             Command::Undo => "undo",
             Command::Redo => "redo",
@@ -290,6 +321,8 @@ impl Command {
                 | Command::RemoveComponent { .. }
                 | Command::Batch { .. }
                 | Command::ImportScene { .. }
+                | Command::Duplicate { .. }
+                | Command::TransformEntities { .. }
                 | Command::SetResource { .. }
                 | Command::InstantiatePrefab { .. }
                 | Command::CreatePrefabFromEntities { .. }
@@ -395,6 +428,11 @@ pub enum Response {
     /// One response per command of a batch (or per entity of an imported scene).
     Batch {
         results: Vec<Response>,
+    },
+    /// `duplicate`: the ids of the copies (plain entities and instance roots), in the
+    /// order of the originals.
+    Duplicated {
+        ids: Vec<u64>,
     },
     Undone {
         op: String,

@@ -28,6 +28,8 @@ pub const OPS: &[&str] = &[
     "remove_component",
     "batch",
     "import_scene",
+    "duplicate",
+    "transform_entities",
     "set_resource",
     "instantiate_prefab",
     "create_prefab_from_entities",
@@ -64,6 +66,8 @@ fn every_variant_has_a_schema(c: &Command) {
         | Command::RemoveComponent { .. }
         | Command::Batch { .. }
         | Command::ImportScene { .. }
+        | Command::Duplicate { .. }
+        | Command::TransformEntities { .. }
         | Command::SetResource { .. }
         | Command::Undo
         | Command::Redo
@@ -222,6 +226,11 @@ pub fn prefab_schema() -> J {
     })
 }
 
+fn entities() -> J {
+    json!({"type": "array", "items": entity(), "minItems": 1,
+           "description": "The entities, by id or unique name."})
+}
+
 fn prefab_path() -> J {
     json!({"type": "string", "description": "Prefab file, project-relative, ending in .prefab.json (e.g. \"prefabs/pillar.prefab.json\")."})
 }
@@ -299,6 +308,29 @@ fn op_params(op: &str, command: &J) -> Option<(&'static str, J, Vec<&'static str
                 json!({"scene": scene_schema(),
                        "keep_ids": {"type": "boolean", "default": true, "description": "Keep the scene's ids (fails if taken); false assigns fresh ids."}}),
                 &["scene"],
+            ),
+        ),
+        "duplicate" => (
+            "Copy entities in one undoable step: plain entities with all their components, prefab instances as new instances that KEEP their overrides. Copies get free names (crate -> crate_2) and move by offset (default: in place). Returns the copies' ids (duplicated.ids), in the order of the originals.",
+            p(
+                json!({"entities": entities(),
+                       "offset": any_value("World-space move of the copies, [x, y, z] meters, e.g. [2, 0, 0]. Default [0, 0, 0].")}),
+                &["entities"],
+            ),
+        ),
+        "transform_entities" => (
+            "Move, rotate and/or scale several entities together around a pivot, in one undoable step (what the editor's gizmo does to a multi-selection). Order: scale, rotate, translate. Prefab instance roots carry their members (listing a member too changes nothing).",
+            p(
+                json!({"entities": entities(),
+                       "translate": any_value("World-space move, [x, y, z] meters."),
+                       "rotate": any_value("Rotation about the pivot, e.g. {\"yaw_pitch_roll_deg\": [90, 0, 0]} (or a quaternion {x, y, z, w})."),
+                       "scale": any_value("Scale factors along the world axes, e.g. [2, 2, 2]; positions spread from the pivot too."),
+                       "pivot": {"anyOf": [
+                           {"type": "string", "enum": ["center", "first", "individual"]},
+                           {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}],
+                           "default": "center",
+                           "description": "center: the middle of the entities' positions; first: the first entity; individual: each entity around itself; or a world point [x, y, z]."}}),
+                &["entities"],
             ),
         ),
         "set_resource" => (
@@ -490,6 +522,9 @@ mod tests {
         }
         if name == "entities" {
             return json!([1]);
+        }
+        if name == "pivot" {
+            return json!("first");
         }
         if let Some(c) = schema.get("const") {
             return c.clone();
