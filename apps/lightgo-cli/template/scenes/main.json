@@ -82,6 +82,18 @@
         "Transform": {"translation": [0, 8, 0], "rotation": {"yaw_pitch_roll_deg": [-60, -50, 0]}},
         "DirectionalLight": {"illuminance": 3.0, "cast_shadows": true}
       }
+    },
+    {
+      "id": 14,
+      "name": "jump_pad",
+      "components": {
+        "Transform": {"translation": [6, 0.05, 4], "scale": [2, 0.1, 2]},
+        "StaticMesh": {"mesh": "crate_cube/0"},
+        "BoxCollider": {},
+        "MaterialOverride": {"base_color": [1.0, 0.45, 0.05, 1], "emissive": [2.0, 0.9, 0.1]},
+        "TriggerVolume": {"center": [0, 1.0, 0]},
+        "JumpPad": {"launch_velocity": [0, 11, 0]}
+      }
     }
   ],
   "instances": [

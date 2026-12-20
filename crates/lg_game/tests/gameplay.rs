@@ -546,3 +546,56 @@ fn replicated_bandwidth() {
     let r = ClientReplicator::from_welcome(lg_game::project::replica_registry(), &[]).unwrap();
     assert_eq!(r.unknown_components(), 0);
 }
+
+/// +5 points per trigger entered (the template's jump pad rule, on any volume here).
+struct TriggerPoints(Arc<Mutex<Vec<String>>>);
+
+impl GamePlugin for TriggerPoints {
+    fn name(&self) -> &str {
+        "trigger points"
+    }
+    fn on_trigger(&self, ctx: &mut ServerCtx<'_>, t: &TriggerEvent) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("{} {:?} {:?}", t.player, t.name, t.kind));
+        ctx.add_score(t.player, 5);
+    }
+}
+
+#[test]
+fn entering_a_volume_triggers_once_and_can_score() {
+    use lg_engine::gameplay::Volume;
+    use lg_engine::{Aabb, GameplayVolumes, VolumeEffect};
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let plugin = TriggerPoints(Arc::clone(&log));
+    // A strip along +Z through player 0's spawn point (0, 0, 3), not player 1's.
+    let mut scratch = World::new();
+    let volume = scratch.spawn((0u8,));
+    let mut m = TestMatch::on_level(lg_engine::AabbWorld::with_ground(0.0), 2, |s| {
+        s.set_volumes(GameplayVolumes {
+            volumes: vec![Volume {
+                entity: volume,
+                aabb: Aabb::new(
+                    lg_math::Vec3::new(-1.0, 0.0, 1.0),
+                    lg_math::Vec3::new(1.0, 3.0, 5.0),
+                ),
+                effect: VolumeEffect::None,
+            }],
+            unresolved: Vec::new(),
+        });
+        s.set_volume_names([(volume, "goal".to_owned())].into());
+        s.add_plugin(Arc::new(plugin));
+    });
+    let mut brains: Vec<Box<dyn Brain>> = vec![Box::new(Idle), Box::new(Idle)];
+    m.run(Duration::from_secs(3), &mut brains);
+    let log = log.lock().unwrap().clone();
+    assert_eq!(
+        log,
+        ["0 Some(\"goal\") Plain"],
+        "standing inside: one entry only"
+    );
+    let board = m.clients[1].scoreboard();
+    let row = board.rows.iter().find(|r| r.player == 0).unwrap();
+    assert_eq!(row.score, 5, "the score reached the other client");
+}

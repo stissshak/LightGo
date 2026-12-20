@@ -69,6 +69,10 @@ const T_ASSETS_README: &str = include_str!("../template/assets_README.md");
 pub const T_SCENE: &str = include_str!("../template/scenes/main.json");
 /// The example prefab the template's scene places (`prefabs/lamp_post.prefab.json`).
 pub const T_PREFAB: &str = include_str!("../template/prefabs/lamp_post.prefab.json");
+/// The template's weapon table (`weapons.json`: the engine's rifle and rocket launcher).
+pub const T_WEAPONS: &str = include_str!("../template/weapons.json");
+/// The template's game mode (`mode.json`: deathmatch).
+pub const T_MODE: &str = include_str!("../template/mode.json");
 /// The engine's own toolchain file: games build with the compiler the engine is tested on.
 const T_TOOLCHAIN: &str = include_str!("../../../rust-toolchain.toml");
 /// The engine's lock file, so a new game resolves to the dependency versions the engine
@@ -227,7 +231,7 @@ pub fn generate(req: &NewProject) -> Result<Vec<PathBuf>> {
             .replace("{{REFLECT_DEP}}", &reflect)
             .replace("{{ENGINE_SOURCE}}", &source)
     };
-    let files: [(&str, String); 9] = [
+    let files: [(&str, String); 11] = [
         ("Cargo.toml", fill(T_CARGO)),
         ("Cargo.lock", T_LOCK.to_owned()),
         ("rust-toolchain.toml", T_TOOLCHAIN.to_owned()),
@@ -236,6 +240,8 @@ pub fn generate(req: &NewProject) -> Result<Vec<PathBuf>> {
         ("src/main.rs", fill(T_MAIN)),
         ("scenes/main.json", T_SCENE.to_owned()),
         ("prefabs/lamp_post.prefab.json", T_PREFAB.to_owned()),
+        ("weapons.json", T_WEAPONS.to_owned()),
+        ("mode.json", T_MODE.to_owned()),
         ("assets/README.md", T_ASSETS_README.to_owned()),
     ];
     let mut written = Vec::new();

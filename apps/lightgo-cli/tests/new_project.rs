@@ -43,6 +43,8 @@ fn generates_a_complete_project() {
         "src/main.rs",
         "scenes/main.json",
         "prefabs/lamp_post.prefab.json",
+        "weapons.json",
+        "mode.json",
         "assets/README.md",
     ] {
         assert!(files.contains(&dir.join(rel)), "{rel} not written");
@@ -104,7 +106,8 @@ fn template_scene_loads_with_the_engine() {
     world.insert_resource(prefabs);
     lg_command::load_scene(&mut world, &scene).expect("loads");
     assert_eq!(scene.instances.len(), 4);
-    assert_eq!(world.query::<&lg_engine::StaticMesh>().count(), 8 + 4 * 2);
+    assert_eq!(world.query::<&lg_engine::StaticMesh>().count(), 9 + 4 * 2);
+    assert_eq!(world.query::<&lg_engine::JumpPad>().count(), 1);
     assert_eq!(world.query::<&lg_engine::PointLight>().count(), 4);
     assert_eq!(world.query::<&lg_engine::DirectionalLight>().count(), 1);
     let spin: Vec<f32> = world
@@ -123,6 +126,16 @@ fn template_scene_loads_with_the_engine() {
             "collider in the spawn area: {t:?}"
         );
     }
+}
+
+#[test]
+fn template_rules_files_load() {
+    // The engine's own rifle and rocket launcher, and a deathmatch.
+    let weapons = lg_engine::combat::WeaponTable::from_json(lightgo_cli::T_WEAPONS).unwrap();
+    assert_eq!(weapons, lg_engine::combat::WeaponTable::builtin());
+    let mode = lg_game::rules::ModeConfig::from_json(lightgo_cli::T_MODE).unwrap();
+    assert_eq!(mode.teams, 0);
+    assert_eq!(mode.score_limit, 20);
 }
 
 /// Run `cargo <args>` in `dir`, panicking with its output on failure.

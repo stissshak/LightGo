@@ -65,7 +65,7 @@ pub mod prelude {
     pub use lg_fpskit::GameModeExt;
     pub use lg_game::project::{Game, GamePlugin};
     pub use lg_game::rules::{
-        DamageEvent, DamageVerdict, KillEvent, ModeConfig, ServerCtx, TriggerEvent,
+        DamageEvent, DamageVerdict, KillEvent, ModeConfig, ServerCtx, TriggerEvent, TriggerKind,
     };
     pub use lg_math::{Quat, Transform, Vec3};
     pub use lg_reflect::{Reflect, ReplicaRegistry, Replicate, TypeRegistry};

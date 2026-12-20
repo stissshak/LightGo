@@ -1,0 +1,66 @@
+{
+  "weapons": [
+    {
+      "name": "rifle",
+      "fire": {
+        "Hitscan": {
+          "range": 200.0,
+          "falloff_start": 25.0,
+          "falloff_end": 80.0,
+          "min_falloff": 0.6
+        }
+      },
+      "damage": 25.0,
+      "headshot_multiplier": 3.0,
+      "fire_interval_ticks": 6,
+      "magazine": 30,
+      "max_reserve": 180,
+      "spawn_reserve": 90,
+      "reload_ticks": 141,
+      "switch_ticks": 16,
+      "recoil": {
+        "kick_per_shot": 0.006,
+        "max_kick": 0.05,
+        "sway": 0.012,
+        "jitter_base": 0.0,
+        "jitter_per_shot": 0.0012,
+        "recovery_ticks": 24
+      },
+      "sound": "rifle_shot",
+      "effect": "tracer"
+    },
+    {
+      "name": "launcher",
+      "fire": {
+        "Projectile": {
+          "speed": 25.0,
+          "gravity": 0.0,
+          "radius": 0.1,
+          "lifetime_ticks": 320,
+          "splash_radius": 3.5,
+          "splash_min_factor": 0.2,
+          "self_damage_factor": 0.5,
+          "knockback": 9.0
+        }
+      },
+      "damage": 100.0,
+      "headshot_multiplier": 1.0,
+      "fire_interval_ticks": 51,
+      "magazine": 4,
+      "max_reserve": 20,
+      "spawn_reserve": 6,
+      "reload_ticks": 160,
+      "switch_ticks": 24,
+      "recoil": {
+        "kick_per_shot": 0.0,
+        "max_kick": 0.0,
+        "sway": 0.0,
+        "jitter_base": 0.0,
+        "jitter_per_shot": 0.0,
+        "recovery_ticks": 0
+      },
+      "sound": "rocket_launch",
+      "effect": "rocket"
+    }
+  ]
+}

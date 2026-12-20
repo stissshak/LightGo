@@ -613,6 +613,31 @@ impl<M: GameMode> ModeRules<M> {
         });
     }
 
+    /// Recompute the team scores (the sum of the team's player scores: simple and always
+    /// in sync) and end the match if someone reached the limit. Returns whether it ended.
+    fn check_score_limit(&self, ctx: &mut ServerCtx<'_>) -> bool {
+        let teams = self.mode.config().teams;
+        if teams > 0 {
+            let mut sums = vec![0i32; usize::from(teams)];
+            for p in ctx.players() {
+                let s = ctx.score(p);
+                if s.team >= 1 && s.team <= teams {
+                    sums[usize::from(s.team - 1)] += s.score;
+                }
+            }
+            if Self::state(ctx).is_some_and(|m| m.team_scores != sums) {
+                Self::set_state(ctx, |m| m.team_scores = sums);
+            }
+        }
+        match self.mode.check_winner(ctx, false) {
+            Some(w) => {
+                self.end_match(ctx, w);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn end_match(&self, ctx: &mut ServerCtx<'_>, winner: Winner) {
         let end = Self::end_tick(ctx.tick, self.mode.config().end_ticks.max(1));
         Self::set_state(ctx, |m| {
@@ -687,21 +712,7 @@ impl<M: GameMode> GamePlugin for ModeRules<M> {
     fn on_kill(&self, ctx: &mut ServerCtx<'_>, kill: &KillEvent) {
         if Self::state(ctx).is_some_and(|m| m.phase == MatchPhase::Playing) {
             self.mode.score_kill(ctx, kill);
-            // Team score: the sum of the team's player scores (simple, always in sync).
-            let teams = self.mode.config().teams;
-            if teams > 0 {
-                let mut sums = vec![0i32; usize::from(teams)];
-                for p in ctx.players() {
-                    let s = ctx.score(p);
-                    if s.team >= 1 && s.team <= teams {
-                        sums[usize::from(s.team - 1)] += s.score;
-                    }
-                }
-                Self::set_state(ctx, |m| m.team_scores = sums);
-            }
-            if let Some(w) = self.mode.check_winner(ctx, false) {
-                self.end_match(ctx, w);
-            }
+            self.check_score_limit(ctx);
         }
     }
 
@@ -710,6 +721,11 @@ impl<M: GameMode> GamePlugin for ModeRules<M> {
             return;
         };
         let due = m.phase_end_tick != 0 && ctx.tick.0 >= m.phase_end_tick;
+        // Points can come from anywhere (a game's own hooks: a jump pad, a flag capture),
+        // not only kills: look at the score limit every tick of play.
+        if m.phase == MatchPhase::Playing && !due && self.check_score_limit(ctx) {
+            return;
+        }
         match m.phase {
             MatchPhase::Warmup if due => {
                 let enough = ctx.players().len() >= usize::from(self.mode.config().min_players);
