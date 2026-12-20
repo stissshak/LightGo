@@ -16,6 +16,9 @@
 //!   (insert from a `Value`, read as a `Value`, list an entity's components); also
 //!   reflected *resources* (`register_resource`), for tuning singletons like `MoveConfig`.
 //! - [`rotation`]: yaw/pitch/roll in degrees <-> `Quat` for tool input and output.
+//! - [`replicate`]: `#[derive(Replicate)]`, a compact binary encoding of components the
+//!   server sends to clients in snapshots, and the [`ReplicaRegistry`] of such types
+//!   (`docs/learn/24-gameplay-framework.md`).
 //!
 //! ```
 //! use lg_reflect::{Reflect, Value, path};
@@ -67,6 +70,7 @@ mod error;
 pub mod path;
 mod reflect;
 mod registry;
+pub mod replicate;
 pub mod rotation;
 mod schema;
 mod value;
@@ -78,7 +82,8 @@ pub mod __private;
 mod tests;
 
 pub use error::{ReflectError, did_you_mean, suggestion_suffix};
-pub use lg_reflect_derive::Reflect;
+pub use lg_reflect_derive::{Reflect, Replicate};
+pub use replicate::ReplicaRegistry;
 pub use reflect::Reflect;
 pub use registry::{ComponentRegistration, ReflectWorldExt, ResourceRegistration, TypeRegistry};
 pub use schema::{FieldSchema, Range, Schema, SchemaKind, VariantData, VariantSchema};

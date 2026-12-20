@@ -68,7 +68,11 @@ pub use socket::{MemoryNetwork, MemorySocket, Socket, UdpSocket};
 /// Magic + version at the start of every packet. Bump the low byte whenever the wire
 /// format changes, so old and new builds ignore each other instead of misreading bytes.
 /// `0x4C47` is "LG".
-pub const PROTOCOL_ID: u32 = 0x4C47_0004;
+///
+/// History: 4 = pickups; 5 = gameplay framework (welcome handshake with the game's weapon
+/// table and movement config, replicated components in snapshots, 3-bit weapon slot in
+/// inputs, per-weapon ammo count in the own combat state).
+pub const PROTOCOL_ID: u32 = 0x4C47_0005;
 
 /// Largest packet we ever send or accept, in bytes (UDP payload).
 ///

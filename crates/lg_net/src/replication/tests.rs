@@ -564,10 +564,17 @@ fn malformed_bytes_never_panic() {
     for id in 1..=4 {
         server.connect(id, Vec3::new(id as f32, 0.0, 0.0));
     }
+    // Replicated components too, so the fuzzing reaches that section's decoder.
+    let ent = |id, bytes: Vec<u8>| NetEntity {
+        id,
+        components: vec![(0, bytes), (3, vec![9])],
+    };
+    server.set_replicated(vec![ent(7, vec![1, 2, 3]), ent(9, vec![4])]);
     server.tick(&world);
     let (_, full) = server.build_snapshot(1).unwrap();
     let base_snap = server.snapshot_for(1).unwrap();
     server.on_snapshot_acked(1, base_snap.tick);
+    server.set_replicated(vec![ent(7, vec![1, 2, 4]), ent(11, vec![5])]);
     server.tick(&world);
     let (_, delta) = server.build_snapshot(1).unwrap();
     let input = InputMessage::new(

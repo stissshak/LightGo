@@ -30,9 +30,8 @@ pub use hitbox::{HEAD_FRACTION, HitZone, Hitboxes, hitboxes};
 pub use projectile::{Impact, ImpactKind, Projectile, splash_factor, step_projectile};
 pub use ray::{ray_aabb, raycast_world};
 pub use weapon::{
-    ALL_WEAPONS, FireMode, HitscanDef, LAUNCHER, Loadout, NUM_WEAPONS, ProjectileDef, RIFLE,
-    RecoilDef, Shot, WEAPONS, WeaponDef, WeaponState, shot_direction, view_direction, weapon_bit,
-    weapon_step,
+    FireMode, HitscanDef, LAUNCHER, Loadout, MAX_WEAPONS, ProjectileDef, RIFLE, RecoilDef, Shot,
+    WeaponDef, WeaponState, WeaponTable, shot_direction, view_direction, weapon_bit, weapon_step,
 };
 
 /// Health of a freshly spawned player, and the cap of normal health pickups.
@@ -66,5 +65,6 @@ pub fn absorb_damage(damage: u8, armor: u8) -> (u8, u8) {
     (damage - armor_loss, armor_loss)
 }
 
-/// Ticks a dead player waits before respawning: 3 s at 64 Hz.
+/// Ticks a dead player waits before respawning by default: 3 s at 64 Hz. Game modes
+/// change it (`lg_game::rules::RespawnRules`).
 pub const RESPAWN_TICKS: u32 = 192;

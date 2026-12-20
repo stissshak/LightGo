@@ -1,4 +1,4 @@
-//! `#[derive(Reflect)]` for `lg_reflect`.
+//! `#[derive(Reflect)]` and `#[derive(Replicate)]` for `lg_reflect`.
 //!
 //! How a derive macro works: rustc hands us the tokens of the struct/enum the attribute
 //! is on; `syn` parses them into a syntax tree (`DeriveInput`); we walk the fields and use
@@ -17,6 +17,18 @@ use syn::{
     Attribute, Data, DeriveInput, Expr, ExprLit, Fields, Lit, LitStr, Meta, Token, Type,
     parse_macro_input, parse_quote,
 };
+
+mod replicate;
+
+/// Derive `lg_reflect::replicate::Replicate` (+ `NetField`): the type's binary encoding
+/// for snapshots and its stable network name. See `lg_reflect::replicate`.
+#[proc_macro_derive(Replicate, attributes(replicate))]
+pub fn derive_replicate(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    replicate::expand(input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
 /// Derive `lg_reflect::Reflect`. See the `lg_reflect` crate docs.
 #[proc_macro_derive(Reflect, attributes(reflect))]
