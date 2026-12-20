@@ -32,9 +32,13 @@
 //! that names the `lg_reflect` crate, so a game that derives it lists `lg_reflect` as a
 //! direct dependency (the template does).
 //!
+//! Gameplay (docs/learn/24-gameplay-framework.md): weapons as data
+//! ([`Game::with_weapons_file`]), server-side rule hooks ([`GamePlugin`]'s `on_*`
+//! methods, [`lg_game::rules`]), game modes ([`lg_fpskit`]: Deathmatch, Team Deathmatch)
+//! and replicated components (`#[derive(Replicate)]`).
+//!
 //! Stability: everything here may change between engine versions while Stage 3 is in
-//! progress; the doc page lists what is missing (server-side rule hooks, HUD hooks,
-//! weapons as data, hot reload, packaging).
+//! progress; the doc page lists what is missing (HUD hooks, packaging, ...).
 
 mod server;
 
@@ -43,6 +47,7 @@ pub use lg_command;
 pub use lg_core;
 pub use lg_ecs;
 pub use lg_engine;
+pub use lg_fpskit;
 pub use lg_game;
 pub use lg_math;
 pub use lg_net;
@@ -55,11 +60,15 @@ pub use server::run_server;
 pub mod prelude {
     pub use lg_command::Name;
     pub use lg_ecs::{Entity, World};
-    pub use lg_engine::combat::Loadout;
+    pub use lg_engine::combat::{Loadout, WeaponTable};
     pub use lg_engine::{MaterialOverride, StaticMesh};
+    pub use lg_fpskit::GameModeExt;
     pub use lg_game::project::{Game, GamePlugin};
+    pub use lg_game::rules::{
+        DamageEvent, DamageVerdict, KillEvent, ModeConfig, ServerCtx, TriggerEvent,
+    };
     pub use lg_math::{Quat, Transform, Vec3};
-    pub use lg_reflect::{Reflect, TypeRegistry};
+    pub use lg_reflect::{Reflect, ReplicaRegistry, Replicate, TypeRegistry};
 }
 
 /// The game window (offline play, `--connect host:port`, `--remote`): see the `lg_client`

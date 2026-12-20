@@ -63,6 +63,7 @@ pub mod replicate;
 pub mod rules;
 pub mod server;
 pub mod spawn;
+pub mod testing;
 
 pub use bot::{AimBot, BotConfig};
 pub use client::{NetSession, NetStatus, OwnView};

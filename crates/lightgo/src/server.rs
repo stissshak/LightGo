@@ -103,6 +103,23 @@ pub fn run_server(game: Game, args: Vec<String>) -> Result<()> {
 
     let mut server = GameServer::new(transport, world);
     server.set_volumes(volumes);
+    // Volume names for the game's `on_trigger` hooks ("jump pad A", "goal red", ...).
+    server.set_volume_names(lg_game::level_volume_names(&level)?);
+    let welcome = server.welcome();
+    log::info!(
+        "Rules: {} weapon(s) ({}), {} replicated component type(s), {} plugin(s); content hash {:#018x}",
+        welcome.weapons.len(),
+        welcome
+            .weapons
+            .weapons
+            .iter()
+            .map(|w| w.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        welcome.components.len(),
+        game.plugins.len(),
+        welcome.content_hash()
+    );
     // Pickup items: numbered the same way on both sides (same file, entity order).
     server.set_pickups(lg_game::level_pickups(&level)?);
     // Opt-in only on the server (see the module docs).
@@ -203,10 +220,11 @@ fn reload_level_if_changed(
     }
     let loaded = lg_game::load_level(level_path).and_then(|level| {
         let (world, volumes) = lg_game::level_simulation(&level)?;
-        Ok((world, volumes, lg_game::level_pickups(&level)?))
+        let names = lg_game::level_volume_names(&level)?;
+        Ok((world, volumes, lg_game::level_pickups(&level)?, names))
     });
     match loaded {
-        Ok((world, volumes, pickups)) => {
+        Ok((world, volumes, pickups, names)) => {
             log::info!(
                 "Hot reload: {} reloaded ({} collision box(es)); clients must reload it too",
                 level_path.display(),
@@ -215,6 +233,7 @@ fn reload_level_if_changed(
             server.set_level(world);
             server.set_volumes(volumes);
             server.set_pickups(pickups);
+            server.set_volume_names(names);
         }
         Err(e) => log::warn!(
             "Hot reload of {} failed, keeping the old level: {e:#}",
@@ -254,6 +273,13 @@ fn report(server: &mut GameServer, ticks: u32) {
             r.kills,
             r.deaths
         );
+    }
+    // The match (only with a game mode installed).
+    let board = lg_game::Scoreboard::from_world(server.game_world());
+    if board.state.is_some() {
+        for line in board.lines(server.current_tick(), TICK_RATE_HZ, None) {
+            log::info!("  {line}");
+        }
     }
 }
 

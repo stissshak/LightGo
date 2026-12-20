@@ -1613,6 +1613,7 @@ dependencies = [
  "lg_ecs",
  "lg_editor",
  "lg_engine",
+ "lg_fpskit",
  "lg_game",
  "lg_math",
  "lg_net",

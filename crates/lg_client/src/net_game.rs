@@ -206,6 +206,22 @@ impl Session for NetGame {
         if !matches!(self.session.status(), NetStatus::Playing(_)) {
             return;
         }
+        // The match (replicated `MatchState` + scores; nothing without a game mode).
+        let board = self.session.scoreboard();
+        if board.state.is_some() {
+            let now = self
+                .session
+                .replication()
+                .current_tick()
+                .unwrap_or_default();
+            let lines = board.lines(now, lg_game::TICK_RATE_HZ, self.session.player_id());
+            hud.match_line = lines.first().cloned().unwrap_or_default();
+            hud.show_scoreboard = board
+                .state
+                .as_ref()
+                .is_some_and(|m| m.phase == lg_game::MatchPhase::Ended);
+            hud.scoreboard = lines;
+        }
         let c = self.session.hud();
         let me = c.player_id;
         let name = |id: u32| {
