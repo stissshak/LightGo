@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 log.workspace = true
 env_logger.workspace = true
+# The packaged game's manifest (`package.rs`, `lightgo-package.json`).
+serde_json.workspace = true
 
 [lints]
 workspace = true

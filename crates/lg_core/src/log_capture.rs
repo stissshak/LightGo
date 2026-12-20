@@ -141,6 +141,22 @@ pub fn tail(query: &LogQuery) -> Vec<LogLine> {
     out
 }
 
+/// The last `lines` captured lines, oldest first, or nothing if the buffer is busy.
+///
+/// For the crash reporter (`crate::ship`): a panic hook runs on the panicking thread, and
+/// if that thread panicked *while holding* the buffer's lock, [`tail`] would wait for
+/// itself forever. `try_lock` gives up instead.
+#[must_use]
+pub fn try_tail(lines: usize) -> Vec<LogLine> {
+    let r = match RING.try_lock() {
+        Ok(r) => r,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+    };
+    let skip = r.lines.len().saturating_sub(lines);
+    r.lines.iter().skip(skip).cloned().collect()
+}
+
 /// Sequence number the next line will get (= total lines ever captured).
 #[must_use]
 pub fn next_seq() -> u64 {

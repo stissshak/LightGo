@@ -11,6 +11,20 @@
 //! Each file also has an environment variable that overrides its full path (tests,
 //! automation, several profiles side by side).
 //!
+//! A **packaged game** (`crate::package`) keeps its files in a subfolder named after its
+//! id (`~/.config/lightgo/my_game/client_settings.json`): two games made with LightGo on
+//! one machine must not share (and overwrite) each other's settings. Developer builds keep
+//! the shared folder above.
+//!
+//! [`user_data_dir`] is the matching folder for files that are not settings: a packaged
+//! game's log file and crash reports (`crate::ship`).
+//!
+//! | OS      | data folder                                                |
+//! |---------|------------------------------------------------------------|
+//! | Windows | `%LOCALAPPDATA%\LightGo\<id>\`                          |
+//! | Linux   | `$XDG_DATA_HOME/lightgo/<id>/` (default `~/.local/share/lightgo/<id>/`) |
+//! | macOS   | `~/Library/Application Support/LightGo/<id>/`              |
+//!
 //! Why environment variables and not a crate like `dirs`: those three rules are all it
 //! would do for us, and every dependency is code to audit and compile.
 
@@ -21,15 +35,45 @@ use std::path::PathBuf;
 /// is no config folder (no `HOME` / `APPDATA`).
 #[must_use]
 pub fn user_config_file(file_name: &str, override_env: &str) -> Option<PathBuf> {
-    let var = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
     if let Some(p) = var(override_env) {
         return Some(p);
     }
-    let dir = if cfg!(windows) {
+    let dir = config_base()?;
+    let dir = match crate::package::current() {
+        Some(pkg) => dir.join(&pkg.manifest.id),
+        None => dir,
+    };
+    Some(dir.join(file_name))
+}
+
+/// The folder for a game's non-settings files (logs, crash reports): see the module
+/// docs' second table. `id` is the game's id (`PackageManifest::id`). `None` without a
+/// home folder.
+#[must_use]
+pub fn user_data_dir(id: &str) -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA")
+            .or_else(|| var("APPDATA"))
+            .map(|d| d.join("LightGo"))
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|h| h.join("Library/Application Support/LightGo"))
+    } else {
+        var("XDG_DATA_HOME")
+            .or_else(|| var("HOME").map(|h| h.join(".local/share")))
+            .map(|d| d.join("lightgo"))
+    };
+    base.map(|b| b.join(crate::package::safe_id(id)))
+}
+
+fn var(k: &str) -> Option<PathBuf> {
+    std::env::var_os(k)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The shared settings folder (first table of the module docs).
+fn config_base() -> Option<PathBuf> {
+    if cfg!(windows) {
         var("APPDATA").map(|d| d.join("LightGo"))
     } else if cfg!(target_os = "macos") {
         var("HOME").map(|h| h.join("Library/Application Support/LightGo"))
@@ -37,8 +81,7 @@ pub fn user_config_file(file_name: &str, override_env: &str) -> Option<PathBuf> 
         var("XDG_CONFIG_HOME")
             .or_else(|| var("HOME").map(|h| h.join(".config")))
             .map(|d| d.join("lightgo"))
-    };
-    dir.map(|d| d.join(file_name))
+    }
 }
 
 #[cfg(test)]
@@ -51,6 +94,9 @@ mod tests {
         // which exists on every CI and dev machine (HOME or APPDATA).
         if let Some(p) = user_config_file("x_settings.json", "LIGHTGO_TEST_UNSET_VARIABLE") {
             assert!(p.ends_with("x_settings.json"), "{}", p.display());
+        }
+        if let Some(d) = user_data_dir("My Game") {
+            assert!(d.ends_with("my_game"), "{}", d.display());
         }
     }
 }
