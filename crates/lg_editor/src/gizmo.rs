@@ -78,8 +78,22 @@
 //!
 //! The handles are drawn with egui's painter, in 2D, over the ray-traced image: a gizmo
 //! must always be visible, never hidden behind the geometry it moves.
+//!
+//! ## Several entities: a virtual pivot
+//!
+//! With a multi-selection the gizmo sits on a **pivot**: the center of the selection or
+//! the active entity (toolbar), oriented like the active entity. The drag math above
+//! runs unchanged on that pivot transform; each frame the change of the pivot
+//! (`lg_command::multi::GroupDelta::between(start, now)`) is applied to every selected
+//! entity's *start* transform (`apply_group_delta`): rotation swings positions around the
+//! pivot and turns the entities, scale spreads positions out from it. Always from the
+//! start transforms, never incrementally, so no rounding error accumulates over a long
+//! drag. Each frame is one `batch` of `set_component`s, and `History` merges a batch with
+//! the same entities into the same open step: still one undo step per drag. "Individual"
+//! pivot = every entity rotates and scales about its own origin.
 
 use egui::{Color32, CursorIcon, Pos2, Stroke};
+use lg_command::multi::{GroupDelta, apply_group_delta};
 use lg_command::{Command, EntityRef};
 use lg_math::{Quat, Transform, Vec2, Vec3};
 use lg_reflect::{Reflect, Value};
@@ -482,10 +496,42 @@ pub enum DragKind {
     Scale(ScaleDrag),
 }
 
-/// A drag of one entity's `Transform`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// What the gizmo moves: one entity, or a group around a pivot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GizmoTarget {
+    /// The (top-level) entities and their transforms now.
+    pub entities: Vec<(u64, Transform)>,
+    /// Where the gizmo sits. For one entity: exactly its transform (the classic
+    /// single-entity gizmo). For a group: the pivot point, the active entity's rotation,
+    /// unit scale.
+    pub pivot: Transform,
+    /// Group only: rotate and scale each entity about its own origin.
+    pub individual: bool,
+}
+
+impl GizmoTarget {
+    /// The gizmo for one entity.
+    #[must_use]
+    pub fn single(id: u64, t: Transform) -> Self {
+        Self {
+            entities: vec![(id, t)],
+            pivot: t,
+            individual: false,
+        }
+    }
+
+    fn same_entities(&self, other: &[(u64, Transform)]) -> bool {
+        self.entities.len() == other.len()
+            && self.entities.iter().zip(other).all(|(a, b)| a.0 == b.0)
+    }
+}
+
+/// A drag of the gizmo: the entities' and the pivot's transforms when it started, and
+/// the handle math.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Drag {
-    pub entity: u64,
+    /// The target as it was when the drag started.
+    pub start: GizmoTarget,
     pub kind: DragKind,
 }
 
@@ -541,14 +587,47 @@ impl Drag {
         }
     }
 
-    /// The `set_field` that puts `value` into the dragged field.
+    /// The command that puts `value` (the pivot's new translation, rotation or scale)
+    /// into effect: one entity's `set_field` (exactly the single-entity gizmo), or for a
+    /// group a `batch` of `set_component`s computed from the start transforms (see the
+    /// module docs).
     #[must_use]
     pub fn command(&self, value: Value) -> Command {
-        Command::SetField {
-            entity: EntityRef::Id(self.entity),
-            component: "Transform".into(),
-            path: self.mode().field().into(),
-            value,
+        let start = &self.start;
+        if let [(id, _)] = start.entities.as_slice() {
+            return Command::SetField {
+                entity: EntityRef::Id(*id),
+                component: "Transform".into(),
+                path: self.mode().field().into(),
+                value,
+            };
+        }
+        let mut now = start.pivot;
+        match self.mode() {
+            GizmoMode::Translate => {
+                now.translation = Vec3::from_value(&value).unwrap_or(now.translation);
+            }
+            GizmoMode::Rotate => now.rotation = Quat::from_value(&value).unwrap_or(now.rotation),
+            GizmoMode::Scale => now.scale = Vec3::from_value(&value).unwrap_or(now.scale),
+        }
+        let delta = GroupDelta::between(&start.pivot, &now);
+        Command::Batch {
+            commands: start
+                .entities
+                .iter()
+                .map(|(id, t)| {
+                    let pivot = if start.individual {
+                        t.translation
+                    } else {
+                        start.pivot.translation
+                    };
+                    Command::SetComponent {
+                        entity: EntityRef::Id(*id),
+                        component: "Transform".into(),
+                        value: apply_group_delta(t, pivot, &delta).to_value(),
+                    }
+                })
+                .collect(),
         }
     }
 }
@@ -842,17 +921,23 @@ impl GizmoState {
         ui: &egui::Ui,
         cx: &ViewportCtx<'_>,
         doc: &mut Doc,
-        selected: Option<(u64, Transform)>,
+        target: Option<&GizmoTarget>,
         snaps: &SnapSettings,
     ) -> GizmoOutput {
         let mut out = GizmoOutput::default();
-        let Some((id, t)) = selected else {
+        let Some(target) = target else {
             self.drag = None;
             return out;
         };
-        if self.drag.is_some_and(|d| d.entity != id) {
+        // The selection changed under the drag (an MCP edit, undo): drop it.
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|d| !d.start.same_entities(&target.entities))
+        {
             self.drag = None;
         }
+        let t = target.pivot;
         let pt = |p: Pos2| Vec2::new(p.x, p.y);
         let to_screen = |ndc: Vec2| pt((cx.to_screen)(ndc));
         // Scale is always along the local axes (see the module docs).
@@ -863,7 +948,7 @@ impl GizmoState {
         };
         // While dragging, draw the handles where the drag started: a rotation would
         // otherwise spin the local axes (and its own ring) under the cursor.
-        let rotation = match self.drag.map(|d| d.kind) {
+        let rotation = match self.drag.as_ref().map(|d| d.kind) {
             Some(DragKind::Rotate(r)) => r.start,
             _ => t.rotation,
         };
@@ -910,7 +995,10 @@ impl GizmoState {
                     )),
                     _ => None,
                 };
-                self.drag = kind.map(|kind| Drag { entity: id, kind });
+                self.drag = kind.map(|kind| Drag {
+                    start: target.clone(),
+                    kind,
+                });
                 out.busy = true;
             }
         }
@@ -946,12 +1034,12 @@ impl GizmoState {
         }
 
         // ---- draw ----
-        let active = self.drag.map(|d| d.handle());
+        let active = self.drag.as_ref().map(Drag::handle);
         draw(cx.painter, self.mode, &shapes, hover, active);
         if let Some(Drag {
             kind: DragKind::Rotate(r),
             ..
-        }) = self.drag
+        }) = self.drag.as_ref()
             && let Some(p) = cx.response.interact_pointer_pos()
         {
             // The vector being measured, and the angle so far.
@@ -1460,7 +1548,7 @@ mod tests {
     fn scale_drag(gizmo: &mut GizmoState, doc: &mut Doc, id: u64, frames: u32) {
         let start = transform(doc, id);
         gizmo.drag = Some(Drag {
-            entity: id,
+            start: GizmoTarget::single(id, start),
             kind: DragKind::Scale(ScaleDrag::begin_uniform(
                 start.translation,
                 start.scale,
@@ -1501,7 +1589,7 @@ mod tests {
 
         // A rotate drag right after is its own step.
         gizmo.drag = Some(Drag {
-            entity: id,
+            start: GizmoTarget::single(id, after),
             kind: DragKind::Rotate(
                 RotateDrag::begin(
                     1,
@@ -1555,6 +1643,59 @@ mod tests {
         scale_drag(&mut gizmo, &mut doc, id, 0);
         gizmo.cancel(&mut doc).unwrap();
         assert_eq!(transform(&doc, id), before);
+    }
+
+    /// A group drag around the selection's center: positions spread out from the pivot,
+    /// every entity scales, one undo step for the lot.
+    #[test]
+    fn group_drag_scales_around_the_pivot_in_one_undo_step() {
+        let (mut doc, a) = doc_with_crate();
+        doc.execute(
+            &Command::from_json(
+                r#"{"op": "spawn", "name": "crate_b", "components": {
+                "Transform": {"translation": [5, 0.5, -2]}, "BoxCollider": {}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let b = lg_command::identity::id_of(
+            doc.world(),
+            lg_command::identity::find_by_name(doc.world(), "crate_b")[0],
+        )
+        .unwrap();
+        let (ta, tb) = (transform(&doc, a), transform(&doc, b));
+        let center = (ta.translation + tb.translation) * 0.5;
+        let target = GizmoTarget {
+            entities: vec![(a, ta), (b, tb)],
+            pivot: Transform::from_translation(center),
+            individual: false,
+        };
+        let steps = doc.history().undo_labels().count();
+        let mut gizmo = GizmoState::default();
+        gizmo.drag = Some(Drag {
+            start: target,
+            kind: DragKind::Scale(ScaleDrag::begin_uniform(center, Vec3::ONE, Vec2::ZERO)),
+        });
+        for f in 1..=10 {
+            let input = DragInput {
+                ray: (Vec3::ZERO, Vec3::NEG_Z),
+                cursor: Vec2::new(f as f32 * 12.0, 0.0),
+                snap: false,
+            };
+            gizmo
+                .drag_frame(&mut doc, &input, &SnapSettings::default())
+                .unwrap();
+        }
+        gizmo.finish(&mut doc);
+        let (na, nb) = (transform(&doc, a), transform(&doc, b));
+        // x2 around the center: 4 m apart -> 8 m apart, sizes doubled.
+        assert!(approx(nb.translation - na.translation, Vec3::new(8.0, 0.0, 0.0)));
+        assert!(approx(na.scale, ta.scale * 2.0), "{}", na.scale);
+        assert!(approx((na.translation + nb.translation) * 0.5, center));
+        assert_eq!(doc.history().undo_labels().count(), steps + 1);
+        doc.undo().unwrap();
+        assert_eq!(transform(&doc, a), ta);
+        assert_eq!(transform(&doc, b), tb);
     }
 
     /// `BoxCollider` is in local space: scaling the Transform with the gizmo scales the
