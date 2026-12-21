@@ -432,7 +432,10 @@ mod tests {
                 .is_err()
         );
         assert_eq!(ExposureMode::from_name(" AUTO "), Some(ExposureMode::Auto));
-        assert_eq!(ExposureMode::from_name("manual"), Some(ExposureMode::Manual));
+        assert_eq!(
+            ExposureMode::from_name("manual"),
+            Some(ExposureMode::Manual)
+        );
         assert_eq!(ExposureMode::from_name("eye"), None);
     }
 
@@ -459,7 +462,10 @@ mod tests {
             .unwrap()
             .insert(&mut world, copy, &value)
             .unwrap();
-        assert_eq!(world.get::<ExposureZone>(copy), world.get::<ExposureZone>(e));
+        assert_eq!(
+            world.get::<ExposureZone>(copy),
+            world.get::<ExposureZone>(e)
+        );
         // world_exposure sees it (Auto or not: zones are resolved either way).
         let p = world_exposure(&world, Vec3::new(1.0, 2.0, 3.0));
         assert_eq!(p.min_ev, -3.0);

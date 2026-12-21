@@ -41,7 +41,9 @@ emissive surfaces (probe rays see all three, but never the lights directly).
 What restarts the average: any camera move (beyond 1e-5 in a matrix element, so a still
 camera recomputed every frame does not count), a resize, max bounces, the diffuse-only
 switch, and any change of the scene: instance transforms, material overrides, lights, sky
-colors, a new level or mesh. What does *not*: exposure (applied after accumulation),
+colors, a new level or mesh. What does *not*: exposure (applied after accumulation;
+with Auto exposure the EV is frozen at the real-time value while the reference shows,
+docs/learn/30),
 the sample cap, flipping to the real-time image and back at the same spot (the
 accumulation image is untouched meanwhile, so the samples are still there).
 

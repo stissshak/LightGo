@@ -85,8 +85,8 @@ pub fn histogram_mean_log2(histogram: &[u32], low: f32, high: f32) -> Option<f32
         return None;
     }
     let lo = total * f64::from(low.clamp(0.0, 100.0)) / 100.0;
-    let hi = total * f64::from(high.clamp(0.0, 100.0)).max(f64::from(low.clamp(0.0, 100.0)))
-        / 100.0;
+    let hi =
+        total * f64::from(high.clamp(0.0, 100.0)).max(f64::from(low.clamp(0.0, 100.0))) / 100.0;
     let mut below = 0.0;
     let mut sum = 0.0;
     let mut count = 0.0;
@@ -161,7 +161,9 @@ mod tests {
             "const float EXPOSURE_MAX_LOG2 = {:.1};",
             HISTOGRAM_MAX_LOG2
         ));
-        has(&format!("const float EXPOSURE_WEIGHT_UNITS = {WEIGHT_UNITS}.0;"));
+        has(&format!(
+            "const float EXPOSURE_WEIGHT_UNITS = {WEIGHT_UNITS}.0;"
+        ));
         has(&format!(
             "const float EXPOSURE_CALIBRATION = {CALIBRATION_LUMINANCE};"
         ));
@@ -221,8 +223,14 @@ mod tests {
         assert_eq!(histogram_mean_log2(&h, 50.0, 90.0), None);
         // One bin: the mean is its center whatever the window.
         h[30] = 100;
-        assert_eq!(histogram_mean_log2(&h, 50.0, 90.0), Some(bin_center_log2(30)));
-        assert_eq!(histogram_mean_log2(&h, 0.0, 100.0), Some(bin_center_log2(30)));
+        assert_eq!(
+            histogram_mean_log2(&h, 50.0, 90.0),
+            Some(bin_center_log2(30))
+        );
+        assert_eq!(
+            histogram_mean_log2(&h, 0.0, 100.0),
+            Some(bin_center_log2(30))
+        );
         // Half black (bin 0), half bin 40: the full window averages both; the window
         // 50..90 skips the dark half entirely.
         let mut h = [0u32; HISTOGRAM_BINS];
@@ -230,17 +238,21 @@ mod tests {
         h[40] = 500;
         let full = histogram_mean_log2(&h, 0.0, 100.0).unwrap();
         assert!((full - (bin_center_log2(0) + bin_center_log2(40)) / 2.0).abs() < 1e-5);
-        assert_eq!(histogram_mean_log2(&h, 50.0, 90.0), Some(bin_center_log2(40)));
+        assert_eq!(
+            histogram_mean_log2(&h, 50.0, 90.0),
+            Some(bin_center_log2(40))
+        );
         // A bright outlier above the high cut (the sun) does not move the mean.
         let mut h = [0u32; HISTOGRAM_BINS];
         h[20] = 950;
         h[63] = 50;
-        assert_eq!(histogram_mean_log2(&h, 0.0, 90.0), Some(bin_center_log2(20)));
+        assert_eq!(
+            histogram_mean_log2(&h, 0.0, 90.0),
+            Some(bin_center_log2(20))
+        );
         // Straddling bins count with the part inside the window.
         let mut h = [0u32; HISTOGRAM_BINS];
-        for b in 1..=4 {
-            h[b] = 10;
-        }
+        h[1..=4].fill(10);
         // Cumulative 0-10 bin 1, 10-20 bin 2, 20-30 bin 3, 30-40 bin 4. Window 10..30
         // (25%..75%) = bins 2 and 3 equally.
         let m = histogram_mean_log2(&h, 25.0, 75.0).unwrap();
@@ -249,7 +261,10 @@ mod tests {
         let m = histogram_mean_log2(&h, 37.5, 62.5).unwrap();
         assert!((m - (bin_center_log2(2) + bin_center_log2(3)) / 2.0).abs() < 1e-5);
         // low == high: the bin at that percentile.
-        assert_eq!(histogram_mean_log2(&h, 60.0, 60.0), Some(bin_center_log2(3)));
+        assert_eq!(
+            histogram_mean_log2(&h, 60.0, 60.0),
+            Some(bin_center_log2(3))
+        );
     }
 
     #[test]

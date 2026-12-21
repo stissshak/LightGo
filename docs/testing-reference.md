@@ -71,6 +71,9 @@ Give the reference a few hundred samples first; under ~64 spp noise hides the de
   animated model, a network correction of your own player. In online play or with bots
   it may never converge; use local play without bots (the default) or the editor.
 - The image is the same tone mapping and exposure as real time; the exposure can be
-  changed without losing samples.
+  changed without losing samples. With Auto exposure (gi_demo) the EV is frozen while
+  the reference shows: switch with F7 from the real-time view so it keeps the real-time
+  EV. Started directly with `LIGHTGO_RENDER_MODE=reference` it begins at EV 0 (clamped);
+  `LIGHTGO_EXPOSURE_EV=-2` locks both modes to the same value.
 - No validation-layer errors are expected (`cargo run` debug builds load the layer).
   Report any you see.

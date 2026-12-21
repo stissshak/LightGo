@@ -48,7 +48,8 @@ use crate::denoise::history::{
 };
 use crate::denoise::pass::{
     DEPTH_NORMAL_FORMAT, DenoiseImages, DenoisePush, Denoiser, FLAG_AUTO_EXPOSURE, FLAG_GRADIENT,
-    FLAG_METER, FLAG_METER_CENTER, FLAG_RESET, FLAG_RESOLVED, MOTION_FORMAT, PING, PONG, Pass, record_compute_barrier,
+    FLAG_METER, FLAG_METER_CENTER, FLAG_RESET, FLAG_RESOLVED, MOTION_FORMAT, PING, PONG, Pass,
+    record_compute_barrier,
 };
 use crate::denoise::{DenoiseSettings, MAX_HISTORY, MOMENTS_ALPHA, math as dmath};
 use crate::dynamic::{
@@ -392,7 +393,8 @@ impl Renderer {
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         let denoiser = Denoiser::new(&device)?;
-        let exposure = ExposurePass::new(&device, &allocator, denoiser.set_layout, FRAMES_IN_FLIGHT)?;
+        let exposure =
+            ExposurePass::new(&device, &allocator, denoiser.set_layout, FRAMES_IN_FLIGHT)?;
         denoiser.write_exposure_buffer(exposure.state.buffer);
         let post = PostProcessor::new(&device, &allocator, denoiser.set_layout)?;
         let trace_pass = TracePass::new(
@@ -1389,17 +1391,20 @@ impl Renderer {
         // move the exposure: it is frozen there, see below).
         let exposure_flags = match self.auto_exposure {
             Some(auto) => {
-                (if self.exposure_valid { FLAG_AUTO_EXPOSURE } else { 0 })
-                    | if reference {
-                        0
-                    } else {
-                        FLAG_METER
-                            | if auto.metering == Metering::CenterWeighted {
-                                FLAG_METER_CENTER
-                            } else {
-                                0
-                            }
-                    }
+                (if self.exposure_valid {
+                    FLAG_AUTO_EXPOSURE
+                } else {
+                    0
+                }) | if reference {
+                    0
+                } else {
+                    FLAG_METER
+                        | if auto.metering == Metering::CenterWeighted {
+                            FLAG_METER_CENTER
+                        } else {
+                            0
+                        }
+                }
             }
             None => 0,
         };
@@ -1458,16 +1463,20 @@ impl Renderer {
                 .exposure_last
                 .map_or(0.0, |last| (now - last).as_secs_f32());
             self.exposure_last = Some(now);
-            // Reference mode: frozen (the EV the real-time image had at this spot). A
-            // pending reset waits for the next real-time frame, which meters.
+            // Reference mode: frozen (the EV the real-time image had at this spot). If no
+            // real-time frame was ever metered (started in reference mode, or a new level),
+            // the reset still happens, without a meter (the reference's first frames are
+            // nearly black: measured, they meter about EV -15): the shader then starts at
+            // EV 0 clamped to the range, so a locked range (min == max,
+            // LIGHTGO_EXPOSURE_EV) is exact here too.
             let frozen = reference;
-            let flags = if frozen {
-                crate::exposure::pass::FLAG_FROZEN
-            } else if self.exposure_reset {
-                crate::exposure::pass::FLAG_RESET
-            } else {
-                0
-            };
+            let mut flags = 0;
+            if frozen {
+                flags |= crate::exposure::pass::FLAG_FROZEN;
+            }
+            if self.exposure_reset {
+                flags |= crate::exposure::pass::FLAG_RESET;
+            }
             self.exposure.record(
                 cmd,
                 self.denoiser.set,
@@ -1485,10 +1494,8 @@ impl Renderer {
                 },
                 self.frame_index,
             );
-            if !frozen {
-                self.exposure_reset = false;
-                self.exposure_valid = true;
-            }
+            self.exposure_reset = false;
+            self.exposure_valid = true;
             if let Some(timer) = &mut self.gpu_timer {
                 timer.mark(cmd, self.frame_index, "exposure");
             }

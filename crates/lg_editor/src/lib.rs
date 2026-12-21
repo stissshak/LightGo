@@ -1298,7 +1298,8 @@ impl LightGather {
         );
         // Exposure (docs/learn/30): Manual, or Auto with the camera's ExposureZones
         // blended in.
-        renderer.set_auto_exposure(auto_exposure(&lg_engine::world_exposure(world, camera)).as_ref());
+        renderer
+            .set_auto_exposure(auto_exposure(&lg_engine::world_exposure(world, camera)).as_ref());
     }
 }
 

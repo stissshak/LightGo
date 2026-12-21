@@ -86,6 +86,14 @@ This supersedes the stage order below where they differ; the stage sections rema
   CI `package` job (Linux + Windows artifacts). See docs/learn/26-packaging.md. Still open:
   AppImage/installers, code signing, cross-compiling to Windows (needs MinGW, untested).
 
+- Rendering, exposure and sky light (2026-12-21): `Environment.sky_light` (closed
+  levels: no sky lighting at all; gi_demo uses it), auto exposure (GPU histogram,
+  center-weighted percentile metering, asymmetric adaptation, min/max EV, compensation,
+  `ExposureZone`s with an editor gizmo, frozen in reference mode, F3 readout). See
+  docs/learn/30. Still open: local exposure (UE5-style), a metering mask, a histogram
+  debug view; the remaining real-time vs reference GI gap in gi_demo is DDGI smearing and
+  leaks (docs/learn/20), not the ambient.
+
 ### Decided
 - "Bigger" first means more features for game makers (2026-12-14).
 

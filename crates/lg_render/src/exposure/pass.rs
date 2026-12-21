@@ -197,9 +197,15 @@ impl ExposurePass {
                 &bytes,
             );
             d.cmd_dispatch(cmd, 1, 1, 1);
-            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&to_copy));
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_copy),
+            );
             d.cmd_copy_buffer(cmd, self.state.buffer, self.readbacks[slot].buffer, &region);
-            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&to_host));
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_host),
+            );
         }
         self.written[slot] = Some(push.flags & FLAG_FROZEN != 0);
     }

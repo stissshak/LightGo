@@ -260,6 +260,18 @@ replace the hemisphere ambient in `indirect_light`; GI goes to `lit_base` (not d
 Tiles are 8x8 for both atlases (`GI_DISTANCE_TEXELS` 8 on purpose: measured, see the doc).
 Demo + round-trip test: `scenes/gi_demo.json` (`lg_game` level.rs `gi_demo_world`).
 
+**Exposure / sky light** (`docs/learn/30-exposure-and-sky-light.md`): `Environment.sky_light`
+(false = `env_horizon.w` 0: no hemisphere ambient, secondary rays see black; CPU-side,
+`lg_render::lights::sky_light_strength`), `Environment.exposure_mode` Manual/Auto +
+`exposure_*` limits, `ExposureZone` component (`lg_engine::exposure`, `world_exposure(world,
+camera)`), apps call `Renderer::set_auto_exposure(Option<&AutoExposure>)` per frame.
+Renderer: `crates/lg_render/src/exposure/` (`math.rs` CPU copies + tests, `pass.rs` state
+buffer = denoise set binding 14, adapt pipeline, readbacks). The composite meters a 64-bin
+log2 histogram (`FLAG_METER`), `exposure_adapt.comp` adapts (timer `exposure`), frozen in
+reference mode. Constants are duplicated in `lg_engine::exposure`, `exposure/math.rs` and
+`shaders/exposure_common.glsl` (tests compare them). Client `LIGHTGO_EXPOSURE`,
+`LIGHTGO_EXPOSURE_EV`, `LIGHTGO_SKY_LIGHT`.
+
 **Arena volumes** (`docs/learn/16-arena-gameplay-volumes.md`, `crates/lg_engine/src/gameplay.rs`,
 `crates/lg_game/src/gameplay.rs`): `TriggerVolume` + `JumpPad` / `Teleporter` (destination
 by entity `Name`, exit faces its -Z). Applied right after `step` by `step_with_volumes` on

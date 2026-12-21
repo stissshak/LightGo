@@ -30,8 +30,8 @@ use lg_ecs::World;
 use lg_math::Transform;
 use lg_reflect::{ReflectWorldExt, TypeRegistry};
 
-use crate::gameplay::{JumpPad, Teleporter, TriggerVolume};
 use crate::exposure::ExposureZone;
+use crate::gameplay::{JumpPad, Teleporter, TriggerVolume};
 use crate::gi::GiVolume;
 use crate::interp::{Camera, PreviousTransform};
 use crate::level::{BoxCollider, MaterialOverride, StaticMesh};

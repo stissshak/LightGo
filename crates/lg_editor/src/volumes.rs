@@ -28,8 +28,8 @@ use egui::{Color32, Pos2, Stroke};
 use lg_command::{Command, EntityId};
 use lg_ecs::World;
 use lg_engine::{
-    Aabb, BoxCollider, ExposureZone, GiVolume, JumpPad, MaterialOverride, Pickup, PickupKind, Teleporter,
-    TriggerVolume,
+    Aabb, BoxCollider, ExposureZone, GiVolume, JumpPad, MaterialOverride, Pickup, PickupKind,
+    Teleporter, TriggerVolume,
 };
 use lg_math::{Transform, Vec2, Vec3, Vec4};
 use lg_reflect::{Map, Reflect, Value};
@@ -488,7 +488,10 @@ pub fn draw_overlays(
         );
         let blend = zone.blend_distance.max(0.0);
         if blend > 0.0 {
-            let outer = Aabb::new(inner.min - Vec3::splat(blend), inner.max + Vec3::splat(blend));
+            let outer = Aabb::new(
+                inner.min - Vec3::splat(blend),
+                inner.max + Vec3::splat(blend),
+            );
             draw_lines(
                 painter,
                 view,

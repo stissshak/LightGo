@@ -257,10 +257,7 @@ impl LightingState {
             // something reads it (hemisphere ambient, the sky seen by probe, reflection
             // and reference rays, rough reflections of the sky); camera rays drawing the
             // sky do not. So `sky_light: false` is one zero here.
-            horizon: env
-                .horizon_color
-                .extend(sky_light_strength(env))
-                .to_array(),
+            horizon: env.horizon_color.extend(sky_light_strength(env)).to_array(),
             ground: env.ground_color.extend(0.0).to_array(),
             ambient_sky: env.ambient_sky_color.extend(0.0).to_array(),
             ambient_ground: env.ambient_ground_color.extend(0.0).to_array(),

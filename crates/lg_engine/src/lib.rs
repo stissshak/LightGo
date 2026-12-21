@@ -67,12 +67,12 @@ pub mod render_settings;
 pub mod sim_math;
 
 pub use app::{App, AppExit, CurrentTick, FixedDt, FrameAlpha, FrameDt, FrameTicks, Plugin, Stage};
+pub use exposure::{
+    ExposureMode, ExposureParams, ExposureZone, Metering, resolve_exposure, world_exposure,
+};
 pub use gameplay::{
     GameplayVolumes, JumpPad, Teleporter, TriggerVolume, VolumeEffect, VolumeHit, apply_volumes,
     step_with_volumes,
-};
-pub use exposure::{
-    ExposureMode, ExposureParams, ExposureZone, Metering, resolve_exposure, world_exposure,
 };
 pub use gi::{GiSource, GiVolume, ProbeGrid, gi_source};
 pub use input::{Buttons, InputDecodeError, PlayerInput};

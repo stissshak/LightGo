@@ -97,7 +97,8 @@ void main() {
             ev = current + (target - current) * (1.0 - exp(-dt * max(speed, 0.0)));
         }
     } else if (reset) {
-        // Nothing metered on the first frame (a debug view): start at EV 0, in range.
+        // Nothing metered on the first frame (a debug view, or the app started in
+        // reference mode, which never meters): start at EV 0, in range.
         ev = clamp(0.0, pc.min_ev, pc.max_ev);
         exposure_target_ev = ev;
         exposure_metered_ev = ev;

@@ -41,11 +41,11 @@
 pub mod blue_noise;
 pub mod denoise;
 mod dynamic;
-pub mod exposure;
 #[cfg(feature = "egui")]
 mod egui_pass;
 #[cfg(feature = "egui")]
 mod egui_textures;
+pub mod exposure;
 mod font;
 pub mod gi;
 mod gpu_timer;
