@@ -266,7 +266,8 @@ fn write_crash_report(pkg: &Package, report: &CrashReport) -> Option<PathBuf> {
     write_crash_report_in(&dir, report)
 }
 
-/// [`write_crash_report`] into an explicit folder (tests).
+/// Write `report` as `crash-<time>-<app>.txt` into `dir` (the panic hook uses
+/// `<data dir>/crashes/`); the file's path.
 pub fn write_crash_report_in(dir: &Path, report: &CrashReport) -> Option<PathBuf> {
     std::fs::create_dir_all(dir).ok()?;
     let file = dir.join(format!("crash-{}-{}.txt", report.unix_secs, report.app));
@@ -309,8 +310,7 @@ fn show_message_impl(title: &str, text: &str) {
     // language's text shows correctly.
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, kind: u32)
-        -> i32;
+        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
     }
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let (text, title) = (wide(text), wide(title));
@@ -379,11 +379,16 @@ mod tests {
         let text = format_crash_report(&sample());
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "My Game crash report");
-        assert!(text.contains("time:     2026-12-20T12:00:00.000Z"), "{text}");
+        assert!(
+            text.contains("time:     2026-12-20T12:00:00.000Z"),
+            "{text}"
+        );
         assert!(text.contains("game:     My Game 1.0.0"));
         assert!(text.contains("engine:   LightGo 0.1.0 (abc1234)"));
         assert!(text.contains("gpu:      NVIDIA GeForce RTX 4060 Laptop GPU"));
-        assert!(text.contains("panic at src/main.rs:10:5:\n    index out of bounds\n    second line"));
+        assert!(
+            text.contains("panic at src/main.rs:10:5:\n    index out of bounds\n    second line")
+        );
         assert!(text.contains("backtrace:\n   0: my_game::main"));
         assert!(text.contains("last 1 log lines:\n2026-12-20T11:59:59.000Z INFO"));
         let unknown = format_crash_report(&CrashReport {

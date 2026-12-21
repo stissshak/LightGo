@@ -217,9 +217,9 @@ pub fn readme(m: &PackageManifest) -> String {
         },
     );
     if let Some(server) = &m.server {
-        let _ = write!(
+        let _ = writeln!(
             s,
-            "- Host a server:      {server} --port 27015   (headless: no GPU needed; UDP port)\n"
+            "- Host a server:      {server} --port 27015   (headless: no GPU needed; UDP port)"
         );
     }
     let _ = write!(
@@ -357,11 +357,7 @@ pub fn package(
         .project
         .canonicalize()
         .with_context(|| format!("project folder {} not found", opts.project.display()))?;
-    let meta = project::cargo_metadata_for(
-        &project_dir,
-        opts.offline,
-        opts.target.cross_triple(),
-    )?;
+    let meta = project::cargo_metadata_for(&project_dir, opts.offline, opts.target.cross_triple())?;
     let info = project::inspect_metadata(&project_dir, &meta)?;
     for n in &info.notes {
         events(Event::Warning(n.clone()));
@@ -490,10 +486,7 @@ pub fn package(
     };
     let settings = std::fs::read_to_string(info.root.join("settings.json"))
         .unwrap_or_else(|_| DEFAULT_SETTINGS.to_owned());
-    let out = opts
-        .out
-        .clone()
-        .unwrap_or_else(|| project_dir.join("dist"));
+    let out = opts.out.clone().unwrap_or_else(|| project_dir.join("dist"));
     let top = folder_name(&info.name);
     let folder = out.join(&top);
     events(Event::Step(format!("Writing {}", folder.display())));

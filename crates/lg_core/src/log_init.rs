@@ -64,10 +64,7 @@ impl Log for CaptureLogger {
     fn flush(&self) {
         self.inner.flush();
         if let Some(file) = &self.file {
-            let _ = file
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .flush();
+            let _ = file.lock().unwrap_or_else(PoisonError::into_inner).flush();
         }
     }
 }

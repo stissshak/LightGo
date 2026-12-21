@@ -422,8 +422,8 @@ pub fn perf_overlay_from_json(text: &str) -> lg_profile::OverlayMode {
 #[must_use]
 pub fn perf_overlay() -> lg_profile::OverlayMode {
     settings_text().map_or_else(lg_profile::OverlayMode::default, |t| {
-            perf_overlay_from_json(&t)
-        })
+        perf_overlay_from_json(&t)
+    })
 }
 
 /// The `hud` section's JSON value.

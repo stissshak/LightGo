@@ -396,8 +396,16 @@ mod tests {
         let o = parse_package(&a(&[])).unwrap();
         assert!(o.release && !o.server && !o.all_assets && o.archive.is_none());
         let o = parse_package(&a(&[
-            "--debug", "--server", "--target", "windows", "--out", "d", "--archive", "zip",
-            "--all-assets", "--remote",
+            "--debug",
+            "--server",
+            "--target",
+            "windows",
+            "--out",
+            "d",
+            "--archive",
+            "zip",
+            "--all-assets",
+            "--remote",
         ]))
         .unwrap();
         assert!(!o.release && o.server && o.all_assets && o.allow_remote);

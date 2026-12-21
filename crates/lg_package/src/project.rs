@@ -107,7 +107,8 @@ pub fn cargo_metadata(dir: &Path, offline: bool) -> Result<Value> {
 pub fn cargo_metadata_for(dir: &Path, offline: bool, triple: Option<&str>) -> Result<Value> {
     let triple = triple.map(str::to_owned).or_else(host_triple);
     let mut cmd = Command::new(cargo());
-    cmd.args(["metadata", "--format-version", "1"]).current_dir(dir);
+    cmd.args(["metadata", "--format-version", "1"])
+        .current_dir(dir);
     if let Some(t) = &triple {
         cmd.args(["--filter-platform", t]);
     }
@@ -362,11 +363,20 @@ mod tests {
         assert_eq!(info.engine_root, Some(PathBuf::from("/src/LightGo")));
         assert_eq!(
             info.client.select_args(),
-            ["-p", "my_game", "--no-default-features", "--features", "client"]
+            [
+                "-p",
+                "my_game",
+                "--no-default-features",
+                "--features",
+                "client"
+            ]
         );
         let server = info.server.unwrap();
         // Headless: no feature at all, so `lightgo` has neither `client` nor `editor`.
-        assert_eq!(server.select_args(), ["-p", "my_game", "--no-default-features"]);
+        assert_eq!(
+            server.select_args(),
+            ["-p", "my_game", "--no-default-features"]
+        );
         assert_eq!(server.exe_name, "my_game-server");
         assert_eq!(info.extra_files, ["credits.txt"]);
         assert_eq!(info.data_files, ["weapons.json", "mode.json"]);
@@ -388,7 +398,10 @@ mod tests {
         assert_eq!(info.client.package, "client");
         assert_eq!(info.client.exe_name, "arena");
         assert_eq!(info.server.as_ref().unwrap().package, "server");
-        assert!(info.data_files.contains(&"games/arena/weapons.json".to_owned()));
+        assert!(
+            info.data_files
+                .contains(&"games/arena/weapons.json".to_owned())
+        );
         assert_eq!(
             info.root.canonicalize().unwrap(),
             root.canonicalize().unwrap()

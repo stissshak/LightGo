@@ -24,9 +24,7 @@ pub const MAX_WAIT_SECS: f64 = 50.0;
 /// Bad arguments (message for the LLM).
 pub fn start(root: &Path, args: &Value, jobs: &mut Vec<Job>) -> Result<Value, String> {
     if jobs.iter().any(Job::running) {
-        return Err(
-            "a packaging job is already running: wait for it with package_status".into(),
-        );
+        return Err("a packaging job is already running: wait for it with package_status".into());
     }
     let target = match args["target"].as_str() {
         None => TargetOs::Host,

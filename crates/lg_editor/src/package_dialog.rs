@@ -78,7 +78,10 @@ impl PackageDialog {
                 ui.label("Output folder:");
                 ui.text_edit_singleline(&mut self.out);
             });
-            ui.checkbox(&mut self.server, "Also build the dedicated server (headless)");
+            ui.checkbox(
+                &mut self.server,
+                "Also build the dedicated server (headless)",
+            );
             ui.checkbox(&mut self.archive, "Also write an archive (.zip / .tar.gz)");
             ui.checkbox(
                 &mut self.all_assets,
@@ -89,10 +92,11 @@ impl PackageDialog {
             if !running && ui.button("Package").clicked() {
                 self.start();
             }
-            if running && ui.button("Cancel").clicked() {
-                if let Some(j) = &self.job {
-                    j.cancel();
-                }
+            if running
+                && ui.button("Cancel").clicked()
+                && let Some(j) = &self.job
+            {
+                j.cancel();
             }
         });
         let Some(st) = self.job.as_ref().map(Job::status) else {

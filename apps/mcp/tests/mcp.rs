@@ -1065,7 +1065,10 @@ fn package_game_runs_as_a_job() {
     assert_eq!(started["state"], "running");
     let st = ok(&mut s, "package_status", json!({"job": 1, "wait_secs": 30}));
     assert_eq!(st["state"], "failed", "{st}");
-    assert!(st["error"].as_str().unwrap().contains("cargo metadata"), "{st}");
+    assert!(
+        st["error"].as_str().unwrap().contains("cargo metadata"),
+        "{st}"
+    );
     assert!(
         st["log_tail"][0]
             .as_str()

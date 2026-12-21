@@ -105,7 +105,11 @@ pub fn check_cross(os: TargetOs) -> Result<()> {
     let installed = Command::new("rustup")
         .args(["target", "list", "--installed"])
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == triple))
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.trim() == triple)
+        })
         .unwrap_or(false);
     let linker = if triple.contains("windows-gnu") {
         Some("x86_64-w64-mingw32-gcc")
@@ -125,7 +129,9 @@ pub fn check_cross(os: TargetOs) -> Result<()> {
     }
     let mut why = Vec::new();
     if !installed {
-        why.push(format!("the Rust target is missing (`rustup target add {triple}`)"));
+        why.push(format!(
+            "the Rust target is missing (`rustup target add {triple}`)"
+        ));
     }
     if let (false, Some(l)) = (linker_ok, linker) {
         why.push(format!(

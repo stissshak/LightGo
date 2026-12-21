@@ -335,10 +335,9 @@ pub fn collect(spec: &AssetSpec) -> AssetPlan {
                 c.add(rel, src);
             }
         }
-        None => c
-            .plan
-            .warnings
-            .push(format!("no `{SOUNDS_DIR}/` in any asset root: the game will be silent")),
+        None => c.plan.warnings.push(format!(
+            "no `{SOUNDS_DIR}/` in any asset root: the game will be silent"
+        )),
     }
     for extra in &spec.extra_files {
         let found = spec.roots.iter().find(|r| r.join(extra).exists());
@@ -349,9 +348,10 @@ pub fn collect(spec: &AssetSpec) -> AssetPlan {
                 }
             }
             Some(_) => c.push(extra, "project `extra_files`"),
-            None => c.plan.warnings.push(format!(
-                "project `extra_files` lists `{extra}`: not found"
-            )),
+            None => c
+                .plan
+                .warnings
+                .push(format!("project `extra_files` lists `{extra}`: not found")),
         }
     }
     if spec.all_assets {
@@ -363,7 +363,11 @@ pub fn collect(spec: &AssetSpec) -> AssetPlan {
     }
     c.run();
     // Attribution for downloaded sample models (scripts/fetch_sample_assets.*).
-    if c.plan.files.keys().any(|k| k.starts_with("assets/external/")) {
+    if c.plan
+        .files
+        .keys()
+        .any(|k| k.starts_with("assets/external/"))
+    {
         const EXTERNAL_LICENSES: &str = "assets/external/LICENSES.md";
         if let Some(p) = c.find(EXTERNAL_LICENSES) {
             c.add(EXTERNAL_LICENSES.into(), p);
@@ -378,8 +382,14 @@ mod tests {
 
     #[test]
     fn paths_are_normalized_and_kept_inside() {
-        assert_eq!(normalize("./scenes/a.json").as_deref(), Some("scenes/a.json"));
-        assert_eq!(normalize("assets\\x\\..\\y.glb").as_deref(), Some("assets/y.glb"));
+        assert_eq!(
+            normalize("./scenes/a.json").as_deref(),
+            Some("scenes/a.json")
+        );
+        assert_eq!(
+            normalize("assets\\x\\..\\y.glb").as_deref(),
+            Some("assets/y.glb")
+        );
         assert_eq!(normalize("../outside.glb"), None);
         assert_eq!(normalize("/abs/x.glb"), None);
         assert_eq!(percent_decode("my%20model.bin"), "my model.bin");
@@ -393,6 +403,9 @@ mod tests {
         assert!(names_a_file(Some("sound"), "assets/sfx/boom.wav"));
         assert!(!names_a_file(Some("mesh"), "crate_cube/0"));
         assert!(!names_a_file(Some("name"), "wall_north"));
-        assert!(!names_a_file(Some("uri"), "data:application/octet-stream;base64,AAA"));
+        assert!(!names_a_file(
+            Some("uri"),
+            "data:application/octet-stream;base64,AAA"
+        ));
     }
 }

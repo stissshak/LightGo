@@ -241,9 +241,6 @@ mod tests {
         assert_eq!(pick_engine_root(&debug), PathBuf::from("/nonexistent"));
         assert_eq!(pick_game_root(&debug), pkg);
         // Nothing at all: the current folder.
-        assert_eq!(
-            pick_game_root(&RootInputs::default()),
-            PathBuf::from(".")
-        );
+        assert_eq!(pick_game_root(&RootInputs::default()), PathBuf::from("."));
     }
 }

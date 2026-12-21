@@ -185,7 +185,14 @@ fn generated_project_builds() {
     // build` in the project, sharing the target folder above.
     let out = dir.join("dist");
     let status = Command::new(env!("CARGO_BIN_EXE_lightgo"))
-        .args(["package", "--server", "--offline", "--archive", "tar.gz", "--out"])
+        .args([
+            "package",
+            "--server",
+            "--offline",
+            "--archive",
+            "tar.gz",
+            "--out",
+        ])
         .arg(&out)
         .current_dir(&dir)
         .env("CARGO_TARGET_DIR", &target)
@@ -208,7 +215,11 @@ fn generated_project_builds() {
         "assets/levels/test_level.glb".into(),
         "assets/sounds/jump.wav".into(),
     ] {
-        assert!(folder.join(&f).is_file(), "{f} missing in {}", folder.display());
+        assert!(
+            folder.join(&f).is_file(),
+            "{f} missing in {}",
+            folder.display()
+        );
     }
     let archive = format!("my_game-{}.tar.gz", lg_package::TargetOs::Host.name());
     assert!(out.join(archive).is_file());
@@ -226,7 +237,16 @@ fn generated_server_build_is_headless() {
     let tree = |spec: &lg_package::BuildSpec| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
         let out = Command::new(cargo)
-            .args(["tree", "--offline", "-e", "normal", "--prefix", "none", "-f", "{p}"])
+            .args([
+                "tree",
+                "--offline",
+                "-e",
+                "normal",
+                "--prefix",
+                "none",
+                "-f",
+                "{p}",
+            ])
             .args(spec.select_args())
             .current_dir(&dir)
             .output()
@@ -241,15 +261,34 @@ fn generated_server_build_is_headless() {
             .filter_map(|l| l.split_whitespace().next().map(str::to_owned))
             .collect::<std::collections::BTreeSet<String>>()
     };
-    let server = tree(info.server.as_ref().expect("the template can build a server"));
+    let server = tree(
+        info.server
+            .as_ref()
+            .expect("the template can build a server"),
+    );
     assert!(server.contains("lightgo") && server.contains("lg_game"));
     for banned in [
-        "lg_render", "lg_platform", "lg_client", "lg_editor", "lg_audio", "ash", "winit",
-        "kira", "cpal", "egui", "image",
+        "lg_render",
+        "lg_platform",
+        "lg_client",
+        "lg_editor",
+        "lg_audio",
+        "ash",
+        "winit",
+        "kira",
+        "cpal",
+        "egui",
+        "image",
     ] {
-        assert!(!server.contains(banned), "the server links {banned}: {server:?}");
+        assert!(
+            !server.contains(banned),
+            "the server links {banned}: {server:?}"
+        );
     }
     let client = tree(&info.client);
     assert!(client.contains("lg_render") && client.contains("lg_client"));
-    assert!(!client.contains("lg_editor") && !client.contains("egui"), "no editor");
+    assert!(
+        !client.contains("lg_editor") && !client.contains("egui"),
+        "no editor"
+    );
 }

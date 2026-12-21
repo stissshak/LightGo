@@ -121,7 +121,12 @@ pub fn write(
 fn tar_gz_bytes(entries: &[Entry], mtime: u64) -> Result<Vec<u8>> {
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
     for e in entries {
-        gz.write_all(&tar_header(&e.name, e.data.len() as u64, e.executable, mtime)?)?;
+        gz.write_all(&tar_header(
+            &e.name,
+            e.data.len() as u64,
+            e.executable,
+            mtime,
+        )?)?;
         gz.write_all(&e.data)?;
         let pad = (512 - e.data.len() % 512) % 512;
         gz.write_all(&vec![0; pad])?;
@@ -310,12 +315,22 @@ mod tests {
             let size = u64::from_str_radix(field(124, 11).trim(), 8).unwrap() as usize;
             let prefix = field(345, 155);
             let name = field(0, 100);
-            let full = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            let full = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
             let mode = field(100, 7);
             let sum: u32 = h
                 .iter()
                 .enumerate()
-                .map(|(i, &b)| if (148..156).contains(&i) { 32 } else { u32::from(b) })
+                .map(|(i, &b)| {
+                    if (148..156).contains(&i) {
+                        32
+                    } else {
+                        u32::from(b)
+                    }
+                })
                 .sum();
             assert_eq!(u32::from_str_radix(field(148, 6).trim(), 8).unwrap(), sum);
             if full == "Game/game" {
@@ -327,7 +342,11 @@ mod tests {
         }
         assert_eq!(names.len(), 3);
         assert!(names.contains(&"Game/assets/sounds/a.wav".to_owned()));
-        assert!(names.iter().any(|n| n.ends_with("/x.json") && n.len() > 100));
+        assert!(
+            names
+                .iter()
+                .any(|n| n.ends_with("/x.json") && n.len() > 100)
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -336,7 +355,14 @@ mod tests {
         let dir = temp("zip");
         sample(&dir.join("src"));
         let out = dir.join("g.zip");
-        write(ArchiveKind::Zip, &dir.join("src"), "Game", &out, &BTreeSet::new()).unwrap();
+        write(
+            ArchiveKind::Zip,
+            &dir.join("src"),
+            "Game",
+            &out,
+            &BTreeSet::new(),
+        )
+        .unwrap();
         let z = std::fs::read(&out).unwrap();
         let eocd = z.len() - 22;
         assert_eq!(&z[eocd..eocd + 4], &0x0605_4b50u32.to_le_bytes());
@@ -354,7 +380,11 @@ mod tests {
             .unwrap();
         assert_eq!(crc32fast::hash(&data), crc);
         // `unzip -t` agrees, when it is installed.
-        if let Ok(o) = std::process::Command::new("unzip").arg("-tq").arg(&out).output() {
+        if let Ok(o) = std::process::Command::new("unzip")
+            .arg("-tq")
+            .arg(&out)
+            .output()
+        {
             assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
         }
         std::fs::remove_dir_all(&dir).ok();

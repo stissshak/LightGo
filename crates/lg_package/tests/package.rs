@@ -41,7 +41,11 @@ fn sample_project(base: &Path) -> (PathBuf, PathBuf) {
             "instances": [{"id": 9, "prefab": "prefabs/tower.prefab.json"}]}"#,
     );
     // Not a scene: ignored.
-    write(&game, "scenes/notes.json", r#"{"todo": "assets/unused.glb"}"#);
+    write(
+        &game,
+        "scenes/notes.json",
+        r#"{"todo": "assets/unused.glb"}"#,
+    );
     write(
         &game,
         "prefabs/tower.prefab.json",
@@ -109,8 +113,9 @@ fn referenced_assets_are_collected_and_missing_ones_warned_about() {
             .iter()
             .any(|w| w.starts_with("scenes/main.json references `assets/models/missing.glb`"))
     );
-    assert!(plan.warnings.iter().any(|w| w
-        .starts_with("assets/models/rock.gltf references `assets/models/textures/gone.png`")));
+    assert!(plan.warnings.iter().any(|w| {
+        w.starts_with("assets/models/rock.gltf references `assets/models/textures/gone.png`")
+    }));
 
     // --all-assets adds the unreferenced files too.
     let all = collect(&AssetSpec {
@@ -181,7 +186,9 @@ fn the_package_folder_layout() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(folder.join("my_game")).unwrap().permissions();
+        let mode = std::fs::metadata(folder.join("my_game"))
+            .unwrap()
+            .permissions();
         assert_eq!(mode.mode() & 0o111, 0o111, "executable");
     }
     // Repackaging replaces the old package; a foreign folder is never deleted.
@@ -230,17 +237,30 @@ fn the_arena_packages_with_prebuilt_executables() {
         "scenes/prefab_demo.json".into(),
         "prefabs/pillar.prefab.json".into(),
     ] {
-        assert!(folder.join(&f).is_file(), "{f} missing: {:#?}", report.files);
+        assert!(
+            folder.join(&f).is_file(),
+            "{f} missing: {:#?}",
+            report.files
+        );
     }
-    let m = lg_core::package::detect(&folder.join("arena")).unwrap().manifest;
+    let m = lg_core::package::detect(&folder.join("arena"))
+        .unwrap()
+        .manifest;
     assert_eq!(m.name, "LightGo Arena");
     assert_eq!(m.server.as_deref(), Some(&*format!("arena-server{suffix}")));
     assert!(!m.allow_remote);
     // License notices list real crates from `cargo tree`, with license texts.
     let notices = std::fs::read_to_string(folder.join("THIRD_PARTY_LICENSES.txt")).unwrap();
-    assert!(notices.contains("ash 0.38"), "{}", &notices[..2000.min(notices.len())]);
+    assert!(
+        notices.contains("ash 0.38"),
+        "{}",
+        &notices[..2000.min(notices.len())]
+    );
     assert!(notices.contains("lg_render 0.1.0"));
-    assert!(notices.contains("Permission is hereby granted"), "MIT text included");
+    assert!(
+        notices.contains("Permission is hereby granted"),
+        "MIT text included"
+    );
     // The client is built without the editor: no egui in its tree.
     assert!(!notices.contains("\negui "), "editor crates listed");
     assert!(report.archive.as_ref().is_some_and(|a| a.is_file()));

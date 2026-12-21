@@ -132,7 +132,10 @@ fn source_dirs(meta: &Value) -> BTreeMap<(String, String), PathBuf> {
         .filter_map(|p| {
             let dir = Path::new(p["manifest_path"].as_str()?).parent()?.to_owned();
             Some((
-                (p["name"].as_str()?.to_owned(), p["version"].as_str()?.to_owned()),
+                (
+                    p["name"].as_str()?.to_owned(),
+                    p["version"].as_str()?.to_owned(),
+                ),
                 dir,
             ))
         })
@@ -213,11 +216,7 @@ pub fn format_notices(
 }
 
 fn or_unknown(s: &str) -> &str {
-    if s.is_empty() {
-        "see license file"
-    } else {
-        s
-    }
+    if s.is_empty() { "see license file" } else { s }
 }
 
 #[cfg(test)]
@@ -238,7 +237,13 @@ mod tests {
         assert!(crates.iter().find(|c| c.name == "lightgo").unwrap().is_path);
         let notices = format_notices("My Game", "my_game", &crates, &Value::Null, None);
         assert!(notices.contains("lightgo 0.1.0  (MIT OR Apache-2.0)"));
-        assert!(notices.contains("anyhow 1.0.105  (MIT OR Apache-2.0)  https://github.com/dtolnay/anyhow"));
-        assert!(!notices.contains("my_game 0.1.0"), "the game itself is not third party");
+        assert!(
+            notices
+                .contains("anyhow 1.0.105  (MIT OR Apache-2.0)  https://github.com/dtolnay/anyhow")
+        );
+        assert!(
+            !notices.contains("my_game 0.1.0"),
+            "the game itself is not third party"
+        );
     }
 }
