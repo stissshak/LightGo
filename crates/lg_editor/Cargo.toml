@@ -25,6 +25,8 @@ egui.workspace = true
 # The Performance panel's statistics; Tracy zones with the `profile` feature.
 lg_profile.workspace = true
 serde_json.workspace = true
+# File > Package game... (`package_dialog.rs`): `lightgo package` as a library.
+lg_package.workspace = true
 log.workspace = true
 anyhow.workspace = true
 

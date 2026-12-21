@@ -107,17 +107,21 @@ pub fn write(
     executables: &BTreeSet<String>,
 ) -> Result<()> {
     let entries = entries(dir, top, executables)?;
+    // Every entry gets the packaging time (a 1970 or 1980 date looks broken to players).
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let bytes = match kind {
-        ArchiveKind::Zip => zip_bytes(&entries)?,
-        ArchiveKind::TarGz => tar_gz_bytes(&entries)?,
+        ArchiveKind::Zip => zip_bytes(&entries, now)?,
+        ArchiveKind::TarGz => tar_gz_bytes(&entries, now)?,
     };
     std::fs::write(out, bytes).with_context(|| format!("cannot write {}", out.display()))
 }
 
-fn tar_gz_bytes(entries: &[Entry]) -> Result<Vec<u8>> {
+fn tar_gz_bytes(entries: &[Entry], mtime: u64) -> Result<Vec<u8>> {
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
     for e in entries {
-        gz.write_all(&tar_header(&e.name, e.data.len() as u64, e.executable)?)?;
+        gz.write_all(&tar_header(&e.name, e.data.len() as u64, e.executable, mtime)?)?;
         gz.write_all(&e.data)?;
         let pad = (512 - e.data.len() % 512) % 512;
         gz.write_all(&vec![0; pad])?;
@@ -127,7 +131,7 @@ fn tar_gz_bytes(entries: &[Entry]) -> Result<Vec<u8>> {
 }
 
 /// A POSIX "ustar" header block.
-fn tar_header(name: &str, size: u64, executable: bool) -> Result<[u8; 512]> {
+fn tar_header(name: &str, size: u64, executable: bool, mtime: u64) -> Result<[u8; 512]> {
     let mut h = [0u8; 512];
     // Names up to 100 bytes fit `name`; longer ones are split at a `/` into `prefix`
     // (155 bytes) + `name`.
@@ -151,7 +155,7 @@ fn tar_header(name: &str, size: u64, executable: bool) -> Result<[u8; 512]> {
     put(&mut h, 108, b"0000000\0"); // uid
     put(&mut h, 116, b"0000000\0"); // gid
     put(&mut h, 124, format!("{size:011o}\0").as_bytes());
-    put(&mut h, 136, b"00000000000\0"); // mtime: 1970 (reproducible archives)
+    put(&mut h, 136, format!("{mtime:011o}\0").as_bytes());
     put(&mut h, 148, b"        "); // checksum: spaces while summing
     h[156] = b'0'; // regular file
     put(&mut h, 257, b"ustar\0");
@@ -162,12 +166,33 @@ fn tar_header(name: &str, size: u64, executable: bool) -> Result<[u8; 512]> {
     Ok(h)
 }
 
-fn zip_bytes(entries: &[Entry]) -> Result<Vec<u8>> {
+/// Seconds since 1970 as the MS-DOS (date, time) pair zip stores: 2-second steps, local
+/// time in theory (we write UTC), years from 1980.
+fn dos_date_time(unix: u64) -> (u16, u16) {
+    let days = i64::try_from(unix / 86_400).unwrap_or(0);
+    let rem = unix % 86_400;
+    // Days -> civil date (same algorithm as lg_core::ship::format_utc).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (yoe + era * 400 + i64::from(month <= 2)).clamp(1980, 2107);
+    let date = ((year - 1980) << 9) | (month << 5) | day;
+    let time = ((rem / 3600) << 11) | ((rem / 60 % 60) << 5) | (rem % 60 / 2);
+    (
+        u16::try_from(date).unwrap_or(0),
+        u16::try_from(time).unwrap_or(0),
+    )
+}
+
+fn zip_bytes(entries: &[Entry], mtime: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut central = Vec::new();
-    // DOS date/time of every entry: 1980-01-01 00:00 (reproducible archives).
-    const DOS_TIME: u16 = 0;
-    const DOS_DATE: u16 = (1 << 5) | 1;
+    let (dos_date, dos_time) = dos_date_time(mtime);
     // Bit 11: file names are UTF-8.
     const FLAGS: u16 = 0x0800;
     for e in entries {
@@ -190,8 +215,8 @@ fn zip_bytes(entries: &[Entry]) -> Result<Vec<u8>> {
         out.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0 (deflate)
         out.extend_from_slice(&FLAGS.to_le_bytes());
         out.extend_from_slice(&8u16.to_le_bytes()); // method 8 = deflate
-        out.extend_from_slice(&DOS_TIME.to_le_bytes());
-        out.extend_from_slice(&DOS_DATE.to_le_bytes());
+        out.extend_from_slice(&dos_time.to_le_bytes());
+        out.extend_from_slice(&dos_date.to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&csize.to_le_bytes());
         out.extend_from_slice(&size.to_le_bytes());
@@ -207,8 +232,8 @@ fn zip_bytes(entries: &[Entry]) -> Result<Vec<u8>> {
         central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&FLAGS.to_le_bytes());
         central.extend_from_slice(&8u16.to_le_bytes());
-        central.extend_from_slice(&DOS_TIME.to_le_bytes());
-        central.extend_from_slice(&DOS_DATE.to_le_bytes());
+        central.extend_from_slice(&dos_time.to_le_bytes());
+        central.extend_from_slice(&dos_date.to_le_bytes());
         central.extend_from_slice(&crc.to_le_bytes());
         central.extend_from_slice(&csize.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
@@ -251,6 +276,14 @@ mod tests {
         let d = std::env::temp_dir().join(format!("lg_package_arch_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn dos_dates() {
+        // 2026-12-20 12:00:00 UTC.
+        let (d, t) = dos_date_time(1_797_768_000);
+        assert_eq!((d >> 9, (d >> 5) & 15, d & 31), (46, 12, 20));
+        assert_eq!((t >> 11, (t >> 5) & 63, t & 31), (12, 0, 0));
     }
 
     #[test]

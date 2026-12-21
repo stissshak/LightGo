@@ -23,7 +23,8 @@
 //! windowed program links anyway). Linux has no system-wide API for it; we try the usual
 //! desktop helpers (`zenity`, `kdialog`) and give up quietly if neither is installed: the
 //! report file is the part that matters. `LIGHTGO_NO_DIALOG=1` disables the box (scripts,
-//! smoke tests); the dedicated server never shows one.
+//! smoke tests); the dedicated server never shows one. `LIGHTGO_CRASH_TEST=1` makes a
+//! packaged game panic right after startup, to try all of this.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -72,6 +73,11 @@ pub fn init(app: &str) -> Option<PathBuf> {
     );
     if let Some(f) = &log_file {
         log::info!("Log file: {}", f.display());
+    }
+    // `LIGHTGO_CRASH_TEST=1`: crash on purpose, to see the crash report and message box
+    // of a packaged game without breaking anything (docs/learn/26-packaging.md).
+    if std::env::var("LIGHTGO_CRASH_TEST").is_ok_and(|v| v == "1") {
+        panic!("LIGHTGO_CRASH_TEST=1: a deliberate crash to test the crash reporter");
     }
     log_file
 }

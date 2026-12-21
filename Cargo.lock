@@ -1419,6 +1419,7 @@ dependencies = [
  "lg_engine",
  "lg_game",
  "lg_math",
+ "lg_package",
  "lg_platform",
  "lg_profile",
  "lg_reflect",
