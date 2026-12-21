@@ -459,6 +459,11 @@ pub fn load_level_with(
 /// library does not have (nothing is spawned then).
 pub fn spawn_level(world: &mut World, level: &LoadedLevel) -> anyhow::Result<usize> {
     let Some(scene) = &level.scene else {
+        // A glTF level has no instances, but tools may open or paste a scene with prefab
+        // instances into this world later: give it the game's prefab folder now.
+        if world.resource::<lg_command::PrefabLibrary>().is_none() {
+            world.insert_resource(lg_command::PrefabLibrary::new(crate::project::scene_paths()));
+        }
         let n = spawn_gltf_nodes(world, &level.meshes).len();
         let sun = ensure_default_lighting(world);
         return Ok(n + usize::from(sun.is_some()));

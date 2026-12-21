@@ -111,6 +111,8 @@ impl Doc {
         paths: ScenePaths,
         source: String,
     ) -> Self {
+        let mut edit_world = edit_world;
+        ensure_prefab_folder(&mut edit_world, &paths);
         Self {
             edit_world,
             play: None,
@@ -514,6 +516,10 @@ impl Doc {
         // Like every level load: a scene without a directional light gets the default
         // sun, inside the same undo step.
         lg_game::add_default_sun(&mut scene);
+        // The scene's prefab instances are read from the game's prefab folder: make sure
+        // the world's library has one (it may be missing or in-memory only, e.g. when the
+        // editor started on a glTF level, which carries no library).
+        ensure_prefab_folder(&mut self.edit_world, &self.paths);
         let count = scene.entities.len() + scene.instances.len();
         self.memo.remember(path.trim(), &text);
         let mut commands = self.despawn_all_commands();
@@ -646,6 +652,16 @@ fn collect_json(root: &Path, dir: &Path, out: &mut Vec<String>, depth: u32) {
     }
 }
 
+/// Give `world` a [`lg_command::PrefabLibrary`] that reads the game's prefab files (the
+/// same folders as scenes), keeping any prefabs it already has in memory.
+fn ensure_prefab_folder(world: &mut World, paths: &ScenePaths) {
+    let mut lib = world
+        .remove_resource::<lg_command::PrefabLibrary>()
+        .unwrap_or_else(lg_command::PrefabLibrary::in_memory);
+    lib.ensure_paths(paths.clone());
+    world.insert_resource(lib);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +733,40 @@ mod tests {
         .unwrap();
         assert_eq!(d.execute(&bad).unwrap_err().kind(), "rejected");
         assert_eq!(d.world().len(), 0);
+    }
+
+    /// Regression: the editor started on a glTF level (no prefab library in the world, or
+    /// an in-memory one), then File > Open of a scene with prefab instances failed with
+    /// "prefab ... not found (this world has no prefab folder ...)".
+    #[test]
+    fn open_scene_with_prefabs_without_a_library() {
+        let root = std::env::temp_dir().join(format!("lg_editor_popen_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("prefabs")).unwrap();
+        std::fs::create_dir_all(root.join("scenes")).unwrap();
+        // Author a prefab and a scene that uses it.
+        let mut a = doc(&root);
+        spawn(&mut a, "pillar");
+        let id = lg_command::identity::id_of(
+            a.world(),
+            lg_command::identity::find_by_name(a.world(), "pillar")[0],
+        )
+        .unwrap();
+        a.execute(&Command::CreatePrefabFromEntities {
+            entities: vec![EntityRef::Id(id)],
+            path: "prefabs/pillar.prefab.json".into(),
+            name: None,
+        })
+        .unwrap();
+        a.save_as("scenes/with_prefab.json").unwrap();
+
+        // A fresh editor whose world only has an in-memory library (the bug's state).
+        let mut b = doc(&root);
+        b.edit_world_mut()
+            .insert_resource(lg_command::PrefabLibrary::in_memory());
+        b.open("scenes/with_prefab.json")
+            .expect("prefab instances load from the game's prefab folder");
+        assert!(!lg_command::identity::find_by_name(b.world(), "pillar").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Prefab isolation: only the prefab's entities, an own history; Save writes the file

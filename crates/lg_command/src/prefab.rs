@@ -575,6 +575,17 @@ impl PrefabLibrary {
         self.paths.as_ref()
     }
 
+    /// Give an in-memory library a folder to read prefab files from, keeping every cached
+    /// document. Does nothing if it already has one. Why it exists: a world can end up
+    /// with an in-memory library (e.g. [`with_library`] creates an empty one when the
+    /// world has none), and then opening a scene that references `prefabs/x.prefab.json`
+    /// fails with "not found" even though the file is right there.
+    pub fn ensure_paths(&mut self, paths: ScenePaths) {
+        if self.paths.is_none() {
+            self.paths = Some(paths);
+        }
+    }
+
     /// Put a document in the cache without touching files.
     ///
     /// # Errors
