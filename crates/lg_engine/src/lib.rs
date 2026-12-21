@@ -90,5 +90,6 @@ pub use player::{
     spawn_player,
 };
 pub use render_settings::{
-    AntiAliasing, DebugView, GiMode, PrimaryVisibility, QualityPreset, RenderSettings,
+    AntiAliasing, DEFAULT_REFERENCE_MAX_DEPTH, DebugView, GiMode, PrimaryVisibility, QualityPreset,
+    RenderMode, RenderSettings,
 };

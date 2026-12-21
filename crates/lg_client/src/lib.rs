@@ -24,6 +24,10 @@
 //! (online), Tab (held) shows the scoreboard (with a game mode), F3 cycles the perf overlay (off, FPS line, detailed panel; saved). Graphics: F4 cycles the quality
 //! presets (Competitive, Balanced, Performance), F5 the anti-aliasing (Off, FXAA, SMAA,
 //! TAA), F6 the render scale (100, 83, 67, 50%); the choice is saved (`settings.rs`).
+//! F7 switches between the real-time image and the reference path tracer at the same
+//! camera ("REFERENCE n spp" in the top-right corner; it converges while the camera stays
+//! still), F8 toggles the "diffuse indirect only" view (GI alone) in either mode; neither
+//! is saved (docs/learn/27, `TESTING.md`).
 //! Escape opens the pause menu (`menu.rs`): Resume, Settings (quality preset, AA, render
 //! scale, sharpening, volumes, mouse sensitivity, FOV, perf overlay) and Quit. The mouse is
 //! released (cursor shown) and game input ignored while it is open: hover selects a row,
@@ -57,6 +61,11 @@
 //!   `LIGHTGO_GI_RAYS=64` (rays per probe, 16..256), `LIGHTGO_GI_PROBES=1` (draw the
 //!   probes; the `gi` debug view shows the GI alone). The saved choice lives in `client_settings.json`
 //!   in the user config folder (`LIGHTGO_CLIENT_SETTINGS=file.json` moves it).
+//! - Reference path tracer (docs/learn/27): `LIGHTGO_RENDER_MODE=reference` starts in it
+//!   (`realtime` is the default), `LIGHTGO_REFERENCE_DEPTH=8` sets the most bounces
+//!   (1..64; 1 = direct light only), `LIGHTGO_REFERENCE_SPP=1024` stops after that many
+//!   samples per pixel (0 = never). With `LIGHTGO_DEBUG_VIEW=gi` it shows the diffuse
+//!   indirect light alone. Not saved.
 //! - `LIGHTGO_WINDOW_SIZE=1920x1080` opens the window at that size (benchmarks).
 //! - `LIGHTGO_BENCH=20` (or `--bench 20`) runs a benchmark: a 3 s warm-up, 20 s of
 //!   recording with a slowly turning camera at the spawn, then a JSON + CSV report in
@@ -498,10 +507,14 @@ impl App for Client {
             self.perf.cycle_mode();
         }
         // Graphics hotkeys: change the RenderSettings resource (saved below).
-        let graphics_keys: [(KeyCode, GraphicsChange); 3] = [
+        // F7 / F8 (reference path tracer, GI-only view) change the resource too, but
+        // `Graphics` does not include them: they are never saved.
+        let graphics_keys: [(KeyCode, GraphicsChange); 5] = [
             (KeyCode::F4, settings::cycle_preset),
             (KeyCode::F5, settings::cycle_aa),
             (KeyCode::F6, settings::cycle_scale),
+            (KeyCode::F7, settings::toggle_render_mode),
+            (KeyCode::F8, settings::toggle_gi_view),
         ];
         for (key, change) in graphics_keys {
             if input.was_key_pressed(key)
@@ -647,6 +660,7 @@ impl App for Client {
         renderer.set_denoise_settings(&denoise_settings(session.world()));
         renderer.set_post_settings(&post_settings(session.world()));
         renderer.set_gi(&gi_settings(session.world(), renderer.level_bounds()));
+        renderer.set_reference_settings(&reference_settings(session.world()));
         // The player (F4-F6) or a tool changed the graphics options: remember the choice.
         let graphics = settings::Graphics::of(
             &session
@@ -745,6 +759,17 @@ impl App for Client {
             h.show_scoreboard |= tab;
         });
         self.perf.draw(&mut overlay);
+        // Which renderer is on screen (reference: how many samples it has averaged).
+        if let Some(label) = hud::render_mode_text(
+            renderer.reference_samples(),
+            renderer.reference_settings().max_samples,
+            session
+                .world()
+                .resource::<RenderSettings>()
+                .is_some_and(|s| s.debug_view == lg_engine::DebugView::GiIrradiance),
+        ) {
+            hud::render_mode_label(&mut overlay, renderer.surface_size(), &label);
+        }
         // The menu goes on top of the HUD, in the same overlay (drawn in order).
         self.menu.set_screen(renderer.surface_size());
         if self.menu.is_open() {
@@ -1058,6 +1083,18 @@ fn init_render_settings(world: &mut World) -> settings::Graphics {
     if let Some(b) = env("LIGHTGO_REFLECTION_BIAS").and_then(|v| v.trim().parse::<f32>().ok()) {
         settings.reflection_bias = b.clamp(0.0, 0.95);
     }
+    if let Some(name) = env("LIGHTGO_RENDER_MODE") {
+        match lg_engine::RenderMode::from_name(&name) {
+            Some(mode) => settings.render_mode = mode,
+            None => log::warn!("LIGHTGO_RENDER_MODE={name:?} unknown; one of: realtime, reference"),
+        }
+    }
+    if let Some(n) = env("LIGHTGO_REFERENCE_DEPTH").and_then(|v| v.trim().parse::<u32>().ok()) {
+        settings.reference_max_depth = n.clamp(1, 64);
+    }
+    if let Some(n) = env("LIGHTGO_REFERENCE_SPP").and_then(|v| v.trim().parse::<u32>().ok()) {
+        settings.reference_max_samples = n;
+    }
     if let Ok(v) = std::env::var("LIGHTGO_TEMPORAL_GRADIENTS") {
         settings.temporal_gradients = !matches!(v.trim(), "0" | "false" | "off" | "no");
     }
@@ -1072,11 +1109,12 @@ fn init_render_settings(world: &mut World) -> settings::Graphics {
     }
     let graphics = settings::Graphics::of(&settings);
     log::info!(
-        "Render settings: {}, denoiser {}, {} a-trous iteration(s), debug view {}",
+        "Render settings: {}, denoiser {}, {} a-trous iteration(s), debug view {}, render mode {}",
         graphics.describe(),
         if settings.denoiser { "on" } else { "off" },
         settings.atrous_iterations,
-        settings.debug_view.name()
+        settings.debug_view.name(),
+        settings.render_mode.name()
     );
     graphics
 }
@@ -1095,6 +1133,22 @@ fn denoise_settings(world: &World) -> lg_render::DenoiseSettings {
         debug_view: lg_render::DebugView::from_name(s.debug_view.name()).unwrap_or_default(),
         temporal_gradients: s.temporal_gradients,
         reflection_reuse: s.reflection_reuse,
+    }
+}
+
+/// The world's [`RenderSettings`] as the reference path tracer's settings (docs/learn/27).
+/// The `GiIrradiance` debug view selects its "diffuse indirect only" variant, so F8 shows
+/// GI alone in both modes. Same mapping in the editor.
+fn reference_settings(world: &World) -> lg_render::ReferenceSettings {
+    let s = world
+        .resource::<RenderSettings>()
+        .copied()
+        .unwrap_or_default();
+    lg_render::ReferenceSettings {
+        enabled: s.render_mode == lg_engine::RenderMode::Reference,
+        max_depth: s.reference_max_depth,
+        max_samples: s.reference_max_samples,
+        diffuse_indirect_only: s.debug_view == lg_engine::DebugView::GiIrradiance,
     }
 }
 
