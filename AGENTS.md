@@ -38,6 +38,9 @@ or any crate whose `unsafe` code changed.
   windowed launchers, which nothing in the workspace enables; see `crates/lightgo/Cargo.toml`).
 - `release` (pushes to `main` only, after `check`): release `client`, `server`, `editor`,
   `lightgo-mcp` + `assets/`, `scenes/` uploaded as artifacts per OS.
+- `package` (pushes to `main` after `check`, or *Run workflow* on any branch):
+  `lightgo package --server` of the arena and of a fresh `lightgo new` project on Linux and
+  Windows, each packaged server started from a temp folder; folders uploaded as artifacts.
 
 The toolchain comes from `rust-toolchain.toml` (1.93 + clippy, rustfmt); bump it there,
 deliberately (new clippy lints, egui's MSRV). CI runners have **no GPU and no display**:
@@ -70,7 +73,8 @@ merge gate. Keep `Cargo.lock` committed and current (`--locked`).
 | `crates/lightgo` | facade for game projects: re-exports, `Game`/`GamePlugin`, `run`, `run_server` (the server loop); `run_client`/`run_editor` behind the `client`/`editor` features, which no workspace package may enable (feature unification would make the server link them) | no (features: yes) |
 | `games/arena` | the arena game, `arena::game()` (the engine defaults; content in the root `scenes/`, `assets/`) | no |
 | `apps/client`, `apps/editor`, `apps/server` | thin launchers (`launcher.rs`) running `arena::game()` in `lg_client` / `lg_editor` / `lightgo::run_server` | client/editor yes |
-| `apps/lightgo-cli` | `lightgo new <path>`: generates a standalone game project from `template/` | no |
+| `apps/lightgo-cli` | `lightgo new <path>`: generates a standalone game project from `template/`; `lightgo package`: builds it for players | no |
+| `crates/lg_package` | packaging as a library (CLI, editor File > Package game, MCP `package_game`): `cargo metadata` project inspection, client/server `cargo build`, referenced-asset walk, license notices (`cargo tree`), folder + zip/tar.gz, background `Job` (docs/learn/26) | no |
 | `apps/server` | dedicated server launcher; `examples/bot_client.rs`; `tests/headless_deps.rs` | no |
 | `apps/mcp` | `lightgo-mcp`, MCP server for LLMs (tools, resources, prompts) | no |
 | `apps/levelgen` | writes `assets/levels/test_level.glb` (with procedural PBR textures; `committed_level_is_up_to_date` checks it) | no |
@@ -319,6 +323,24 @@ code reads it via `lg_game::level_path()`, `project::scene_paths()`, `lg_game::l
 `cargo test -p lightgo-cli -- --ignored` after changing the facade or template).
 Never enable `lightgo/client` or `lightgo/editor` from a workspace package
 (`apps/server/tests/headless_deps.rs` fails).
+
+**Packaging** (`docs/learn/26-packaging.md`, `crates/lg_package`): `lightgo package
+[--server] [--archive zip|tar.gz] [--target linux|windows] [--all-assets] [--remote]
+[--debug]` in a game folder (`cargo run -p lightgo-cli -- package` packages the arena via
+`[workspace.metadata.lightgo.package]` in the root `Cargo.toml`). A packaged game is
+recognised by `lightgo-package.json` next to its executable (`lg_core::package`): both
+asset roots become the exe folder (never the compile-time source tree), `Game::new`
+ignores its root argument, and ship mode applies (`lg_core::ship::init(app)`: log file +
+crash-report panic hook; hot reload off; `--remote` only if packaged with `--remote`;
+player settings in `<config>/<id>/` over the package's `settings.json`). Launchers call
+`lg_core::ship::init` instead of `log_init::init`. Data shipped = scene folders' scenes
+and what they reference (keep references as project-relative strings: `mesh_libraries`,
+`prefab`, any `*.glb/.gltf/.png/.wav` value); anything loaded by a computed name needs
+`[package.metadata.lightgo] extra_files`. The template's `[features]` table
+(`client`/`editor` forwarded to `lightgo`) is what lets the package leave out the editor
+and build a headless server (`generated_server_build_is_headless`).
+`lg_package::DEFAULT_SETTINGS` must match the client's defaults (test in
+`lg_client/src/settings.rs`). `LIGHTGO_CRASH_TEST=1`, `LIGHTGO_NO_DIALOG=1` for testing.
 
 **Run things:**
 ```sh

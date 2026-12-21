@@ -65,6 +65,16 @@ This supersedes the stage order below where they differ; the stage sections rema
   `is_relevant`, client keys for weapon slots 3..7, game-defined sounds/effects, rules hot
   reload, HUD hooks (stage D).
 
+- C2 done (2026-12-21): packaging (`lightgo package [--server] [--archive zip|tar.gz]
+  [--target linux|windows] [--all-assets] [--remote]`, `lg_package`): release build without
+  the editor + headless server build (template features `client`/`editor`), referenced
+  assets only (scenes -> prefabs -> glTF -> buffers/images, missing-file warnings), license
+  notices from `cargo tree`, archives; packaged games find their data next to the exe
+  (`lightgo-package.json`) and run in ship mode (log file, crash reports, no remote unless
+  allowed, no hot reload); editor File > Package game; MCP `package_game`/`package_status`;
+  CI `package` job (Linux + Windows artifacts). See docs/learn/26-packaging.md. Still open:
+  AppImage/installers, code signing, cross-compiling to Windows (needs MinGW, untested).
+
 ### Decided
 - "Bigger" first means more features for game makers (2026-12-14).
 
