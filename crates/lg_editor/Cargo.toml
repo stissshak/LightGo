@@ -22,6 +22,8 @@ lg_remote.workspace = true
 # Play-mode footsteps (opened on the first Play).
 lg_audio.workspace = true
 egui.workspace = true
+# Asset browser texture thumbnails (PNG / JPEG decode, shrink).
+image = { workspace = true, features = ["png", "jpeg"] }
 # The Performance panel's statistics; Tracy zones with the `profile` feature.
 lg_profile.workspace = true
 serde_json.workspace = true

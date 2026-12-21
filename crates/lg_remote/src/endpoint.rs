@@ -208,6 +208,17 @@ pub trait RemoteHost {
         Err(RemoteError::unsupported("stop"))
     }
 
+    /// Editor UI state that is not part of the world: the selection and the document
+    /// being edited (a scene, or a prefab open in isolation). `params.action` says what:
+    /// `get_selection`, `select` (`ids`), `open_prefab` (`path`), `close_prefab`
+    /// (`save`). Only the editor implements it.
+    ///
+    /// # Errors
+    /// `unsupported` by default.
+    fn editor(&mut self, _world: &mut World, _params: &Value) -> Result<Value, RemoteError> {
+        Err(RemoteError::unsupported("editor"))
+    }
+
     /// Gate *before* a command runs. Return an error to refuse it without touching the
     /// world, e.g. a client in online play refuses everything that
     /// [`changes_world`](lg_command::Command::changes_world): its world mirrors the
@@ -438,6 +449,7 @@ impl RemoteEndpoint {
             "play" => reply.send_result(host.play(world)),
             "pause" => reply.send_result(host.pause(world)),
             "stop" => reply.send_result(host.stop(world)),
+            "editor" => reply.send_result(host.editor(world, &params)),
             "step" => {
                 let ticks = match params.get("ticks") {
                     None | Some(Value::Null) => Some(1),

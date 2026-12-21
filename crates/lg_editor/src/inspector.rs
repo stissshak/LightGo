@@ -306,6 +306,75 @@ impl InspectorState {
     }
 }
 
+/// The text a widget shows for a value that differs across the selection.
+pub const MIXED: &str = "—";
+
+/// Several entities' values of one component, merged for the inspector: the first
+/// value, plus the paths of the *leaves* where the values differ ("mixed", shown as
+/// "—"). Structs (maps with the same keys) and same-length lists are compared field by
+/// field, so selecting three crates at different heights shows `translation.y` as "—"
+/// but `translation.x` and `scale` normally. Anything else that differs (an enum
+/// variant, a list length) is mixed as a whole.
+///
+/// Editing a mixed field sets it on every entity: that is how you line up a selection.
+#[must_use]
+pub fn merge_values(values: &[Value]) -> (Value, Vec<String>) {
+    fn walk(values: &[&Value], path: &str, out: &mut Vec<String>) {
+        let first = values[0];
+        if values
+            .iter()
+            .all(|v| lg_command::prefab::nearly_equal(v, first))
+        {
+            return;
+        }
+        let join = |key: &str| {
+            if path.is_empty() {
+                key.to_owned()
+            } else {
+                format!("{path}.{key}")
+            }
+        };
+        match first {
+            Value::Map(m)
+                if values.iter().all(|v| {
+                    v.as_map()
+                        .is_some_and(|o| o.len() == m.len() && m.keys().all(|k| o.get(k).is_some()))
+                }) =>
+            {
+                for k in m.keys() {
+                    let children: Vec<&Value> =
+                        values.iter().filter_map(|v| v.as_map()?.get(k)).collect();
+                    walk(&children, &join(k), out);
+                }
+            }
+            Value::List(items)
+                if values
+                    .iter()
+                    .all(|v| matches!(v, Value::List(o) if o.len() == items.len())) =>
+            {
+                for i in 0..items.len() {
+                    let children: Vec<&Value> = values
+                        .iter()
+                        .filter_map(|v| match v {
+                            Value::List(o) => o.get(i),
+                            _ => None,
+                        })
+                        .collect();
+                    walk(&children, &format!("{path}[{i}]"), out);
+                }
+            }
+            _ => out.push(path.to_owned()),
+        }
+    }
+    let Some(first) = values.first() else {
+        return (Value::Null, Vec::new());
+    };
+    let refs: Vec<&Value> = values.iter().collect();
+    let mut mixed = Vec::new();
+    walk(&refs, "", &mut mixed);
+    (first.clone(), mixed)
+}
+
 /// Per-component context of the widget recursion.
 struct Cx<'a> {
     state: &'a mut InspectorState,
@@ -316,11 +385,25 @@ struct Cx<'a> {
     readonly: bool,
     /// Overridden paths of this component (prefab instances), `""` = all of it.
     overridden: &'a [String],
+    /// Multi-selection: paths whose values differ between the entities (`""` = all).
+    mixed: &'a [String],
 }
 
 impl Cx<'_> {
     fn key(&self, path: &str) -> String {
         format!("{}/{path}", self.key)
+    }
+
+    /// Does the value at `path` (or something inside it) differ across the selection?
+    fn is_mixed(&self, path: &str) -> bool {
+        self.mixed.iter().any(|m| {
+            m.is_empty()
+                || m == path
+                || m.starts_with(&format!("{path}."))
+                || m.starts_with(&format!("{path}["))
+                || path.starts_with(&format!("{m}."))
+                || path.starts_with(&format!("{m}["))
+        })
     }
 
     /// Does the field at `path` differ from the prefab? (It, a part of it, or the
@@ -448,6 +531,7 @@ pub fn inspector_ui(
                     meshes,
                     readonly: false,
                     overridden,
+                    mixed: &[],
                 };
                 let mut edited = value.clone();
                 if let Some(changed) = struct_body(ui, &mut cx, schema, &mut edited, "") {
@@ -529,6 +613,124 @@ pub fn inspector_ui(
     actions
 }
 
+/// The inspector for several entities (`ids` with their entity handles): the
+/// components *all* of them have, merged with [`merge_values`] (differing fields show
+/// "—"). Every returned action is meant for *every* entity (the caller turns it into one
+/// `batch`, merged per drag like a single edit). Prefab bookkeeping is hidden; per-entity
+/// things (name, override marks) are left to the single-entity inspector. `custom` draws
+/// a plugin's widget above a component's fields (see `plugin.rs`).
+pub fn multi_inspector_ui(
+    ui: &mut egui::Ui,
+    world: &World,
+    ids: &[(u64, Entity)],
+    state: &mut InspectorState,
+    meshes: &[String],
+) -> Vec<InspectorAction> {
+    let mut actions = Vec::new();
+    let Some(registry) = world.registry() else {
+        return actions;
+    };
+    ui.label(egui::RichText::new(format!("{} entities selected", ids.len())).strong());
+    ui.label(
+        egui::RichText::new(
+            "Shared components only. \u{2014} = differs between them; editing it sets the \
+             value on all (one undo step).",
+        )
+        .weak()
+        .small(),
+    );
+    ui.separator();
+    let per_entity: Vec<Vec<(String, Value)>> = ids
+        .iter()
+        .map(|(_, e)| registry.components_of(world, *e).unwrap_or_default())
+        .collect();
+    let Some(first) = per_entity.first() else {
+        return actions;
+    };
+    for (cname, _) in first {
+        if lg_command::prefab::BOOKKEEPING.contains(&cname.as_str()) {
+            continue;
+        }
+        let values: Option<Vec<Value>> = per_entity
+            .iter()
+            .map(|comps| {
+                comps
+                    .iter()
+                    .find(|(n, _)| n == cname)
+                    .map(|(_, v)| v.clone())
+            })
+            .collect();
+        let (Some(values), Some(reg)) = (values, registry.get(cname)) else {
+            continue; // not shared by every entity
+        };
+        let (merged, mixed) = merge_values(&values);
+        let schema = reg.schema();
+        let title = if mixed.is_empty() {
+            egui::RichText::new(cname).strong()
+        } else {
+            egui::RichText::new(format!("{cname}  (mixed)")).strong()
+        };
+        egui::CollapsingHeader::new(title)
+            .id_salt(("multi_component", cname))
+            .default_open(true)
+            .show(ui, |ui| {
+                let mut cx = Cx {
+                    state,
+                    key: format!("multi/{cname}"),
+                    component: cname,
+                    meshes,
+                    readonly: false,
+                    overridden: &[],
+                    mixed: &mixed,
+                };
+                let mut edited = merged.clone();
+                if let Some(changed) = struct_body(ui, &mut cx, schema, &mut edited, "") {
+                    let new = if changed.is_empty() {
+                        Some(edited.clone())
+                    } else {
+                        path::parse_path(&changed)
+                            .ok()
+                            .and_then(|segs| path::value_at(&edited, &segs).ok().cloned())
+                    };
+                    if let Some(value) = new {
+                        actions.push(InspectorAction::SetField {
+                            component: cname.clone(),
+                            path: changed,
+                            value,
+                        });
+                    }
+                }
+                if ui.small_button("Remove from all").clicked() {
+                    actions.push(InspectorAction::RemoveComponent {
+                        component: cname.clone(),
+                    });
+                }
+            });
+    }
+    ui.separator();
+    let mut addable: Vec<&str> = registry
+        .names()
+        .filter(|n| !lg_command::prefab::BOOKKEEPING.contains(n))
+        .filter(|n| {
+            per_entity
+                .iter()
+                .any(|c| !c.iter().any(|(name, _)| name == n))
+        })
+        .collect();
+    addable.sort_unstable();
+    ui.menu_button("Add component to all", |ui| {
+        for name in addable {
+            if ui.button(name).clicked() {
+                actions.push(InspectorAction::AddComponent {
+                    component: name.to_owned(),
+                });
+                ui.close();
+            }
+        }
+    });
+    actions
+}
+
 /// Is this field edited with a color picker? A `Vec3` (RGB, e.g. a light's `color`) or
 /// `Vec4` (RGBA, `base_color`) whose name contains "color". A naming heuristic: the
 /// schema has no "this is a color" type, and every color field in the engine is named
@@ -563,6 +765,7 @@ pub fn resource_ui(
         meshes: &[],
         readonly: false,
         overridden: &[],
+        mixed: &[],
     };
     let mut edited = value;
     let changed = struct_body(ui, &mut cx, schema, &mut edited, "")?;
@@ -650,11 +853,17 @@ fn value_ui(
                 if matches!(schema.name.as_str(), "Vec2" | "Vec3" | "Vec4") =>
             {
                 let is_color = is_color_field(label, &schema.name);
+                let mixed = cx.is_mixed(path);
                 row(ui, shown.clone(), hover, |ui| {
                     if is_color {
-                        color_ui(ui, value, path)
+                        let r = color_ui(ui, value, path);
+                        if mixed {
+                            ui.label(egui::RichText::new(MIXED).weak())
+                                .on_hover_text("Differs between the selected entities");
+                        }
+                        r
                     } else {
-                        vector_ui(ui, fields, value, path)
+                        vector_ui(ui, cx, fields, value, path)
                     }
                 })
             }
@@ -668,10 +877,13 @@ fn value_ui(
             }
             SchemaKind::Bool => row(ui, shown.clone(), hover, |ui| {
                 let mut b = matches!(value, Value::Bool(true));
-                ui.checkbox(&mut b, "").changed().then(|| {
-                    *value = Value::Bool(b);
-                    path.to_owned()
-                })
+                let mixed = cx.is_mixed(path);
+                ui.add(egui::Checkbox::new(&mut b, "").indeterminate(mixed))
+                    .changed()
+                    .then(|| {
+                        *value = Value::Bool(b);
+                        path.to_owned()
+                    })
             }),
             SchemaKind::Int { signed, bits } => {
                 let (lo, hi) = field
@@ -679,7 +891,11 @@ fn value_ui(
                     .map_or_else(|| int_bounds(*signed, *bits), |r| (r.min, r.max));
                 row(ui, shown.clone(), hover, |ui| {
                     let mut n = value.as_f64().unwrap_or(0.0) as i64;
-                    let r = ui.add(egui::DragValue::new(&mut n).range(lo as i64..=hi as i64));
+                    let mut drag = egui::DragValue::new(&mut n).range(lo as i64..=hi as i64);
+                    if cx.is_mixed(path) {
+                        drag = drag.custom_formatter(|_, _| MIXED.to_owned());
+                    }
+                    let r = ui.add(drag);
                     r.changed().then(|| {
                         *value = Value::Int(n);
                         path.to_owned()
@@ -695,6 +911,9 @@ fn value_ui(
                         Some(r) => drag.range(r.min..=r.max).speed((r.max - r.min) / 300.0),
                         None => drag.speed(0.01),
                     };
+                    if cx.is_mixed(path) {
+                        drag = drag.custom_formatter(|_, _| MIXED.to_owned());
+                    }
                     ui.add(drag).changed().then(|| {
                         *value = Value::Float(x);
                         path.to_owned()
@@ -707,7 +926,11 @@ fn value_ui(
                 })
             }
             SchemaKind::String => row(ui, shown.clone(), hover, |ui| {
-                let current = value.as_str().unwrap_or("").to_owned();
+                let current = if cx.is_mixed(path) {
+                    MIXED.to_owned()
+                } else {
+                    value.as_str().unwrap_or("").to_owned()
+                };
                 text_field(ui, cx.state, &cx.key(path), &current).map(|s| {
                     *value = Value::String(s);
                     path.to_owned()
@@ -780,6 +1003,7 @@ fn row<R>(
 
 fn vector_ui(
     ui: &mut egui::Ui,
+    cx: &Cx<'_>,
     fields: &[FieldSchema],
     value: &mut Value,
     path: &str,
@@ -793,12 +1017,15 @@ fn vector_ui(
             continue;
         };
         let mut x = v.as_f64().unwrap_or(0.0);
-        let r = ui.add(
-            egui::DragValue::new(&mut x)
-                .speed(0.01)
-                .max_decimals(3)
-                .prefix(format!("{} ", f.name)),
-        );
+        let mut drag = egui::DragValue::new(&mut x)
+            .speed(0.01)
+            .max_decimals(3)
+            .prefix(format!("{} ", f.name));
+        if cx.is_mixed(&format!("{path}.{}", f.name)) {
+            // (The prefix "x " is still drawn by the DragValue.)
+            drag = drag.custom_formatter(|_, _| MIXED.to_owned());
+        }
+        let r = ui.add(drag);
         if r.changed() {
             *v = Value::Float(x);
             changed = Some(format!("{path}.{}", f.name));
@@ -852,16 +1079,17 @@ fn quat_ui(ui: &mut egui::Ui, cx: &mut Cx<'_>, value: &mut Value, path: &str) ->
     let key = cx.key(path);
     let mut ypr = display_ypr(cx.state.ypr.get(&key).copied(), current);
     let mut changed = false;
+    let mixed = cx.is_mixed(path);
     for (i, name) in ["yaw", "pitch", "roll"].iter().enumerate() {
-        changed |= ui
-            .add(
-                egui::DragValue::new(&mut ypr[i])
-                    .speed(0.5)
-                    .max_decimals(2)
-                    .prefix(format!("{name} "))
-                    .suffix("°"),
-            )
-            .changed();
+        let mut drag = egui::DragValue::new(&mut ypr[i])
+            .speed(0.5)
+            .max_decimals(2)
+            .prefix(format!("{name} "))
+            .suffix("°");
+        if mixed {
+            drag = drag.custom_formatter(|_, _| MIXED.to_owned());
+        }
+        changed |= ui.add(drag).changed();
     }
     if !changed {
         return None;
@@ -875,8 +1103,13 @@ fn quat_ui(ui: &mut egui::Ui, cx: &mut Cx<'_>, value: &mut Value, path: &str) ->
 fn mesh_combo(ui: &mut egui::Ui, cx: &mut Cx<'_>, value: &mut Value, path: &str) -> Option<String> {
     let current = value.as_str().unwrap_or("").to_owned();
     let mut chosen = current.clone();
+    let shown = if cx.is_mixed(path) {
+        MIXED.to_owned()
+    } else {
+        current.clone()
+    };
     egui::ComboBox::from_id_salt(cx.key(path))
-        .selected_text(&current)
+        .selected_text(&shown)
         .show_ui(ui, |ui| {
             for m in cx.meshes {
                 ui.selectable_value(&mut chosen, m.clone(), m);
@@ -898,10 +1131,15 @@ fn enum_ui(
 ) -> Option<String> {
     let current = variant_of(value).unwrap_or("?").to_owned();
     let mut chosen = current.clone();
+    let shown = if cx.is_mixed(path) {
+        MIXED.to_owned()
+    } else {
+        current.clone()
+    };
     ui.horizontal(|ui| {
         ui.label(label);
         egui::ComboBox::from_id_salt(cx.key(path))
-            .selected_text(&current)
+            .selected_text(&shown)
             .show_ui(ui, |ui| {
                 for v in variants {
                     let r = ui.selectable_value(&mut chosen, v.name.clone(), &v.name);
@@ -1181,6 +1419,48 @@ mod tests {
                 "Environment.ambient_ground_color",
             ]
         );
+    }
+
+    /// Mixed-value logic: equal fields are not mixed, differing leaves are, by path.
+    #[test]
+    fn merged_values_mark_differing_leaves() {
+        let t =
+            |x: f32, y: f32| lg_math::Transform::from_translation(Vec3::new(x, y, 0.0)).to_value();
+        let (v, mixed) = merge_values(&[t(1.0, 2.0), t(1.0, 5.0), t(1.0, 2.0)]);
+        assert_eq!(v, t(1.0, 2.0), "shows the first value");
+        assert_eq!(mixed, ["translation.y"]);
+        let (_, none) = merge_values(&[t(1.0, 2.0), t(1.0, 2.0)]);
+        assert!(none.is_empty());
+        // Lists of different length and different scalars: mixed as a whole.
+        let (_, m) = merge_values(&[
+            Value::List(vec![Value::Int(1)]),
+            Value::List(vec![Value::Int(1), Value::Int(2)]),
+        ]);
+        assert_eq!(m, [""]);
+        let (_, m) = merge_values(&[
+            Value::List(vec![Value::Int(1), Value::Int(2)]),
+            Value::List(vec![Value::Int(1), Value::Int(3)]),
+        ]);
+        assert_eq!(m, ["[1]"]);
+        // Float noise is not "mixed" (the same tolerance prefab overrides use).
+        let (_, m) = merge_values(&[Value::Float(1.0), Value::Float(1.000_01)]);
+        assert!(m.is_empty());
+        // The widget-side check: a vector is mixed if any of its fields is.
+        let mut state = InspectorState::default();
+        let mixed = vec!["translation.y".to_owned()];
+        let cx = Cx {
+            state: &mut state,
+            key: String::new(),
+            component: "Transform",
+            meshes: &[],
+            readonly: false,
+            overridden: &[],
+            mixed: &mixed,
+        };
+        assert!(cx.is_mixed("translation"));
+        assert!(cx.is_mixed("translation.y"));
+        assert!(!cx.is_mixed("translation.x"));
+        assert!(!cx.is_mixed("scale"));
     }
 
     #[test]

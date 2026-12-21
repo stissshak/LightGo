@@ -195,8 +195,9 @@ override the material too (`null` = keep). Add it the first time, then change it
 
 ### 4.5 Crates, then duplicate a group with `batch`
 
-There is no "clone" command: read the originals, then spawn copies with new names and
-shifted translations in one `batch`.
+The short way is the `duplicate` tool (section 4.14): copies with free names, moved by an
+offset, one undo step. The long way below spells every copy out: read the originals, then
+spawn copies with new names and shifted translations in one `batch`.
 
 ```json recipe=duplicate_group
 {"name": "batch", "arguments": {"commands": [
@@ -481,6 +482,35 @@ poll. It works offline (no live app needed) on the project folder the server run
 file it references that does not exist: fix it and package again. Only files the scenes
 reference ship; `all_assets: true` ships everything. One job at a time; `out` (default
 `dist`) must be inside the project. Background: `docs/learn/26-packaging.md`.
+
+### 4.14 Several entities at once: duplicate, move as a group, show the user
+
+`duplicate` copies any number of entities in one undo step (names become `crate_1_2`,
+...; prefab instances stay instances, overrides included) and returns the new ids.
+`transform_entities` moves / rotates / scales a group around a pivot exactly like the
+editor's gizmo on a multi-selection (one undo step; instance roots carry their members).
+In the live editor, `select_entities` highlights what you changed so the human sees it,
+and `get_selection` tells you what *they* selected ("make these taller").
+
+```json
+{"name": "duplicate", "arguments": {"entities": ["crate_1", "crate_2"], "offset": [0, 0, 3]}}
+{"name": "transform_entities", "arguments": {"entities": ["crate_1_2", "crate_2_2"],
+  "rotate": {"yaw_pitch_roll_deg": [45, 0, 0]}, "pivot": "center"}}
+{"name": "transform_entities", "arguments": {"entities": ["crate_1_2", "crate_2_2"],
+  "translate": [0, 0, 1], "scale": [1, 1.5, 1], "pivot": "individual"}}
+{"name": "select_entities", "arguments": {"ids": [<the ids duplicate returned>]}}
+{"name": "get_selection", "arguments": {}}
+```
+
+`pivot`: `"center"` (middle of the group's origins, default), `"first"` (the first entity
+listed), `"individual"` (each entity around itself) or a point `[x, y, z]`. Order inside
+one call: scale, rotate, translate.
+
+Editing a prefab file directly (live editor): `open_prefab {"path":
+"prefabs/pillar.prefab.json"}` swaps the editor to the prefab's own entities (prefab space,
+root first, own undo history); every command now edits the prefab. `close_prefab {"save":
+true}` writes the file and rebuilds every instance in the scene (one scene undo step);
+`save: false` drops the edits. `status` shows `prefab_open` while one is open.
 
 ## 5. Troubleshooting
 

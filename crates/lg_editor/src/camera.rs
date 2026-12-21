@@ -166,7 +166,6 @@ impl ViewCamera {
 
     /// Camera space -> NDC. `None` if the point is not in front of the near plane.
     #[must_use]
-    #[cfg(test)]
     pub fn camera_to_ndc(&self, c: Vec3) -> Option<Vec2> {
         if -c.z < NEAR {
             return None;
@@ -183,8 +182,9 @@ impl ViewCamera {
     }
 
     /// World point -> NDC, `None` behind the camera.
+    /// (Lines use [`ViewCamera::project_segment`], which clips at the near plane; points:
+    /// box selection, plugin overlays.)
     #[must_use]
-    #[cfg(test)] // the UI projects segments (with near clipping); tests project points
     pub fn project(&self, p: Vec3) -> Option<Vec2> {
         self.camera_to_ndc(self.camera_space(p))
     }

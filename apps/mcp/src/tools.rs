@@ -27,6 +27,8 @@ pub enum Action {
     ExecuteCommand,
     GetGameData,
     SetGameData,
+    /// The live editor's `editor` method with this `action` (selection, prefab document).
+    Editor(&'static str),
     PackageGame,
     PackageStatus,
 }
@@ -202,6 +204,25 @@ const COMMAND_TOOLS: &[(&str, &str, &str, bool)] = &[
         "Import scene",
         "Spawn every entity of a scene document given inline (one undo step). keep_ids=false \
       assigns fresh ids, to import the same scene twice.",
+        false,
+    ),
+    (
+        "duplicate",
+        "Duplicate entities",
+        "Copy several entities at once (one undo step): each copy gets a free name (crate -> \
+      crate_2) and is moved by offset (default none). Prefab instances are copied as instances \
+      with all their overrides; members of a selected instance come along with it. Returns the \
+      new ids (same order).",
+        false,
+    ),
+    (
+        "transform_entities",
+        "Move/rotate/scale a group",
+        "Move, rotate and/or scale several entities together, as one undo step, like the \
+      editor's gizmo on a multi-selection: translate [x,y,z] (meters), rotate \
+      ({\"yaw_pitch_roll_deg\": [90, 0, 0]} or a quaternion {x, y, z, w}), scale [x,y,z] factors, around pivot: \
+      \"center\" (middle of the group, default), \"first\" (the first entity), \"individual\" \
+      (each around itself) or a point [x,y,z].",
         false,
     ),
     (
@@ -448,6 +469,56 @@ pub fn tools() -> Vec<Tool> {
             input_schema: object(json!({}), &[]),
             read_only: false,
             action: Action::Stop,
+        },
+        Tool {
+            name: "get_selection",
+            title: "Editor selection",
+            description: "The live editor's selected entity ids (the active one last), their \
+                          names, and which document is open (the scene, or a prefab in \
+                          isolation)."
+                .into(),
+            input_schema: object(json!({}), &[]),
+            read_only: true,
+            action: Action::Editor("get_selection"),
+        },
+        Tool {
+            name: "select_entities",
+            title: "Select in the editor",
+            description: "Set the live editor's selection (what the human sees highlighted; \
+                          [] clears it). Use it to show the user what you changed or mean."
+                .into(),
+            input_schema: object(
+                json!({"ids": {"type": "array", "items": {"type": "integer"}, "description": "entity ids, the last becomes the active one"}}),
+                &["ids"],
+            ),
+            read_only: false,
+            action: Action::Editor("select"),
+        },
+        Tool {
+            name: "open_prefab",
+            title: "Open prefab document",
+            description: "Open a prefab file in the live editor in isolation: the editor's \
+                          world becomes the prefab's own entities (in prefab space, root \
+                          first, own undo history) until close_prefab. Every command (spawn, \
+                          set_field, ...) then edits the prefab, not the scene."
+                .into(),
+            input_schema: object(
+                json!({"path": {"type": "string", "description": "e.g. prefabs/pillar.prefab.json"}}),
+                &["path"],
+            ),
+            read_only: false,
+            action: Action::Editor("open_prefab"),
+        },
+        Tool {
+            name: "close_prefab",
+            title: "Close prefab document",
+            description: "Back from the prefab document to the scene. save=true writes the \
+                          prefab file first and rebuilds every instance in the scene (one \
+                          scene undo step); save=false drops unsaved prefab edits."
+                .into(),
+            input_schema: object(json!({"save": {"type": "boolean", "default": false}}), &[]),
+            read_only: false,
+            action: Action::Editor("close_prefab"),
         },
         Tool {
             name: "execute_command",

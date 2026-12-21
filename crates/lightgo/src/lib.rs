@@ -86,6 +86,14 @@ pub fn run_client(game: Game, args: Vec<String>) -> anyhow::Result<()> {
 ///
 /// # Errors
 /// Bad arguments or a failure to start.
+/// Editor plugins (API v0, unstable): `game.with_editor_plugin(MyPanel)` adds panels,
+/// menu items, inspector widgets and viewport drawings to the editor. See
+/// `lg_editor::EditorPlugin` and `docs/learn/25-editor-for-makers.md`.
+#[cfg(feature = "editor")]
+pub mod editor {
+    pub use lg_editor::{EditorPlugin, GameEditorExt, PluginCx, egui};
+}
+
 #[cfg(feature = "editor")]
 pub fn run_editor(game: Game, args: Vec<String>) -> anyhow::Result<()> {
     lg_editor::run(game, args)

@@ -863,3 +863,177 @@ fn bad_input_is_explained() {
     assert!(err(&mut h, &mut w, json!({"op": "set_field", "entity": "pillar_1", "component": "PrefabMember", "path": "local", "value": 5})).contains("read-only"));
     assert!(err(&mut h, &mut w, json!({"op": "create_prefab_from_entities", "entities": ["pillar_1/cap"], "path": "prefabs/y.prefab.json"})).contains("part of a prefab instance"));
 }
+
+// ---- several entities: duplicate, transform_entities, group drags ---------------------------
+
+/// The fix for "duplicating an instance drops its overrides": `duplicate` copies the
+/// instance *record*, overrides included, and the copy saves the same overrides.
+#[test]
+fn duplicating_an_instance_keeps_its_overrides() {
+    let mut w = mem_world();
+    let mut h = History::new();
+    exec(
+        &mut h,
+        &mut w,
+        json!({"op": "instantiate_prefab", "prefab": PILLAR, "name": "p",
+               "transform": {"translation": [1, 0, 0]}}),
+    );
+    exec(
+        &mut h,
+        &mut w,
+        json!({"op": "set_field", "entity": "p/cap", "component": "MaterialOverride",
+               "path": "base_color", "value": [1, 0, 0, 1]}),
+    );
+    exec(
+        &mut h,
+        &mut w,
+        json!({"op": "spawn", "name": "lamp", "components": {"Transform": {"translation": [5, 0, 0]}}}),
+    );
+    // A member listed with its root is carried by it (not copied twice).
+    let r = exec(
+        &mut h,
+        &mut w,
+        json!({"op": "duplicate", "entities": ["p", "p/cap", "lamp"], "offset": [0, 0, 2]}),
+    );
+    assert_eq!(r["result"], "duplicated");
+    let ids: Vec<u64> = r["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2, "{r}");
+    let copy = find_by_id(&w, ids[0]).unwrap();
+    let copy_name = crate::identity::name_of(&w, copy).unwrap();
+    assert_eq!(copy_name, "p_2");
+    // The override came along...
+    let cap = get(&mut h, &mut w, "p_2/cap", "MaterialOverride", "base_color");
+    assert_eq!(f(cap.as_map().unwrap().get("x").unwrap()), 1.0);
+    // ... and is an override of the copy (saved as such), not a baked-in value.
+    let scene = snapshot(&mut w);
+    let rec = scene
+        .instances
+        .iter()
+        .find(|r| r.name.as_deref() == Some("p_2"))
+        .unwrap();
+    assert_eq!(rec.overrides.len(), 1, "{:?}", rec.overrides);
+    assert_eq!(rec.prefab, PILLAR);
+    // Placed by the offset.
+    let t = get(&mut h, &mut w, "p_2", "Transform", "translation");
+    assert_eq!(f(t.as_map().unwrap().get("z").unwrap()), 2.0);
+    let lamp = get(&mut h, &mut w, "lamp_2", "Transform", "translation");
+    assert_eq!(f(lamp.as_map().unwrap().get("x").unwrap()), 5.0);
+    // One undo removes every copy, members included.
+    let before = w.len();
+    exec(&mut h, &mut w, json!({"op": "undo"}));
+    assert_eq!(w.len(), before - 4, "3 pillar entities + the lamp copy");
+    assert!(find_by_name(&w, "p_2/cap").is_empty());
+    exec(&mut h, &mut w, json!({"op": "redo"}));
+    assert_eq!(find_by_name(&w, "p_2/cap").len(), 1);
+}
+
+#[test]
+fn transform_entities_rotates_a_group_around_its_center_in_one_step() {
+    let mut w = mem_world();
+    let mut h = History::new();
+    for (name, x) in [("a", 2.0), ("b", -2.0)] {
+        exec(
+            &mut h,
+            &mut w,
+            json!({"op": "spawn", "name": name, "components": {"Transform": {"translation": [x, 0, 0]}}}),
+        );
+    }
+    exec(
+        &mut h,
+        &mut w,
+        json!({"op": "instantiate_prefab", "prefab": PILLAR, "name": "p",
+               "transform": {"translation": [0, 0, 4]}}),
+    );
+    exec(
+        &mut h,
+        &mut w,
+        json!({"op": "transform_entities", "entities": ["a", "b"],
+               "rotate": {"yaw_pitch_roll_deg": [90, 0, 0]}, "translate": [0, 1, 0]}),
+    );
+    let a = get(&mut h, &mut w, "a", "Transform", "translation");
+    let m = a.as_map().unwrap();
+    assert!(
+        (f(m.get("z").unwrap()) + 2.0).abs() < 1e-4 && (f(m.get("y").unwrap()) - 1.0).abs() < 1e-4,
+        "{a}"
+    );
+    // An instance in the group: its members follow the root.
+    exec(
+        &mut h,
+        &mut w,
+        json!({"op": "transform_entities", "entities": ["p", "p/shaft"], "translate": [10, 0, 0]}),
+    );
+    let shaft = get(&mut h, &mut w, "p/shaft", "Transform", "translation");
+    assert!(
+        (f(shaft.as_map().unwrap().get("x").unwrap()) - 10.0).abs() < 1e-4,
+        "moved once: {shaft}"
+    );
+    // Undo: one step each.
+    exec(&mut h, &mut w, json!({"op": "undo"}));
+    exec(&mut h, &mut w, json!({"op": "undo"}));
+    let a = get(&mut h, &mut w, "a", "Transform", "translation");
+    assert!((f(a.as_map().unwrap().get("x").unwrap()) - 2.0).abs() < 1e-5);
+    // Bad input is explained.
+    let err = h
+        .execute_value(&mut w, &json!({"op": "transform_entities", "entities": []}))
+        .unwrap_err();
+    assert!(err.to_string().contains("empty"), "{err}");
+}
+
+/// A group drag sends a batch of edits every frame; merged, it is one undo step and the
+/// revert is the state before the drag.
+#[test]
+fn group_drag_batches_merge_into_one_undo_step() {
+    let mut w = mem_world();
+    let mut h = History::new();
+    for name in ["a", "b"] {
+        exec(
+            &mut h,
+            &mut w,
+            json!({"op": "spawn", "name": name, "components": {"Transform": {}}}),
+        );
+    }
+    let frame = |x: f64| {
+        crate::Command::from_json(
+            &json!({"op": "batch", "commands": [
+                {"op": "set_component", "entity": "a", "component": "Transform", "value": {"translation": [x, 0, 0]}},
+                {"op": "set_component", "entity": "b", "component": "Transform", "value": {"translation": [x, 1, 0]}}
+            ]})
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let labels_before = h.undo_labels().count();
+    for x in [1.0, 2.0, 3.0] {
+        h.execute_merge(&mut w, &frame(x), &mut |_| Ok(())).unwrap();
+    }
+    h.end_merge();
+    assert_eq!(
+        h.undo_labels().count(),
+        labels_before + 1,
+        "one step for the drag"
+    );
+    exec(&mut h, &mut w, json!({"op": "undo"}));
+    let b = get(&mut h, &mut w, "b", "Transform", "translation");
+    assert_eq!(
+        f(b.as_map().unwrap().get("y").unwrap()),
+        0.0,
+        "back to before the drag"
+    );
+    // A batch over *other* entities does not join an open step.
+    h.execute_merge(&mut w, &frame(4.0), &mut |_| Ok(()))
+        .unwrap();
+    let other = crate::Command::from_json(
+        &json!({"op": "batch", "commands": [
+            {"op": "set_component", "entity": "a", "component": "Transform", "value": {"translation": [9, 0, 0]}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    h.execute_merge(&mut w, &other, &mut |_| Ok(())).unwrap();
+    assert_eq!(h.undo_labels().count(), labels_before + 2);
+}

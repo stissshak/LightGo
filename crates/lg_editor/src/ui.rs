@@ -39,6 +39,7 @@ use crate::hierarchy::{self, HierarchyAction, HierarchyState};
 use crate::inspector::{self, InspectorAction, InspectorState};
 use crate::lights;
 use crate::picking;
+use crate::selection::Selection;
 use crate::settings::{self, EditorSettings};
 use crate::volumes;
 
@@ -48,6 +49,17 @@ pub enum BottomTab {
     Assets,
     /// The prefab browser (`prefabs/*.prefab.json`).
     Prefabs,
+    /// An editor plugin's panel (index into `EditorUi::plugins`).
+    Plugin(usize),
+}
+
+/// What to do once the user answered the unsaved-changes prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AfterUnsaved {
+    Open(String),
+    Quit,
+    /// Leave the prefab being edited (back to the scene).
+    ClosePrefab,
 }
 
 /// A modal dialog.
@@ -62,6 +74,14 @@ pub enum Dialog {
     /// Edit > "Create prefab from selection": where to write the file.
     CreatePrefab {
         path: String,
+    },
+    /// Unsaved changes: save, discard or cancel, then do `then`.
+    Unsaved {
+        then: AfterUnsaved,
+    },
+    /// Edit > "Rename selection": a base name for every selected entity.
+    GroupRename {
+        base: String,
     },
     Help,
 }
@@ -117,7 +137,8 @@ pub struct UiRequests {
 }
 
 pub struct EditorUi {
-    pub selected: Option<u64>,
+    /// The selected entities (ordered, the last active), see `selection.rs`.
+    pub selection: Selection,
     pub camera: FlyCamera,
     pub hierarchy: HierarchyState,
     pub inspector: InspectorState,
@@ -148,8 +169,8 @@ pub struct EditorUi {
     camera_cut: bool,
     /// Inspector state of the Environment window (separate keys from the entity's).
     environment_state: InspectorState,
-    /// Mesh selected in the Assets tab.
-    asset: Option<String>,
+    /// The asset browser (Assets tab, `assets.rs`).
+    pub assets: crate::assets::AssetBrowser,
     /// Assets tab: the glTF path typed or picked for "Import glTF".
     import_path: String,
     /// glTF files found in the allowed folders (refreshed when the tab opens a picker).
@@ -158,12 +179,22 @@ pub struct EditorUi {
     prefab_files: Option<Vec<String>>,
     /// Prefab selected in the Prefabs tab.
     prefab: Option<String>,
+    /// The last copied scene JSON (Edit > Paste without the OS clipboard).
+    clipboard: Option<String>,
+    /// A box selection in progress: where the drag started (screen points).
+    box_select: Option<Pos2>,
+    /// The fly camera of the scene while a prefab is open (restored on Back).
+    prefab_camera: Option<FlyCamera>,
+    /// The window's close button was pressed with unsaved changes (lib.rs): ask.
+    pub quit_requested: bool,
+    /// The game's editor plugins (`plugin.rs`).
+    pub plugins: Vec<std::sync::Arc<crate::plugin::PluginSlot>>,
 }
 
 impl Default for EditorUi {
     fn default() -> Self {
         Self {
-            selected: None,
+            selection: Selection::default(),
             camera: FlyCamera::default(),
             hierarchy: HierarchyState::default(),
             inspector: InspectorState::default(),
@@ -184,17 +215,24 @@ impl Default for EditorUi {
             show_performance: false,
             camera_cut: false,
             environment_state: InspectorState::default(),
-            asset: None,
+            assets: crate::assets::AssetBrowser::default(),
             import_path: String::new(),
             import_candidates: Vec::new(),
             prefab_files: None,
             prefab: None,
+            clipboard: None,
+            box_select: None,
+            quit_requested: false,
+            prefab_camera: None,
+            plugins: Vec::new(),
         }
     }
 }
 
 /// Tint of the toolbar while playing (Unity-style "you are in play mode" reminder).
 const PLAY_TINT: Color32 = Color32::from_rgb(40, 70, 110);
+/// Background of the breadcrumb bar while a prefab is open in isolation.
+const PREFAB_TINT: Color32 = Color32::from_rgb(30, 80, 60);
 const SELECTION_COLOR: Color32 = Color32::from_rgb(255, 170, 40);
 
 impl EditorUi {
@@ -209,14 +247,41 @@ impl EditorUi {
         self.message = Some((text, error, Instant::now()));
     }
 
-    /// Select an entity (or nothing); resets per-entity inspector state.
+    /// Select exactly one entity (or nothing).
     pub fn select(&mut self, id: Option<u64>) {
-        if id != self.selected {
+        let mut s = Selection::default();
+        s.set_only(id);
+        self.set_selection(s);
+    }
+
+    /// Select exactly these entities (the last one active).
+    pub fn select_many(&mut self, ids: impl IntoIterator<Item = u64>) {
+        let mut s = Selection::default();
+        s.set(ids);
+        self.set_selection(s);
+    }
+
+    /// Replace the selection; resets per-entity inspector state if it changed.
+    pub fn set_selection(&mut self, s: Selection) {
+        if s.ids() != self.selection.ids() {
             self.inspector.clear();
             self.gizmo.drag = None;
             self.hierarchy.scroll_to_selected = true;
         }
-        self.selected = id;
+        self.selection = s;
+    }
+
+    /// The active entity (the one selected last), if any.
+    #[must_use]
+    pub fn active(&self) -> Option<u64> {
+        self.selection.active()
+    }
+
+    /// The selection reduced to what group operations act on (instance members whose
+    /// root is selected are carried by it), active entity first.
+    #[must_use]
+    pub fn top_level(&self, doc: &Doc) -> Vec<u64> {
+        lg_command::multi::top_level(doc.world(), &self.selection.active_first())
     }
 
     /// Did the camera jump since the last call (focus, reset camera)?
@@ -226,22 +291,40 @@ impl EditorUi {
 
     /// Point the fly camera at entity `id`.
     pub fn focus(&mut self, doc: &Doc, id: u64) {
-        self.camera_cut = true;
+        self.focus_many(doc, &[id]);
+    }
+
+    /// Point the fly camera at the box around all of `ids` (F with a multi-selection).
+    pub fn focus_many(&mut self, doc: &Doc, ids: &[u64]) {
         let world = doc.world();
-        let Some(e) = lg_command::identity::find_by_id(world, id) else {
-            return;
+        let mut bounds: Option<(Vec3, Vec3)> = None;
+        let mut grow = |lo: Vec3, hi: Vec3| {
+            bounds = Some(match bounds {
+                Some((a, b)) => (a.min(lo), b.max(hi)),
+                None => (lo, hi),
+            });
         };
-        match picking::entity_box(world, e, &doc.mesh_bounds) {
-            Some(b) => self
-                .camera
-                .focus((b.min + b.max) * 0.5, (b.max - b.min).length() * 0.5),
-            None => {
-                if let Some(t) = world.get::<Transform>(e) {
-                    // A light: frame its reach (half of it: the bright part).
-                    let radius = lights::focus_radius(world, e).unwrap_or(1.0);
-                    self.camera.focus(t.translation, radius);
+        for id in ids {
+            let Some(e) = lg_command::identity::find_by_id(world, *id) else {
+                continue;
+            };
+            match picking::entity_box(world, e, &doc.mesh_bounds) {
+                Some(b) => grow(b.min, b.max),
+                None => {
+                    if let Some(t) = world.get::<Transform>(e) {
+                        // A light: frame its reach (half of it: the bright part).
+                        let r = lights::focus_radius(world, e).unwrap_or(1.0);
+                        grow(
+                            t.translation - Vec3::splat(r),
+                            t.translation + Vec3::splat(r),
+                        );
+                    }
                 }
             }
+        }
+        if let Some((lo, hi)) = bounds {
+            self.camera_cut = true;
+            self.camera.focus((lo + hi) * 0.5, (hi - lo).length() * 0.5);
         }
     }
 
@@ -281,47 +364,159 @@ impl EditorUi {
     /// The whole UI for one frame.
     pub fn show(&mut self, ui: &mut egui::Ui, doc: &mut Doc, info: &FrameInfo) -> UiRequests {
         let mut req = UiRequests::default();
+        if std::mem::take(&mut self.quit_requested) {
+            self.request_quit(doc, &mut req);
+        }
         self.shortcuts(ui.ctx(), doc, &mut req);
         self.menu_bar(ui, doc, &mut req);
+        self.prefab_bar(ui, doc);
         self.toolbar(ui, doc, &mut req);
         self.status_bar(ui, doc, info);
         self.package.ui(ui.ctx());
+        // Panel sizes come from the saved layout (`settings.rs`); what the user drags
+        // them to is measured below and saved when the mouse is released.
+        let layout = self.settings.layout.clone();
+        let mut measured = layout.clone();
         if self.show_bottom {
-            egui::Panel::bottom("bottom")
+            let r = egui::Panel::bottom("bottom")
                 .resizable(true)
-                .default_size(170.0)
+                .default_size(layout.bottom_height)
                 .show(ui, |ui| self.bottom_panel(ui, doc, &mut req));
+            measured.bottom_height = r.response.rect.height();
         }
         if self.show_hierarchy {
-            egui::Panel::left("hierarchy")
+            let r = egui::Panel::left("hierarchy")
                 .resizable(true)
-                .default_size(220.0)
+                .default_size(layout.hierarchy_width)
                 .show(ui, |ui| {
                     ui.heading("Hierarchy");
                     let actions = hierarchy::hierarchy_ui(
                         ui,
                         doc.world(),
-                        self.selected,
+                        &self.selection,
                         &mut self.hierarchy,
                     );
                     self.apply_hierarchy(doc, actions);
                 });
+            measured.hierarchy_width = r.response.rect.width();
         }
         if self.show_inspector {
-            egui::Panel::right("inspector")
+            let r = egui::Panel::right("inspector")
                 .resizable(true)
-                .default_size(320.0)
+                .default_size(layout.inspector_width)
                 .show(ui, |ui| {
                     ui.heading("Inspector");
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| self.inspector_panel(ui, doc));
                 });
+            measured.inspector_width = r.response.rect.width();
         }
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport_ui(ui, doc, info));
         self.dialogs(ui.ctx(), doc, &mut req);
         self.environment_window(ui.ctx(), doc);
+        self.remember_layout(ui.ctx(), measured);
         req
+    }
+
+    /// Restore the saved layout's panels and bottom tab (startup).
+    pub fn apply_layout(&mut self) {
+        let l = &self.settings.layout;
+        self.show_hierarchy = l.show_hierarchy;
+        self.show_inspector = l.show_inspector;
+        self.show_bottom = l.show_bottom;
+        self.tab = match l.bottom_tab.as_str() {
+            "assets" => BottomTab::Assets,
+            "prefabs" => BottomTab::Prefabs,
+            "console" => BottomTab::Console,
+            name => self
+                .plugins
+                .iter()
+                .position(|p| p.name() == name)
+                .map_or(BottomTab::Console, BottomTab::Plugin),
+        };
+    }
+
+    /// The bottom tab's name in the settings file.
+    fn tab_name(&self) -> String {
+        match self.tab {
+            BottomTab::Console => "console".into(),
+            BottomTab::Assets => "assets".into(),
+            BottomTab::Prefabs => "prefabs".into(),
+            BottomTab::Plugin(i) => self.plugins.get(i).map_or("console".into(), |p| p.name()),
+        }
+    }
+
+    /// Save the layout when it changed, but not in the middle of dragging a panel edge
+    /// (that would write the file every frame of the drag).
+    fn remember_layout(&mut self, ctx: &egui::Context, mut measured: settings::Layout) {
+        measured.show_hierarchy = self.show_hierarchy;
+        measured.show_inspector = self.show_inspector;
+        measured.show_bottom = self.show_bottom;
+        measured.bottom_tab = self.tab_name();
+        // Half-point jitter of the measured sizes is not a change.
+        let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+        let l = &self.settings.layout;
+        let same = near(l.hierarchy_width, measured.hierarchy_width)
+            && near(l.inspector_width, measured.inspector_width)
+            && near(l.bottom_height, measured.bottom_height)
+            && l.show_hierarchy == measured.show_hierarchy
+            && l.show_inspector == measured.show_inspector
+            && l.show_bottom == measured.show_bottom
+            && l.bottom_tab == measured.bottom_tab;
+        if !same && !ctx.input(|i| i.pointer.any_down()) {
+            self.settings.layout = measured;
+            self.settings.save();
+        }
+    }
+
+    /// A scene was opened or saved: remember it in File > Open recent.
+    pub fn remember_recent(&mut self, path: &str) {
+        self.settings.push_recent(path);
+        self.settings.save();
+    }
+
+    /// The "Plugins" menu: a submenu per plugin with menu items.
+    fn plugins_menu(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
+        let mut requests = crate::plugin::PluginRequests::default();
+        let selection = self.selection.ids().to_vec();
+        let target = self.view_target();
+        for slot in &self.plugins {
+            let mut plugin = slot.lock();
+            if !plugin.has_menu() {
+                continue;
+            }
+            let name = plugin.name().to_owned();
+            ui.menu_button(name, |ui| {
+                let mut cx = crate::plugin::PluginCx::new(doc.world(), &selection, target);
+                plugin.menu_ui(ui, &mut cx);
+                requests.take_from(&mut cx);
+            });
+        }
+        self.apply_plugin_requests(doc, requests);
+    }
+
+    /// A point 5 m in front of the fly camera (where "add here" things go).
+    fn view_target(&self) -> Vec3 {
+        let t = self.camera.transform();
+        t.translation + self.camera.forward() * 5.0
+    }
+
+    fn apply_plugin_requests(&mut self, doc: &mut Doc, r: crate::plugin::PluginRequests) {
+        for cmd in r.commands {
+            if let Err(e) = doc.execute(&cmd) {
+                self.message(format!("plugin {}: {e}", cmd.op()), true);
+            }
+        }
+        if let Some(ids) = r.select {
+            self.select_many(ids);
+        }
+        if let Some(id) = r.focus {
+            self.focus(doc, id);
+        }
+        for (text, error) in r.messages {
+            self.message(text, error);
+        }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context, doc: &mut Doc, req: &mut UiRequests) {
@@ -366,48 +561,328 @@ impl EditorUi {
         if key(Key::Delete) {
             self.delete_selected(doc);
         }
-        if key(Key::F)
-            && !self.flying
-            && let Some(id) = self.selected
-        {
-            self.focus(doc, id);
+        if key(Key::F) && !self.flying && !self.selection.is_empty() {
+            let ids = self.selection.ids().to_vec();
+            self.focus_many(doc, &ids);
+        }
+        if pressed(ctrl(Key::A)) {
+            let all: Vec<u64> = doc
+                .world()
+                .query_ref::<&lg_command::EntityId>()
+                .map(|id| id.0)
+                .collect();
+            self.select_many(all);
+        }
+        // Copy / cut / paste arrive as egui events (egui-winit turns Ctrl+C/X/V into
+        // them and reads the OS clipboard for paste).
+        let events = ctx.input(|i| i.events.clone());
+        for e in events {
+            match e {
+                egui::Event::Copy => self.copy_selection(ctx, doc, false),
+                egui::Event::Cut => self.copy_selection(ctx, doc, true),
+                egui::Event::Paste(text) => self.paste(doc, Some(&text)),
+                _ => {}
+            }
         }
     }
 
-    fn save(&mut self, doc: &mut Doc) {
+    /// Open scene file `path` (File > Open, Open recent, the asset browser). Returns
+    /// `true` if it opened or will open after importing its mesh libraries.
+    pub fn open_scene(&mut self, doc: &mut Doc, path: &str, req: &mut UiRequests) -> bool {
+        match doc.open(path) {
+            Ok(n) => {
+                self.message(format!("Opened {path} ({n} entities)"), false);
+                self.select(None);
+                self.remember_recent(path);
+                true
+            }
+            Err(e) => {
+                if let Some(m) = e.downcast_ref::<crate::doc::MissingLibraries>() {
+                    // Import them first (needs the renderer), then open again: lib.rs.
+                    req.open_after_import = Some((m.libraries.clone(), path.to_owned()));
+                    self.remember_recent(path);
+                    true
+                } else {
+                    self.message(format!("Open failed: {e:#}"), true);
+                    false
+                }
+            }
+        }
+    }
+
+    /// Open `path`, first asking what to do with unsaved changes.
+    pub fn request_open(&mut self, doc: &mut Doc, path: &str, req: &mut UiRequests) {
+        if doc.dirty {
+            self.dialog = Some(Dialog::Unsaved {
+                then: AfterUnsaved::Open(path.to_owned()),
+            });
+        } else {
+            self.open_scene(doc, path, req);
+        }
+    }
+
+    /// File > Quit / the window's close button: ask first if there are unsaved changes.
+    pub fn request_quit(&mut self, doc: &Doc, req: &mut UiRequests) {
+        if doc.has_unsaved_changes() {
+            self.dialog = Some(Dialog::Unsaved {
+                then: AfterUnsaved::Quit,
+            });
+        } else {
+            req.exit = true;
+        }
+    }
+
+    /// Open prefab `path` in isolation (its own world and undo history; see
+    /// `Doc::open_prefab`). The camera is kept for the way back and frames the prefab.
+    pub fn open_prefab(&mut self, doc: &mut Doc, path: &str) {
+        let camera = self.camera;
+        match doc.open_prefab(path) {
+            Ok(()) => {
+                self.prefab_camera = Some(camera);
+                self.select(None);
+                let ids: Vec<u64> = doc
+                    .world()
+                    .query_ref::<&lg_command::EntityId>()
+                    .map(|id| id.0)
+                    .collect();
+                self.focus_many(doc, &ids);
+                self.message(
+                    format!("Editing {path}: Save writes the file, Back returns to the scene"),
+                    false,
+                );
+            }
+            Err(e) => self.message(format!("Open prefab: {e:#}"), true),
+        }
+    }
+
+    /// Save the open prefab (its instances in the scene update). Returns whether saved.
+    pub fn save_prefab(&mut self, doc: &mut Doc) -> bool {
+        let path = doc.prefab_path().unwrap_or_default().to_owned();
+        match doc.save_prefab() {
+            Ok(()) => {
+                self.message(
+                    format!("Saved {path} (instances in the scene updated)"),
+                    false,
+                );
+                self.prefab_files = None;
+                true
+            }
+            Err(e) => {
+                self.message(format!("Save prefab failed: {e:#}"), true);
+                false
+            }
+        }
+    }
+
+    /// Back to the scene (asks first if the prefab has unsaved changes, unless
+    /// `answered`).
+    pub fn close_prefab(&mut self, doc: &mut Doc, answered: bool) {
+        if doc.dirty && !answered {
+            self.dialog = Some(Dialog::Unsaved {
+                then: AfterUnsaved::ClosePrefab,
+            });
+            return;
+        }
+        match doc.close_prefab(false) {
+            Ok(_) => {
+                if let Some(camera) = self.prefab_camera.take() {
+                    self.camera = camera;
+                    self.camera_cut = true;
+                }
+                self.select(None);
+                self.message("Back in the scene", false);
+            }
+            Err(e) => self.message(format!("{e:#}"), true),
+        }
+    }
+
+    /// The breadcrumb bar shown while a prefab is open: "Scene > pillar.prefab.json",
+    /// with Back and Save.
+    fn prefab_bar(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
+        let Some(path) = doc.prefab_path().map(str::to_owned) else {
+            return;
+        };
+        let frame = egui::Frame::side_top_panel(ui.style()).fill(PREFAB_TINT);
+        egui::Panel::top("prefab_bar").frame(frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .button("< Back")
+                    .on_hover_text("Return to the scene (asks to save unsaved changes)")
+                    .clicked()
+                {
+                    self.close_prefab(doc, false);
+                    return;
+                }
+                ui.separator();
+                let scene = doc
+                    .prefab_scene_name()
+                    .unwrap_or_else(|| "Scene".to_owned());
+                if ui.link(scene).on_hover_text("Back to the scene").clicked() {
+                    self.close_prefab(doc, false);
+                    return;
+                }
+                ui.label(">");
+                let file = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                ui.label(
+                    egui::RichText::new(format!("{file}{}", if doc.dirty { " *" } else { "" }))
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .on_hover_text(&path);
+                ui.separator();
+                if ui
+                    .add_enabled(doc.dirty, egui::Button::new("Save prefab"))
+                    .on_hover_text("Write the prefab file (Ctrl+S); every instance updates")
+                    .clicked()
+                {
+                    self.save_prefab(doc);
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Editing the prefab in isolation: only its entities, its own undo history.",
+                    )
+                    .weak(),
+                );
+            });
+        });
+    }
+
+    /// File > Open recent: the last scenes opened or saved (saved in the settings).
+    fn recent_menu(&mut self, ui: &mut egui::Ui, doc: &mut Doc, req: &mut UiRequests) {
+        if self.settings.recent.is_empty() {
+            ui.label(egui::RichText::new("(none yet)").weak());
+            return;
+        }
+        for path in self.settings.recent.clone() {
+            if ui.button(&path).clicked() {
+                self.request_open(doc, &path, req);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Clear list").clicked() {
+            self.settings.recent.clear();
+            self.settings.save();
+            ui.close();
+        }
+    }
+
+    /// Ctrl+S: save to the current file (or ask for one); the prefab while one is open.
+    /// Returns whether it saved.
+    fn save(&mut self, doc: &mut Doc) -> bool {
+        if doc.prefab_path().is_some() {
+            return self.save_prefab(doc);
+        }
         match doc.scene_path.clone() {
             Some(path) => match doc.save_as(&path) {
-                Ok(file) => self.message(format!("Saved {}", file.display()), false),
-                Err(e) => self.message(format!("Save failed: {e:#}"), true),
+                Ok(file) => {
+                    self.message(format!("Saved {}", file.display()), false);
+                    self.remember_recent(&path);
+                    true
+                }
+                Err(e) => {
+                    self.message(format!("Save failed: {e:#}"), true);
+                    false
+                }
             },
             None => {
                 self.dialog = Some(Dialog::SaveAs {
                     path: "scenes/untitled.json".into(),
                 });
+                false
             }
         }
     }
 
-    fn duplicate_selected(&mut self, doc: &mut Doc) {
-        let Some(id) = self.selected else { return };
-        let world = doc.world();
-        let cmd = lg_command::identity::find_by_id(world, id)
-            .and_then(|e| hierarchy::duplicate_command(world, e));
-        if let Some(cmd) = cmd
-            && let Some(new) = self.run(doc, &cmd)
-        {
-            self.select(Some(new));
+    /// Ctrl+D: copy the selection 1 m along +X (one undo step; instances keep their
+    /// overrides), and select the copies.
+    pub fn duplicate_selected(&mut self, doc: &mut Doc) {
+        let ids = self.top_level(doc);
+        if ids.is_empty() {
+            return;
+        }
+        let cmd = hierarchy::duplicate_command(&ids);
+        match doc.execute(&cmd) {
+            Ok(lg_command::Response::Duplicated { ids: copies }) => {
+                // Active entity first in `ids`: make its copy the active one again.
+                let mut order = copies;
+                if !order.is_empty() {
+                    let first = order.remove(0);
+                    order.push(first);
+                }
+                self.select_many(order);
+            }
+            Ok(_) => {}
+            Err(e) => self.message(format!("duplicate: {e}"), true),
         }
     }
 
-    fn delete_selected(&mut self, doc: &mut Doc) {
-        if let Some(id) = self.selected {
-            self.run(
-                doc,
-                &Command::Despawn {
-                    entity: EntityRef::Id(id),
-                },
-            );
+    /// Del: despawn the selection (one undo step).
+    pub fn delete_selected(&mut self, doc: &mut Doc) {
+        let ids = self.top_level(doc);
+        if ids.is_empty() {
+            return;
+        }
+        let commands = ids
+            .iter()
+            .map(|id| Command::Despawn {
+                entity: EntityRef::Id(*id),
+            })
+            .collect();
+        match doc.execute(&Command::Batch { commands }) {
+            Ok(_) => self.select(None),
+            Err(e) => self.message(format!("delete: {e}"), true),
+        }
+    }
+
+    /// Ctrl+C / Ctrl+X: the selection as scene JSON on the clipboard (`clipboard.rs`).
+    fn copy_selection(&mut self, ctx: &egui::Context, doc: &mut Doc, cut: bool) {
+        let ids = self.top_level(doc);
+        if ids.is_empty() {
+            return;
+        }
+        let (world, _, _) = doc.split();
+        match crate::clipboard::copy_text(world, &ids) {
+            Ok(text) => {
+                ctx.copy_text(text.clone());
+                self.clipboard = Some(text);
+                self.message(
+                    format!(
+                        "{} {} entit(y/ies) (scene JSON on the clipboard)",
+                        if cut { "Cut" } else { "Copied" },
+                        ids.len()
+                    ),
+                    false,
+                );
+                if cut {
+                    self.delete_selected(doc);
+                }
+            }
+            Err(e) => self.message(format!("copy: {e}"), true),
+        }
+    }
+
+    /// Ctrl+V: import clipboard scene JSON (`text`, or the last copy of this editor) as
+    /// new entities with free names, one undo step; select them.
+    pub fn paste(&mut self, doc: &mut Doc, text: Option<&str>) {
+        let Some(text) = text.map(str::to_owned).or_else(|| self.clipboard.clone()) else {
+            self.message("Nothing to paste (copy entities with Ctrl+C first)", true);
+            return;
+        };
+        let cmd = match crate::clipboard::paste_command(doc.world(), &text) {
+            Ok(c) => c,
+            Err(e) => {
+                self.message(e, true);
+                return;
+            }
+        };
+        match doc.execute(&cmd) {
+            Ok(r) => {
+                let ids = crate::clipboard::pasted_ids(&r);
+                self.message(format!("Pasted {} entit(y/ies)", ids.len()), false);
+                self.select_many(ids);
+            }
+            Err(e) => self.message(format!("paste: {e}"), true),
         }
     }
 
@@ -441,6 +916,9 @@ impl EditorUi {
                         });
                         ui.close();
                     }
+                    ui.add_enabled_ui(editing, |ui| {
+                        ui.menu_button("Open recent", |ui| self.recent_menu(ui, doc, req));
+                    });
                     ui.separator();
                     if ui
                         .add_enabled(editing, egui::Button::new("Save").shortcut_text("Ctrl+S"))
@@ -471,7 +949,7 @@ impl EditorUi {
                     }
                     ui.separator();
                     if ui.button("Quit").clicked() {
-                        req.exit = true;
+                        self.request_quit(doc, req);
                         ui.close();
                     }
                 });
@@ -502,7 +980,7 @@ impl EditorUi {
                         ui.close();
                     }
                     ui.separator();
-                    let has_sel = self.selected.is_some();
+                    let has_sel = !self.selection.is_empty();
                     if ui
                         .add_enabled(
                             has_sel,
@@ -520,26 +998,69 @@ impl EditorUi {
                         self.delete_selected(doc);
                         ui.close();
                     }
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Copy").shortcut_text("Ctrl+C"))
+                        .clicked()
+                    {
+                        self.copy_selection(ui.ctx(), doc, false);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.clipboard.is_some(),
+                            egui::Button::new("Paste").shortcut_text("Ctrl+V"),
+                        )
+                        .clicked()
+                    {
+                        self.paste(doc, None);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.selection.len() > 1,
+                            egui::Button::new("Rename selection…").shortcut_text("F2"),
+                        )
+                        .clicked()
+                    {
+                        self.dialog = Some(Dialog::GroupRename {
+                            base: String::new(),
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Select all").on_hover_text("Ctrl+A").clicked() {
+                        let all: Vec<u64> = doc
+                            .world()
+                            .query_ref::<&lg_command::EntityId>()
+                            .map(|id| id.0)
+                            .collect();
+                        self.select_many(all);
+                        ui.close();
+                    }
                     ui.separator();
-                    let plain = self.selected.is_some_and(|id| {
-                        lg_command::identity::find_by_id(doc.world(), id).is_some_and(|e| {
-                            doc.world().get::<lg_command::PrefabMember>(e).is_none()
-                        })
-                    });
+                    // Plain entities and whole instances can go into a prefab; a lone
+                    // member of an instance cannot (unpack it, or select its root).
+                    let top = self.top_level(doc);
+                    let plain = !top.is_empty()
+                        && top.iter().all(|id| {
+                            lg_command::identity::find_by_id(doc.world(), *id).is_some_and(|e| {
+                                doc.world().get::<lg_command::PrefabMember>(e).is_none()
+                                    || doc.world().get::<lg_command::PrefabInstance>(e).is_some()
+                            })
+                        });
                     if ui
                         .add_enabled(
                             plain && !doc.is_playing(),
                             egui::Button::new("Create prefab from selection…"),
                         )
                         .on_hover_text(
-                            "Save the selected entity as a prefab file and replace it by an \
-                             instance of it (undoable). Several entities: MCP \
-                             create_prefab_from_entities.",
+                            "Save the selected entities as a prefab file (the active one is \
+                             the root; selected instances become nested prefabs) and replace \
+                             them by one instance of it (undoable).",
                         )
                         .clicked()
                     {
                         let stem = self
-                            .selected
+                            .active()
                             .and_then(|id| lg_command::identity::find_by_id(doc.world(), id))
                             .and_then(|e| lg_command::identity::name_of(doc.world(), e))
                             .unwrap_or_else(|| "new".to_owned());
@@ -600,14 +1121,13 @@ impl EditorUi {
                     ui.separator();
                     if ui
                         .add_enabled(
-                            self.selected.is_some(),
+                            !self.selection.is_empty(),
                             egui::Button::new("Focus selection").shortcut_text("F"),
                         )
                         .clicked()
                     {
-                        if let Some(id) = self.selected {
-                            self.focus(doc, id);
-                        }
+                        let ids = self.selection.ids().to_vec();
+                        self.focus_many(doc, &ids);
                         ui.close();
                     }
                     if ui.button("Reset camera").clicked() {
@@ -624,6 +1144,11 @@ impl EditorUi {
                         }
                     });
                 });
+                if !self.plugins.is_empty() {
+                    ui.add_enabled_ui(editing, |ui| {
+                        ui.menu_button("Plugins", |ui| self.plugins_menu(ui, doc));
+                    });
+                }
                 ui.menu_button("Help", |ui| {
                     if ui.button("Controls").clicked() {
                         self.dialog = Some(Dialog::Help);
@@ -679,6 +1204,25 @@ impl EditorUi {
                     ui.separator();
                     self.gizmo.toolbar_ui(ui);
                     ui.separator();
+                    // Where a multi-selection rotates / scales around (saved).
+                    let before = self.settings.pivot;
+                    egui::ComboBox::from_id_salt("pivot")
+                        .selected_text(format!("Pivot: {}", self.settings.pivot.label()))
+                        .show_ui(ui, |ui| {
+                            for p in settings::PivotChoice::ALL {
+                                ui.selectable_value(&mut self.settings.pivot, p, p.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "Several entities selected: rotate / scale around the center of \
+                             the selection, the active entity (bold in the hierarchy), or \
+                             each entity around itself",
+                        );
+                    if self.settings.pivot != before {
+                        self.settings.save();
+                    }
+                    ui.separator();
                     ui.label(
                         egui::RichText::new(
                             "Right mouse + WASD/QE to fly, wheel = speed. Click to select, drag \
@@ -696,15 +1240,20 @@ impl EditorUi {
             ui.horizontal(|ui| {
                 ui.label(format!("{} entities", doc.world().len()));
                 ui.separator();
-                let sel = self
-                    .selected
-                    .and_then(|id| {
-                        let w = doc.world();
-                        lg_command::identity::find_by_id(w, id).map(|e| {
-                            lg_command::identity::name_of(w, e).unwrap_or_else(|| format!("#{id}"))
+                let sel = match self.selection.len() {
+                    0 => "nothing selected".to_owned(),
+                    1 => self
+                        .active()
+                        .and_then(|id| {
+                            let w = doc.world();
+                            lg_command::identity::find_by_id(w, id).map(|e| {
+                                lg_command::identity::name_of(w, e)
+                                    .unwrap_or_else(|| format!("#{id}"))
+                            })
                         })
-                    })
-                    .unwrap_or_else(|| "nothing selected".into());
+                        .unwrap_or_else(|| "nothing selected".into()),
+                    n => format!("{n} entities"),
+                };
                 ui.label(format!("Selected: {sel}"));
                 ui.separator();
                 ui.label(format!("{:.0} FPS", info.fps));
@@ -748,12 +1297,35 @@ impl EditorUi {
             {
                 self.prefab_files = None; // re-scan the folders
             }
+            // Editor plugins with a panel get a tab each.
+            for (i, slot) in self.plugins.iter().enumerate() {
+                if slot.lock().has_panel() {
+                    ui.selectable_value(&mut self.tab, BottomTab::Plugin(i), slot.name());
+                }
+            }
         });
         ui.separator();
         match self.tab {
             BottomTab::Console => console_ui(ui, &mut self.console),
             BottomTab::Assets => self.assets_ui(ui, doc, req),
             BottomTab::Prefabs => self.prefabs_ui(ui, doc),
+            BottomTab::Plugin(i) => {
+                let Some(slot) = self.plugins.get(i).cloned() else {
+                    self.tab = BottomTab::Console;
+                    return;
+                };
+                let mut requests = crate::plugin::PluginRequests::default();
+                let selection = self.selection.ids().to_vec();
+                let target = self.view_target();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut cx = crate::plugin::PluginCx::new(doc.world(), &selection, target);
+                        slot.lock().panel_ui(ui, &mut cx);
+                        requests.take_from(&mut cx);
+                    });
+                self.apply_plugin_requests(doc, requests);
+            }
         }
     }
 
@@ -778,6 +1350,16 @@ impl EditorUi {
                 && let Some(p) = self.prefab.clone()
             {
                 self.place_prefab(doc, &p, None);
+            }
+            let can_open =
+                self.prefab.is_some() && !doc.is_playing() && doc.prefab_path().is_none();
+            if ui
+                .add_enabled(can_open, egui::Button::new("Open"))
+                .on_hover_text("Edit the prefab file in isolation (Back returns to the scene)")
+                .clicked()
+                && let Some(p) = self.prefab.clone()
+            {
+                self.open_prefab(doc, &p);
             }
             if ui.button("Refresh").clicked() {
                 self.prefab_files = None;
@@ -848,20 +1430,25 @@ impl EditorUi {
     /// Edit > Create prefab from selection: write the selected (plain) entity as a prefab
     /// file and replace it by an instance of it, as one undo step.
     fn create_prefab(&mut self, doc: &mut Doc, path: &str) -> bool {
-        let Some(id) = self.selected else {
+        // The active entity first: it becomes the prefab's root.
+        let ids = self.top_level(doc);
+        if ids.is_empty() {
             return false;
-        };
+        }
         let cmd = Command::CreatePrefabFromEntities {
-            entities: vec![EntityRef::Id(id)],
+            entities: ids.iter().map(|id| EntityRef::Id(*id)).collect(),
             path: path.trim().to_owned(),
             name: None,
         };
         match doc.execute(&cmd) {
-            Ok(_) => {
+            Ok(r) => {
                 self.message(
                     format!("Created {path}: the selection is now an instance"),
                     false,
                 );
+                if let lg_command::Response::Instantiated { id, .. } = r {
+                    self.select(Some(id));
+                }
                 self.prefab_files = None;
                 true
             }
@@ -919,44 +1506,41 @@ impl EditorUi {
                 req.import_gltf = Some(self.import_path.trim().to_owned());
             }
         });
-        ui.horizontal(|ui| {
-            let can = self.asset.is_some();
-            if ui
-                .add_enabled(can, egui::Button::new("Spawn at camera"))
-                .on_hover_text(
-                    "New entity with this mesh and a fitting BoxCollider, in front of the camera",
-                )
-                .clicked()
-                && let Some(mesh) = self.asset.clone()
-            {
-                self.spawn_at_camera(doc, &mesh);
-            }
-            ui.label(egui::RichText::new("Double-click a mesh to spawn it").weak());
-        });
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let names: Vec<String> = doc.library.names().to_vec();
-                for name in names {
-                    let size = doc
-                        .mesh_bounds
-                        .get(&name)
-                        .map(|b| b.max - b.min)
-                        .map_or(String::new(), |s| {
-                            format!("   {:.2} x {:.2} x {:.2} m", s.x, s.y, s.z)
-                        });
-                    let r = ui.selectable_label(
-                        self.asset.as_ref() == Some(&name),
-                        format!("{name}{size}"),
-                    );
-                    if r.clicked() {
-                        self.asset = Some(name.clone());
-                    }
-                    if r.double_clicked() {
-                        self.spawn_at_camera(doc, &name);
+        ui.separator();
+        // The browser (`assets.rs`): files of the asset roots, game first.
+        let roots: Vec<(String, std::path::PathBuf)> = {
+            let game = lg_core::paths::game_root();
+            let engine = lg_core::paths::engine_root();
+            vec![("game".into(), game), ("engine".into(), engine)]
+        };
+        let folders = doc.paths.allowed().to_vec();
+        let meshes: Vec<(String, Option<Vec3>)> = doc
+            .library
+            .names()
+            .iter()
+            .map(|n| (n.clone(), doc.mesh_bounds.get(n).map(|b| b.max - b.min)))
+            .collect();
+        let actions = self.assets.ui(ui, &roots, &folders, &meshes);
+        for action in actions {
+            match action {
+                crate::assets::AssetAction::OpenScene(path) => {
+                    if doc.prefab_path().is_some() {
+                        self.message("Go back to the scene first (a prefab is open)", true);
+                    } else {
+                        self.request_open(doc, &path, req);
                     }
                 }
-            });
+                crate::assets::AssetAction::OpenPrefab(path) => self.open_prefab(doc, &path),
+                crate::assets::AssetAction::Import(path) => req.import_gltf = Some(path),
+                crate::assets::AssetAction::SpawnMesh(mesh) => self.spawn_at_camera(doc, &mesh),
+                crate::assets::AssetAction::PlaySound(path) => {
+                    if let Err(e) = self.assets.play_sound(&path) {
+                        self.message(e, true);
+                    }
+                }
+                crate::assets::AssetAction::Message(text, error) => self.message(text, error),
+            }
+        }
     }
 
     /// Create > light: a new light above the camera focus point, selected.
@@ -1062,7 +1646,21 @@ impl EditorUi {
     fn apply_hierarchy(&mut self, doc: &mut Doc, actions: Vec<HierarchyAction>) {
         for a in actions {
             match a {
-                HierarchyAction::Select(id) => self.select(id),
+                HierarchyAction::Click { id, mode } => {
+                    let mut s = self.selection.clone();
+                    s.click(Some(id), mode, &self.hierarchy.order);
+                    self.set_selection(s);
+                    // A click in the list must not jump the list.
+                    self.hierarchy.scroll_to_selected = false;
+                }
+                HierarchyAction::ClearSelection => self.select(None),
+                HierarchyAction::DuplicateSelection => self.duplicate_selected(doc),
+                HierarchyAction::DeleteSelection => self.delete_selected(doc),
+                HierarchyAction::RenameSelection => {
+                    self.dialog = Some(Dialog::GroupRename {
+                        base: String::new(),
+                    });
+                }
                 HierarchyAction::Focus(id) => {
                     self.select(Some(id));
                     self.focus(doc, id);
@@ -1081,7 +1679,11 @@ impl EditorUi {
     }
 
     fn inspector_panel(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
-        let Some(id) = self.selected else {
+        if self.selection.len() > 1 {
+            self.multi_inspector_panel(ui, doc);
+            return;
+        }
+        let Some(id) = self.active() else {
             ui.label(
                 egui::RichText::new("Select an entity (click it in the view or the hierarchy).")
                     .weak(),
@@ -1135,6 +1737,88 @@ impl EditorUi {
                 self.message(format!("{}: {e}", cmd.op()), true);
             }
         }
+        self.plugin_inspector(ui, doc, id, e);
+    }
+
+    /// Plugin widgets for the components of entity `id` they asked for.
+    fn plugin_inspector(&mut self, ui: &mut egui::Ui, doc: &mut Doc, id: u64, e: lg_ecs::Entity) {
+        if self.plugins.is_empty() {
+            return;
+        }
+        let names: Vec<String> = doc
+            .world()
+            .registry()
+            .and_then(|r| r.components_of(doc.world(), e))
+            .map(|c| c.into_iter().map(|(n, _)| n).collect::<Vec<String>>())
+            .unwrap_or_default();
+        let mut requests = crate::plugin::PluginRequests::default();
+        let selection = self.selection.ids().to_vec();
+        let target = self.view_target();
+        for slot in &self.plugins {
+            let mut plugin = slot.lock();
+            let wanted: Vec<String> = plugin
+                .inspector_components()
+                .iter()
+                .filter(|c| names.iter().any(|n| n == *c))
+                .map(|c| (*c).to_owned())
+                .collect();
+            for component in wanted {
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!("{component} · {}", plugin.name()))
+                        .strong()
+                        .small(),
+                );
+                let mut cx = crate::plugin::PluginCx::new(doc.world(), &selection, target);
+                plugin.inspector_ui(ui, &mut cx, id, &component);
+                requests.take_from(&mut cx);
+            }
+        }
+        self.apply_plugin_requests(doc, requests);
+    }
+
+    /// The inspector for a multi-selection: shared components, mixed values as "—";
+    /// each edit is one `batch` over every selected entity (merged per drag).
+    fn multi_inspector_panel(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
+        let world = doc.world();
+        let ids: Vec<(u64, lg_ecs::Entity)> = self
+            .selection
+            .ids()
+            .iter()
+            .filter_map(|id| lg_command::identity::find_by_id(world, *id).map(|e| (*id, e)))
+            .collect();
+        let meshes = doc.library.names().to_vec();
+        let actions =
+            inspector::multi_inspector_ui(ui, doc.world(), &ids, &mut self.inspector, &meshes);
+        for action in actions {
+            let targets: Vec<u64> = match &action {
+                // Adding only where it is missing (the others already have it).
+                InspectorAction::AddComponent { component } => ids
+                    .iter()
+                    .filter(|(_, e)| {
+                        doc.world()
+                            .registry()
+                            .and_then(|r| r.get(component))
+                            .is_some_and(|r| !r.contains(doc.world(), *e))
+                    })
+                    .map(|(id, _)| *id)
+                    .collect(),
+                _ => ids.iter().map(|(id, _)| *id).collect(),
+            };
+            let cmd = Command::Batch {
+                commands: targets
+                    .iter()
+                    .map(|id| inspector::action_command(*id, &action))
+                    .collect(),
+            };
+            let result = match &action {
+                InspectorAction::SetField { .. } => doc.execute_merge(&cmd),
+                _ => doc.execute(&cmd),
+            };
+            if let Err(e) = result {
+                self.message(format!("{}: {e}", cmd.op()), true);
+            }
+        }
     }
 
     /// The instance box at the top of the inspector: which prefab, how many overrides,
@@ -1142,6 +1826,7 @@ impl EditorUi {
     fn prefab_header(&mut self, ui: &mut egui::Ui, doc: &mut Doc, p: &inspector::PrefabView) {
         let root = EntityRef::Id(p.root);
         let mut cmd = None;
+        let mut open_prefab = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("Prefab instance").strong());
@@ -1157,6 +1842,13 @@ impl EditorUi {
             ui.horizontal_wrapped(|ui| {
                 if !p.is_root && ui.small_button("Select root").clicked() {
                     self.select(Some(p.root));
+                }
+                if ui
+                    .small_button("Open prefab")
+                    .on_hover_text("Edit the prefab file in isolation (Back returns here)")
+                    .clicked()
+                {
+                    open_prefab = Some(p.prefab.clone());
                 }
                 if ui
                     .add_enabled(p.total > 0, egui::Button::new("Apply to prefab").small())
@@ -1197,6 +1889,9 @@ impl EditorUi {
         {
             self.message(format!("{}: {e}", cmd.op()), true);
         }
+        if let Some(path) = open_prefab {
+            self.open_prefab(doc, &path);
+        }
     }
 
     /// The 3D view: where the renderer draws, plus selection box, gizmo and picking.
@@ -1209,7 +1904,14 @@ impl EditorUi {
             let p = from_ndc(ndc, min, size);
             egui::pos2(p.x, p.y)
         };
-        let view = info.view;
+        // The camera's aspect ratio from *this* frame's viewport rect. `info.view` was
+        // made before the UI ran, from last frame's rect: right after a window resize or
+        // a panel drag the two differ, and overlays (gizmo, outlines, picking rays) would
+        // be off for one frame. The renderer gets the same fix in lib.rs.
+        let mut view = info.view;
+        if rect.height() > 0.0 && rect.width() > 0.0 {
+            view.aspect = rect.width() / rect.height();
+        }
 
         self.viewport = ViewportFrame {
             rect,
@@ -1265,29 +1967,31 @@ impl EditorUi {
             }
         }
 
-        // Selection: outline box and gizmo.
-        let selected = self
-            .selected
-            .and_then(|id| lg_command::identity::find_by_id(world, id).map(|e| (id, e)));
-        if let Some((_, e)) = selected
-            && let Some(b) = picking::entity_box(world, e, &doc.mesh_bounds)
-        {
-            draw_box(
-                &painter,
-                &view,
-                &b,
-                Stroke::new(2.0, SELECTION_COLOR),
-                to_screen,
-            );
-        }
-        // Lights: an icon each (they have no mesh to see or click), and the selected
-        // one's range / cone wireframe.
-        if let Some((_, e)) = selected {
+        // Selection: outline boxes (the active entity brighter) and the gizmo.
+        let active = self.selection.active();
+        let selected_entities: Vec<(u64, lg_ecs::Entity)> = self
+            .selection
+            .ids()
+            .iter()
+            .filter_map(|id| lg_command::identity::find_by_id(world, *id).map(|e| (*id, e)))
+            .collect();
+        let selected =
+            active.and_then(|id| selected_entities.iter().find(|(i, _)| *i == id).copied());
+        for (id, e) in &selected_entities {
+            if let Some(b) = picking::entity_box(world, *e, &doc.mesh_bounds) {
+                let (w, c) = if Some(*id) == active {
+                    (2.0, SELECTION_COLOR)
+                } else {
+                    (1.5, SELECTION_COLOR.gamma_multiply(0.7))
+                };
+                draw_box(&painter, &view, &b, Stroke::new(w, c), to_screen);
+            }
+            // Lights: the selected ones' range / cone wireframe.
             lights::draw_wireframe(
                 &painter,
                 &view,
                 world,
-                e,
+                *e,
                 Stroke::new(1.5, SELECTION_COLOR),
                 to_screen,
             );
@@ -1297,11 +2001,34 @@ impl EditorUi {
         // own to click).
         volumes::draw_overlays(&painter, &view, world, selected.map(|(_, e)| e), to_screen);
         let volume_icons = volumes::icons(world, &view, |ndc| vec2_from(to_screen(ndc)));
-        volumes::draw_icons(&painter, &volume_icons, self.selected, SELECTION_COLOR);
+        volumes::draw_icons(
+            &painter,
+            &volume_icons,
+            self.selection.ids(),
+            SELECTION_COLOR,
+        );
         let light_icons = lights::icons(world, &view, |ndc| vec2_from(to_screen(ndc)));
-        lights::draw_icons(&painter, &light_icons, self.selected, SELECTION_COLOR);
-        let selected_transform =
-            selected.and_then(|(id, e)| world.get::<Transform>(e).map(|t| (id, *t)));
+        lights::draw_icons(
+            &painter,
+            &light_icons,
+            self.selection.ids(),
+            SELECTION_COLOR,
+        );
+        // Editor plugins draw over the scene (their requests run after the loop).
+        if !self.plugins.is_empty() {
+            let project = |p: Vec3| view.project(p).map(&to_screen);
+            let mut requests = crate::plugin::PluginRequests::default();
+            let selection = self.selection.ids().to_vec();
+            let target = self.view_target();
+            for slot in &self.plugins {
+                let mut cx = crate::plugin::PluginCx::new(world, &selection, target);
+                cx.project = Some(&project);
+                slot.lock().viewport_ui(&painter, &mut cx);
+                requests.take_from(&mut cx);
+            }
+            self.apply_plugin_requests(doc, requests);
+        }
+        let target = self.gizmo_target(doc);
         if !self.flying && !ui.ctx().egui_wants_keyboard_input() {
             self.gizmo.shortcuts(ui.ctx());
         }
@@ -1316,7 +2043,7 @@ impl EditorUi {
                 ray_at: &ray_at,
             },
             doc,
-            selected_transform,
+            target.as_ref(),
             &self.settings.snap,
         );
         if let Some(e) = gizmo_out.error {
@@ -1324,6 +2051,49 @@ impl EditorUi {
         }
         if let Some(i) = gizmo_out.info {
             self.message(i, false);
+        }
+        // Box select: a left drag that did not grab a gizmo handle.
+        if self.gizmo.drag.is_none()
+            && !gizmo_out.busy
+            && response.drag_started_by(egui::PointerButton::Primary)
+        {
+            self.box_select = ui.input(|i| i.pointer.press_origin());
+        }
+        if let Some(start) = self.box_select {
+            if let Some(now) = response.interact_pointer_pos() {
+                let r = egui::Rect::from_two_pos(start, rect.clamp(now));
+                painter.rect(
+                    r,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(255, 170, 40, 24),
+                    Stroke::new(1.0, SELECTION_COLOR),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                self.box_select = None;
+                if let Some(end) = response.interact_pointer_pos().or(response.hover_pos()) {
+                    let world = doc.world();
+                    let points = world
+                        .query_ref::<(lg_ecs::Entity, &lg_command::EntityId, &Transform)>()
+                        .map(|(e, id, t)| {
+                            let p = picking::entity_box(world, e, &doc.mesh_bounds)
+                                .map_or(t.translation, |b| (b.min + b.max) * 0.5);
+                            let screen = view.project(p).map(|ndc| vec2_from(to_screen(ndc)));
+                            (id.0, screen)
+                        })
+                        .collect::<Vec<_>>();
+                    let hits = crate::selection::inside_box(
+                        points,
+                        vec2_from(start),
+                        vec2_from(rect.clamp(end)),
+                    );
+                    let m = ui.input(|i| i.modifiers);
+                    let mut s = self.selection.clone();
+                    s.boxed(&hits, m.shift || m.command);
+                    self.set_selection(s);
+                }
+            }
         }
         if !gizmo_out.busy
             && self.gizmo.drag.is_none()
@@ -1340,7 +2110,11 @@ impl EditorUi {
                         let (o, d) = ray_at(p);
                         picking::pick(doc.world(), o, d, &doc.mesh_bounds).map(|(id, _)| id)
                     });
-                self.select(hit);
+                let mode =
+                    crate::selection::ClickMode::from_modifiers(ui.input(|i| i.modifiers), false);
+                let mut s = self.selection.clone();
+                s.click(hit, mode, &[]);
+                self.set_selection(s);
             }
         }
 
@@ -1358,6 +2132,52 @@ impl EditorUi {
             self.place_prefab(doc, &prefab, Some(o + d * t));
         }
 
+        // Asset browser drops: a loaded mesh lands where the cursor points (fitted
+        // BoxCollider), a texture on the entity under the cursor.
+        if let Some(drag) = response.dnd_release_payload::<crate::assets::AssetDrag>()
+            && let Some(p) = response.hover_pos()
+            && !doc.is_playing()
+        {
+            let (o, d) = ray_at(p);
+            let hit = picking::pick(doc.world(), o, d, &doc.mesh_bounds);
+            match &*drag {
+                crate::assets::AssetDrag::Mesh(mesh) => {
+                    let bounds = doc.mesh_bounds.get(mesh).copied();
+                    let t = hit
+                        .map(|(_, t)| t)
+                        .or_else(|| (d.y < -1e-3).then(|| -o.y / d.y))
+                        .unwrap_or(5.0);
+                    let mut at = o + d * t;
+                    // Rest the mesh on the surface (its bottom at the hit point).
+                    if let Some(b) = &bounds {
+                        at.y -= b.min.y;
+                    }
+                    let cmd = hierarchy::spawn_mesh_command(
+                        mesh,
+                        bounds.as_ref(),
+                        at,
+                        &hierarchy::taken_names(doc.world()),
+                    );
+                    if let Some(id) = self.run(doc, &cmd) {
+                        self.select(Some(id));
+                    }
+                }
+                crate::assets::AssetDrag::Texture(path) => {
+                    // Documented limitation (docs/learn/25): `MaterialOverride` has colors
+                    // only; per-entity textures need a renderer-side texture slot.
+                    let target = hit.map_or("nothing".to_owned(), |(id, _)| format!("#{id}"));
+                    self.message(
+                        format!(
+                            "{path} dropped on {target}: entities cannot take a texture yet \
+                             (MaterialOverride has colors only); textures come with glTF \
+                             materials"
+                        ),
+                        true,
+                    );
+                }
+            }
+        }
+
         if doc.world().is_empty() {
             painter.text(
                 rect.center(),
@@ -1366,6 +2186,37 @@ impl EditorUi {
                 egui::FontId::proportional(16.0),
                 Color32::from_white_alpha(160),
             );
+        }
+    }
+
+    /// What the gizmo moves this frame: the selection's top-level entities with
+    /// Transforms, around the pivot chosen in the toolbar (one entity: itself).
+    fn gizmo_target(&self, doc: &Doc) -> Option<gizmo::GizmoTarget> {
+        let ids = self.top_level(doc);
+        let entities = lg_command::multi::transforms_of(doc.world(), &ids);
+        match entities.as_slice() {
+            [] => None,
+            [(id, t)] => Some(gizmo::GizmoTarget::single(*id, *t)),
+            many => {
+                // `ids` has the active entity first: its rotation orients the gizmo.
+                let active = many[0].1;
+                let point = match self.settings.pivot {
+                    crate::settings::PivotChoice::Center => {
+                        lg_command::multi::bounds_center(many.iter().map(|(_, t)| t.translation))
+                    }
+                    crate::settings::PivotChoice::Active
+                    | crate::settings::PivotChoice::Individual => active.translation,
+                };
+                Some(gizmo::GizmoTarget {
+                    entities: entities.clone(),
+                    pivot: Transform {
+                        translation: point,
+                        rotation: active.rotation,
+                        scale: Vec3::ONE,
+                    },
+                    individual: self.settings.pivot == crate::settings::PivotChoice::Individual,
+                })
+            }
         }
     }
 
@@ -1407,29 +2258,7 @@ impl EditorUi {
                         }
                         ui.horizontal(|ui| {
                             if ui.button("Open").clicked() {
-                                match doc.open(&path) {
-                                    Ok(n) => {
-                                        self.message(
-                                            format!("Opened {path} ({n} entities)"),
-                                            false,
-                                        );
-                                        self.select(None);
-                                        close = true;
-                                    }
-                                    Err(e) => {
-                                        if let Some(m) =
-                                            e.downcast_ref::<crate::doc::MissingLibraries>()
-                                        {
-                                            // Import them first (needs the renderer),
-                                            // then open again: see main.rs.
-                                            req.open_after_import =
-                                                Some((m.libraries.clone(), path.clone()));
-                                            close = true;
-                                        } else {
-                                            self.message(format!("Open failed: {e:#}"), true);
-                                        }
-                                    }
-                                }
+                                close = self.open_scene(doc, &path, req);
                             }
                             if ui.button("Cancel").clicked() {
                                 close = true;
@@ -1454,6 +2283,7 @@ impl EditorUi {
                                 match doc.save_as(&path) {
                                     Ok(file) => {
                                         self.message(format!("Saved {}", file.display()), false);
+                                        self.remember_recent(&path);
                                         close = true;
                                     }
                                     Err(e) => self.message(format!("Save failed: {e:#}"), true),
@@ -1493,6 +2323,89 @@ impl EditorUi {
                     self.dialog = Some(Dialog::CreatePrefab { path });
                 }
             }
+            Dialog::Unsaved { then } => {
+                let what = match &then {
+                    AfterUnsaved::ClosePrefab => "the prefab",
+                    _ => "the scene",
+                };
+                let mut choice = None;
+                egui::Window::new("Unsaved changes")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.label(format!("Save the changes to {what} first?"));
+                        ui.horizontal(|ui| {
+                            if ui.button("Save").clicked() {
+                                choice = Some(true);
+                            }
+                            if ui.button("Don't save").clicked() {
+                                choice = Some(false);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                match choice {
+                    Some(save) => {
+                        let saved = if !save {
+                            true
+                        } else if matches!(then, AfterUnsaved::ClosePrefab) {
+                            self.save_prefab(doc)
+                        } else {
+                            self.save(doc)
+                        };
+                        // A failed save (or a Save As dialog opened) cancels the action.
+                        if saved {
+                            close = true;
+                            match then {
+                                AfterUnsaved::Open(path) => {
+                                    // Discarding: the open replaces the scene (undoable).
+                                    self.open_scene(doc, &path, req);
+                                }
+                                AfterUnsaved::Quit => req.exit = true,
+                                AfterUnsaved::ClosePrefab => self.close_prefab(doc, true),
+                            }
+                        }
+                    }
+                    None if !close => self.dialog = Some(Dialog::Unsaved { then }),
+                    None => {}
+                }
+            }
+            Dialog::GroupRename { mut base } => {
+                egui::Window::new("Rename selection")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .default_width(340.0)
+                    .show(ctx, |ui| {
+                        ui.label(format!(
+                            "New name for the {} selected entities: base, base_2, base_3, …",
+                            self.selection.len()
+                        ));
+                        let r = ui.text_edit_singleline(&mut base);
+                        r.request_focus();
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.horizontal(|ui| {
+                            if ui.button("Rename").clicked() || enter {
+                                let ids = self.selection.ids().to_vec();
+                                if let Some(cmd) =
+                                    hierarchy::group_rename_command(doc.world(), &ids, &base)
+                                {
+                                    self.run(doc, &cmd);
+                                }
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if !close {
+                    self.dialog = Some(Dialog::GroupRename { base });
+                }
+            }
             Dialog::Help => {
                 egui::Window::new("Controls")
                     .open(&mut open)
@@ -1522,6 +2435,19 @@ const HELP: &[(&str, &str)] = &[
     ("Mouse wheel", "fly speed"),
     ("Left click", "select (in the view or the hierarchy)"),
     (
+        "Ctrl+click / Shift+click",
+        "add to / remove from the selection; Shift+click in the hierarchy selects a range",
+    ),
+    (
+        "Left drag in the view",
+        "box select (Shift or Ctrl adds to the selection)",
+    ),
+    ("Ctrl+A", "select everything"),
+    (
+        "Ctrl+C / Ctrl+X / Ctrl+V",
+        "copy / cut / paste entities (scene JSON: works between scenes and editors)",
+    ),
+    (
         "W / E / R",
         "gizmo: move / rotate / scale (also in the toolbar)",
     ),
@@ -1540,7 +2466,7 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("Esc while dragging", "cancel the drag (no undo entry)"),
     ("F / double-click", "focus the selection"),
-    ("F2", "rename the selection"),
+    ("F2", "rename the selection (several: base, base_2, ...)"),
     ("Ctrl+D / Del", "duplicate / delete the selection"),
     (
         "Ctrl+Z / Ctrl+Y",

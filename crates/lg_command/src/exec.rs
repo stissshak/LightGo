@@ -182,6 +182,20 @@ fn apply_inner(
             path,
             value,
         } => set_resource(world, reg, resource, path, value),
+        Command::Duplicate { entities, offset } => duplicate(world, reg, entities, offset.as_ref()),
+        Command::TransformEntities {
+            entities,
+            translate,
+            rotate,
+            scale,
+            pivot,
+        } => transform_entities(
+            world,
+            reg,
+            entities,
+            [translate.as_ref(), rotate.as_ref(), scale.as_ref()],
+            *pivot,
+        ),
         Command::Undo | Command::Redo => Err(CommandError::NeedsHistory),
         Command::ListEntities {
             filter,
@@ -862,6 +876,140 @@ fn batch(
         inverse: (!inverses.is_empty()).then_some(Command::Batch { commands: inverses }),
         events,
     })
+}
+
+// ---- several entities (see `crate::multi`) ---------------------------------------------------
+
+/// Resolve every reference (each must exist), refusing an empty list.
+fn resolve_all(world: &World, refs: &[EntityRef], op: &str) -> Result<Vec<u64>, CommandError> {
+    if refs.is_empty() {
+        return Err(CommandError::InvalidCommand(format!(
+            "{op}: entities is empty; give at least one entity id or name"
+        )));
+    }
+    refs.iter()
+        .map(|r| resolve(world, r).map(|(_, id)| id))
+        .collect()
+}
+
+/// A `Vec3` argument (`[x, y, z]` or `{"x": .., "y": .., "z": ..}`).
+fn vec3_arg(name: &str, v: &Value) -> Result<lg_math::Vec3, CommandError> {
+    lg_math::Vec3::from_value(v).map_err(|error| CommandError::InvalidValue {
+        component: name.to_owned(),
+        error,
+    })
+}
+
+/// Copy one top-level entity `id` (a plain entity, or an instance with its overrides)
+/// next to the original: export it as a scene, give it a free name, move it, import it
+/// with fresh ids.
+fn duplicate_one(
+    world: &mut World,
+    reg: &TypeRegistry,
+    id: u64,
+    offset: lg_math::Vec3,
+) -> Result<Applied, CommandError> {
+    let mut scene = crate::multi::export_ids(world, reg, &[id])?;
+    crate::multi::prepare_copies(world, &mut scene, offset);
+    let mut commands = scene.to_spawn_commands(false);
+    for r in &mut scene.instances {
+        r.id = take_id(world, None).0;
+    }
+    let spawns = prefab::with_library(world, |_, lib| {
+        scene
+            .instances
+            .iter()
+            .map(|r| prefab::spawn_commands(reg, lib, r))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    commands.extend(spawns.into_iter().flatten());
+    batch(world, reg, &commands)
+}
+
+fn duplicate(
+    world: &mut World,
+    reg: &TypeRegistry,
+    refs: &[EntityRef],
+    offset: Option<&Value>,
+) -> Result<Applied, CommandError> {
+    let ids = resolve_all(world, refs, "duplicate")?;
+    let offset = match offset {
+        Some(v) => vec3_arg("offset", v)?,
+        None => lg_math::Vec3::ZERO,
+    };
+    let mut inverses: Vec<Command> = Vec::new();
+    let mut events = Vec::new();
+    let mut copies = Vec::new();
+    for id in crate::multi::top_level(world, &ids) {
+        match duplicate_one(world, reg, id, offset) {
+            Ok(applied) => {
+                if let Response::Batch { results } = &applied.response {
+                    copies.extend(crate::multi::top_level_spawned(results));
+                }
+                inverses.extend(applied.inverse);
+                events.extend(applied.events);
+            }
+            Err(error) => {
+                // All or nothing, like a batch: remove the copies made so far.
+                for inverse in inverses.iter().rev() {
+                    apply_inner(world, reg, inverse)
+                        .expect("rolling back a duplicate failed (lg_command bug)");
+                }
+                return Err(error);
+            }
+        }
+    }
+    inverses.reverse();
+    Ok(Applied {
+        response: Response::Duplicated { ids: copies },
+        inverse: Some(Command::Batch { commands: inverses }),
+        events,
+    })
+}
+
+fn transform_entities(
+    world: &mut World,
+    reg: &TypeRegistry,
+    refs: &[EntityRef],
+    [translate, rotate, scale]: [Option<&Value>; 3],
+    pivot: crate::multi::Pivot,
+) -> Result<Applied, CommandError> {
+    let ids = resolve_all(world, refs, "transform_entities")?;
+    let top = crate::multi::top_level(world, &ids);
+    let starts = crate::multi::transforms_of(world, &top);
+    if let Some(missing) = top.iter().find(|id| !starts.iter().any(|(s, _)| s == *id)) {
+        let e = find_by_id(world, *missing).expect("resolved above");
+        return Err(CommandError::MissingComponent {
+            entity: describe(world, e),
+            component: "Transform".into(),
+            has: component_names(world, reg, e),
+        });
+    }
+    let mut delta = crate::multi::GroupDelta::default();
+    if let Some(v) = translate {
+        delta.translate = vec3_arg("translate", v)?;
+    }
+    if let Some(v) = rotate {
+        // Through a Transform value: that is where `yaw_pitch_roll_deg` is understood.
+        let mut m = Map::new();
+        m.insert("rotation", v.clone());
+        delta.rotate = prefab::transform_of(&Value::Map(m))?.rotation;
+    }
+    if let Some(v) = scale {
+        delta.scale = vec3_arg("scale", v)?;
+    }
+    let transforms: Vec<lg_math::Transform> = starts.iter().map(|(_, t)| *t).collect();
+    let moved = crate::multi::transform_group(&transforms, pivot, &delta);
+    let commands: Vec<Command> = starts
+        .iter()
+        .zip(moved)
+        .map(|((id, _), t)| Command::SetComponent {
+            entity: EntityRef::Id(*id),
+            component: "Transform".into(),
+            value: t.to_value(),
+        })
+        .collect();
+    batch(world, reg, &commands)
 }
 
 // ---- prefabs -------------------------------------------------------------------------------

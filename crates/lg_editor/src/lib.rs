@@ -23,7 +23,10 @@
 //! `hierarchy.rs`, `console.rs`, `camera.rs` (fly camera, rays, projection), `picking.rs`
 //! (CPU raycast), `lights.rs` (light icons, wireframes, Create menu), `volumes.rs` (jump pads, teleporters, trigger boxes: icons, wireframes, Create menu), `gizmo.rs` (move/rotate/scale gizmo: math, drawing, drags), `doc.rs`
 //! (world + history + files), `play.rs` (play mode), `remote.rs` (endpoint hooks),
-//! `settings.rs` (snap steps saved in the user's config folder).
+//! `settings.rs` (snap steps, pivot, layout, recent files saved in the user's config
+//! folder), `selection.rs` (the ordered multi-selection), `clipboard.rs` (copy/paste as
+//! scene JSON), `assets.rs` (asset browser), `plugin.rs` (editor plugins, API v0). See
+//! `docs/learn/25-editor-for-makers.md`.
 //!
 //! One frame (`Editor::frame`):
 //!
@@ -40,12 +43,13 @@
 //! - `LIGHTGO_SMOKE_TEST_SECS=6`: run that long (resizing the window halfway), then exit.
 //! - `LIGHTGO_SCREENSHOT=out.png`: save one frame, after `LIGHTGO_SCREENSHOT_DELAY_SECS`
 //!   (default 1.5 s; egui needs a few frames to lay out).
-//! - `LIGHTGO_EDITOR_SELECT=crate_a`: select that entity at startup and focus the camera.
+//! - `LIGHTGO_EDITOR_SELECT=crate_a`: select that entity at startup and focus the camera
+//!   (`crate_a,crate_b`: several).
 //! - `LIGHTGO_EDITOR_GIZMO=translate|rotate|scale`: start with that gizmo mode;
 //!   `LIGHTGO_EDITOR_SPACE=local|world`: and that space.
 //! - `LIGHTGO_EDITOR_SETTINGS=file.json`: where the editor settings live (see `settings.rs`).
 //! - `LIGHTGO_EDITOR_PLAY=1`: enter play mode right after startup.
-//! - `LIGHTGO_EDITOR_TAB=prefabs|assets`: open that bottom tab at startup.
+//! - `LIGHTGO_EDITOR_TAB=prefabs|assets|Spawn points`: open that bottom tab (or a plugin's) at startup.
 //! - `LIGHTGO_EDITOR_IMPORT=assets/x/model.glb`: Assets > Import glTF that file on the
 //!   first frame (scripted tests of the run-time import).
 //! - `LIGHTGO_HOT_RELOAD=0`: do not watch files (hot reload is on by default in the
@@ -55,7 +59,9 @@
 //!   as for the client. `LIGHTGO_PROJECT_ROOT`: where `scenes/` and `assets/` are;
 //!   `LIGHTGO_MCP_ALLOW`: which folders File > Open/Save may use (same as lightgo-mcp).
 
+mod assets;
 mod camera;
+mod clipboard;
 mod console;
 mod doc;
 mod gizmo;
@@ -67,7 +73,9 @@ mod perf_panel;
 mod picking;
 mod play;
 mod play_audio;
+mod plugin;
 mod remote;
+mod selection;
 mod settings;
 mod ui;
 mod volumes;
@@ -91,6 +99,11 @@ use lg_platform::{
 };
 use lg_remote::{RemoteConfig, RemoteEndpoint, RemoteError};
 use lg_render::{FrameParams, LevelInstance, Renderer, RendererOptions, Viewport};
+
+pub use crate::plugin::{EditorPlugin, GameEditorExt, PluginCx};
+/// The egui version the editor uses: plugins draw with it (`lg_editor::egui`), so they
+/// never pick a different, incompatible egui.
+pub use egui;
 
 use crate::camera::{FlyInput, ViewCamera};
 use crate::doc::Doc;
@@ -178,6 +191,8 @@ impl Editor {
             ui: {
                 let mut ui = EditorUi::default();
                 ui.settings = settings::EditorSettings::load();
+                ui.plugins = plugin::installed_plugins();
+                ui.apply_layout();
                 // `LIGHTGO_EDITOR_PERF=1`: start with View > Performance open.
                 ui.show_performance = env("LIGHTGO_EDITOR_PERF").is_some_and(|v| v != "0");
                 if let Some(v) = env("LIGHTGO_EDITOR_GIZMO") {
@@ -189,11 +204,16 @@ impl Editor {
                 if env("LIGHTGO_EDITOR_SPACE").is_some_and(|v| v.eq_ignore_ascii_case("local")) {
                     ui.gizmo.space = gizmo::Space::Local;
                 }
-                // `LIGHTGO_EDITOR_TAB=prefabs|assets`: start on that bottom tab.
+                // `LIGHTGO_EDITOR_TAB=prefabs|assets|PLUGIN NAME`: start on that tab.
                 match env("LIGHTGO_EDITOR_TAB").as_deref() {
                     Some("prefabs") => ui.tab = ui::BottomTab::Prefabs,
                     Some("assets") => ui.tab = ui::BottomTab::Assets,
-                    _ => {}
+                    Some(name) => {
+                        if let Some(i) = ui.plugins.iter().position(|p| p.name() == name) {
+                            ui.tab = ui::BottomTab::Plugin(i);
+                        }
+                    }
+                    None => {}
                 }
                 ui
             },
@@ -359,16 +379,18 @@ impl Editor {
     /// Startup conveniences driven by environment variables.
     fn startup_actions(&mut self, window: &Window) {
         let running = self.start.elapsed();
-        if let (Some(name), Some(doc)) = (self.preselect.take(), &self.doc) {
-            match lg_command::identity::find_by_name(doc.world(), &name).first() {
-                Some(&e) => {
-                    let id = lg_command::identity::id_of(doc.world(), e);
-                    self.ui.select(id);
-                    if let Some(id) = id {
-                        self.ui.focus(doc, id);
-                    }
+        if let (Some(names), Some(doc)) = (self.preselect.take(), &self.doc) {
+            // A comma-separated list selects several (the last one active).
+            let mut ids = Vec::new();
+            for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                match lg_command::identity::find_by_name(doc.world(), name).first() {
+                    Some(&e) => ids.extend(lg_command::identity::id_of(doc.world(), e)),
+                    None => log::warn!("LIGHTGO_EDITOR_SELECT: no entity named {name:?}"),
                 }
-                None => log::warn!("LIGHTGO_EDITOR_SELECT: no entity named {name:?}"),
+            }
+            if !ids.is_empty() {
+                self.ui.select_many(ids.clone());
+                self.ui.focus_many(doc, &ids);
             }
         }
         if self.auto_play && running > Duration::from_millis(300) {
@@ -390,13 +412,32 @@ impl Editor {
         hooks.scene = doc.scene_path.clone();
         hooks.source = doc.source.clone();
         hooks.dirty = doc.dirty;
-        hooks.selected = self.ui.selected.and_then(|id| {
+        hooks.selection = self.ui.selection.ids().to_vec();
+        hooks.prefab = doc.prefab_path().map(str::to_owned);
+        hooks.selected = self.ui.active().and_then(|id| {
             lg_command::identity::find_by_id(doc.world(), id)
                 .and_then(|e| lg_command::identity::name_of(doc.world(), e))
                 .or_else(|| Some(id.to_string()))
         });
         let (world, history, _) = doc.split();
         endpoint.pump_with_history(world, history, hooks);
+    }
+
+    /// Selection / prefab-document requests from remote tools (after the pump).
+    fn apply_ui_requests(&mut self) {
+        let Some(doc) = self.doc.as_mut() else { return };
+        for req in std::mem::take(&mut self.hooks.ui_requests) {
+            match req {
+                remote::UiRequest::Select(ids) => self.ui.select_many(ids),
+                remote::UiRequest::OpenPrefab(path) => self.ui.open_prefab(doc, &path),
+                remote::UiRequest::ClosePrefab { save } => {
+                    if save && doc.dirty && !self.ui.save_prefab(doc) {
+                        continue; // the error is in the status bar; the prefab stays open
+                    }
+                    self.ui.close_prefab(doc, true);
+                }
+            }
+        }
     }
 
     fn apply_sim_requests(&mut self, window: &Window) {
@@ -431,10 +472,12 @@ impl Editor {
     fn handle_events(&mut self, events: &[ChangeEvent]) {
         for event in events {
             if let ChangeEvent::EntityDespawned { id } = event
-                && self.ui.selected == Some(*id)
+                && self.ui.selection.contains(*id)
             {
                 // Undo may bring it back: then the user can click it again.
-                self.ui.select(None);
+                let mut s = self.ui.selection.clone();
+                s.remove(*id);
+                self.ui.set_selection(s);
             }
         }
     }
@@ -521,6 +564,16 @@ impl App for Editor {
         if let Some(egui_input) = &mut self.egui_input {
             egui_input.on_event(window, event);
         }
+    }
+
+    /// The window's close button: with unsaved changes, keep running and let the UI ask
+    /// (Save / Don't save / Cancel); it exits itself afterwards.
+    fn close_requested(&mut self) -> bool {
+        let dirty = self.doc.as_ref().is_some_and(Doc::has_unsaved_changes);
+        if dirty {
+            self.ui.quit_requested = true;
+        }
+        !dirty
     }
 
     fn frame(&mut self, window: &Window, input: &InputState) -> Result<AppControl> {
@@ -671,10 +724,20 @@ impl App for Editor {
             }
         }
 
+        // The viewport rect may have changed during the UI (window resize, a panel edge
+        // dragged): render with *this* frame's aspect ratio, not the one `view` was built
+        // with from last frame's rect, else the image is stretched for one frame (the
+        // "UI lags one frame after resize" effect). Same fix inside `viewport_ui`.
+        let mut view = view;
+        if let Some(v) = viewport_pixels(self.ui.viewport.rect, self.egui_ctx.pixels_per_point()) {
+            view.aspect = v.width as f32 / v.height.max(1) as f32;
+        }
+
         // ---- remote tools, then events -------------------------------------------------
         self.perf.phase("tools");
         self.pump_remote();
         self.apply_sim_requests(window);
+        self.apply_ui_requests();
         let screenshot_requests = std::mem::take(&mut self.hooks.screenshots);
         let events = self.doc.as_mut().map(Doc::drain_events).unwrap_or_default();
         self.handle_events(&events);
@@ -700,8 +763,12 @@ impl App for Editor {
             push_play_pickups(&play.pickups(), &doc.library, &mut self.level_instances);
         }
         renderer.set_level_instances(&self.level_instances)?;
-        self.light_gather
-            .update(doc.world(), view.transform.translation, renderer);
+        self.light_gather.update(
+            doc.world(),
+            view.transform.translation,
+            doc.prefab_path().is_some(),
+            renderer,
+        );
 
         self.frames_since += 1;
         let elapsed = now - self.stats_since;
@@ -890,17 +957,26 @@ impl Editor {
         use lg_game::hot_reload::ChangeKind;
         let Some(hot) = &mut self.hot else { return };
         let mut changes = hot.poll(now);
-        let playing = self.doc.as_ref().is_some_and(Doc::is_playing);
+        // While playing, or while a prefab is open in isolation, scene/prefab files are
+        // not reloaded under the user's feet: they wait until Stop / Back.
+        let playing = self
+            .doc
+            .as_ref()
+            .is_some_and(|d| d.is_playing() || d.prefab_path().is_some());
         if !playing && !self.hot_queue.is_empty() {
             changes.splice(0..0, self.hot_queue.drain(..));
         }
         let mut reload_assets = false;
+        if !changes.is_empty() {
+            // Something changed on disk: the asset browser scans again when shown.
+            self.ui.assets.invalidate();
+        }
         for change in changes {
             match change.kind {
                 ChangeKind::Scene | ChangeKind::Prefab if playing => {
                     if !self.hot_queue.contains(&change) {
                         log::info!(
-                            "Hot reload: {} changed, applied when Play stops",
+                            "Hot reload: {} changed, applied after Play / prefab editing",
                             change.path
                         );
                         self.hot_queue.push(change);
@@ -912,11 +988,11 @@ impl Editor {
                         Ok(Some(n)) => {
                             // Ids are kept: the selection still points at the same entity
                             // if the file kept it (else it is cleared).
-                            if let Some(id) = self.ui.selected
-                                && lg_command::identity::find_by_id(doc.world(), id).is_none()
-                            {
-                                self.ui.select(None);
-                            }
+                            let mut s = self.ui.selection.clone();
+                            s.retain(|id| {
+                                lg_command::identity::find_by_id(doc.world(), id).is_some()
+                            });
+                            self.ui.set_selection(s);
                             self.ui.message(
                                 format!("Reloaded {} ({n} entities, Ctrl+Z undoes)", change.path),
                                 false,
@@ -1111,13 +1187,34 @@ struct LightGather {
     gathered: Vec<GatheredLight>,
     lights: Vec<lg_render::Light>,
     warned_cap: bool,
+    /// The default sun as a gathered light, for prefab previews (made once, from a tiny
+    /// world holding only `lg_game::ensure_default_lighting`'s sun).
+    preview_sun: Option<GatheredLight>,
 }
 
 impl LightGather {
     /// Hand `world`'s current lighting to `renderer`. `camera` decides which local lights
     /// to keep when there are more than the renderer's cap.
-    fn update(&mut self, world: &World, camera: Vec3, renderer: &mut Renderer) {
+    /// `preview_sun`: a prefab is open in isolation; if it has no directional light of
+    /// its own, light it with a default sun (renderer-side only: the prefab's world and
+    /// file never get it).
+    fn update(&mut self, world: &World, camera: Vec3, preview_sun: bool, renderer: &mut Renderer) {
         let report = gather_lights(world, camera, lg_render::MAX_LIGHTS, &mut self.gathered);
+        if preview_sun
+            && !self
+                .gathered
+                .iter()
+                .any(|l| matches!(l.kind, LightKind::Directional))
+        {
+            let sun = self.preview_sun.get_or_insert_with(|| {
+                let mut w = World::new();
+                lg_game::ensure_default_lighting(&mut w);
+                let mut out = Vec::new();
+                gather_lights(&w, Vec3::ZERO, 1, &mut out);
+                out.remove(0)
+            });
+            self.gathered.push(*sun);
+        }
         if report.dropped > 0 && !self.warned_cap {
             self.warned_cap = true;
             log::warn!(
