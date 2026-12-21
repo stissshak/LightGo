@@ -17,6 +17,8 @@
 //! - an icon for every [`GiVolume`] (the global illumination probe grid, docs/learn/20),
 //!   and its box when selected (always-on boxes the size of the level would clutter the
 //!   view). The probes themselves show with View > Global illumination > Show probes.
+//! - an icon for every [`ExposureZone`] (auto exposure limits by camera position,
+//!   docs/learn/30), and when selected its box plus, dimmed, the box where its blend ends.
 //!
 //! Everything is drawn with the egui painter on top of the 3D view (no renderer changes).
 
@@ -26,7 +28,7 @@ use egui::{Color32, Pos2, Stroke};
 use lg_command::{Command, EntityId};
 use lg_ecs::World;
 use lg_engine::{
-    Aabb, BoxCollider, GiVolume, JumpPad, MaterialOverride, Pickup, PickupKind, Teleporter,
+    Aabb, BoxCollider, ExposureZone, GiVolume, JumpPad, MaterialOverride, Pickup, PickupKind, Teleporter,
     TriggerVolume,
 };
 use lg_math::{Transform, Vec2, Vec3, Vec4};
@@ -57,15 +59,18 @@ pub enum Kind {
     Pickup,
     /// Not a trigger: the global illumination probe volume ([`GiVolume`]).
     GiVolume,
+    /// Not a trigger: auto exposure limits while the camera is inside ([`ExposureZone`]).
+    ExposureZone,
 }
 
 impl Kind {
     /// The kinds the Create menu offers (an exit is created with its teleporter).
-    pub const CREATABLE: [Kind; 4] = [
+    pub const CREATABLE: [Kind; 5] = [
         Kind::JumpPad,
         Kind::Teleporter,
         Kind::Trigger,
         Kind::GiVolume,
+        Kind::ExposureZone,
     ];
 
     #[must_use]
@@ -77,6 +82,7 @@ impl Kind {
             Kind::Exit => "Teleporter Exit",
             Kind::Pickup => "Pickup",
             Kind::GiVolume => "GI Volume",
+            Kind::ExposureZone => "Exposure Zone",
         }
     }
 
@@ -90,6 +96,11 @@ impl Kind {
                 "Where global illumination probes go (GiVolume); without one the level \
                  gets an automatic volume around everything"
             }
+            Kind::ExposureZone => {
+                "Auto exposure limits while the camera is inside (ExposureZone): lock a \
+                 corridor's exposure, let a cave adapt further. Needs Environment \
+                 exposure_mode Auto"
+            }
             Kind::Exit | Kind::Pickup => "",
         }
     }
@@ -101,9 +112,13 @@ impl Kind {
             Kind::Trigger => TRIGGER_COLOR,
             Kind::Pickup => PICKUP_COLOR,
             Kind::GiVolume => GI_COLOR,
+            Kind::ExposureZone => EXPOSURE_COLOR,
         }
     }
 }
+
+/// Exposure zone icon and box color (warm orange: "camera", distinct from GI's cyan).
+const EXPOSURE_COLOR: Color32 = Color32::from_rgb(255, 160, 60);
 
 /// GI volume icon and box color (cyan: "light", distinct from the trigger colors).
 const GI_COLOR: Color32 = Color32::from_rgb(90, 220, 235);
@@ -248,6 +263,9 @@ pub fn icons(world: &World, view: &ViewCamera, to_screen: impl Fn(Vec2) -> Vec2)
     for (id, t, _) in world.query_ref::<(&EntityId, &Transform, &GiVolume)>() {
         push(id.0, Kind::GiVolume, t.translation, [1.0; 3]);
     }
+    for (id, t, _) in world.query_ref::<(&EntityId, &Transform, &ExposureZone)>() {
+        push(id.0, Kind::ExposureZone, t.translation, [1.0; 3]);
+    }
     for (e, id, t, trigger, pad, tele, pickup) in world.query_ref::<(
         lg_ecs::Entity,
         &EntityId,
@@ -336,6 +354,11 @@ pub fn draw_icons(painter: &egui::Painter, icons: &[Icon], selected: &[u64], acc
                 // A small "sun": a dot with a ring (light bouncing around).
                 painter.circle_filled(c, 1.5, Color32::BLACK);
                 painter.circle_stroke(c, 4.0, ink);
+            }
+            Kind::ExposureZone => {
+                // An "aperture": a ring with a bar across (a camera's exposure).
+                painter.circle_stroke(c, 4.0, ink);
+                painter.line_segment([c + egui::vec2(-4.0, 0.0), c + egui::vec2(4.0, 0.0)], ink);
             }
             Kind::Pickup => {
                 // A "+" in the item's own color (green health, blue armor, ...).
@@ -452,6 +475,29 @@ pub fn draw_overlays(
             &to_screen,
         );
     }
+    if let (Some(zone), Some(t)) = (world.get::<ExposureZone>(sel), world.get::<Transform>(sel)) {
+        // Where the zone is fully in effect, and (dimmed) where its blend fades out.
+        let half = zone.half_extents.abs();
+        let inner = Aabb::new(t.translation - half, t.translation + half);
+        draw_lines(
+            painter,
+            view,
+            &box_edges(&inner),
+            Stroke::new(1.5, EXPOSURE_COLOR),
+            &to_screen,
+        );
+        let blend = zone.blend_distance.max(0.0);
+        if blend > 0.0 {
+            let outer = Aabb::new(inner.min - Vec3::splat(blend), inner.max + Vec3::splat(blend));
+            draw_lines(
+                painter,
+                view,
+                &box_edges(&outer),
+                Stroke::new(1.0, EXPOSURE_COLOR.gamma_multiply(0.4)),
+                &to_screen,
+            );
+        }
+    }
     let (Some(tele), Some(t)) = (world.get::<Teleporter>(sel), world.get::<Transform>(sel)) else {
         return;
     };
@@ -523,6 +569,10 @@ pub fn local_bounds(kind: Kind) -> Aabb {
         Kind::Trigger | Kind::Exit | Kind::Pickup => Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5)),
         Kind::GiVolume => {
             let half = GiVolume::default().half_extents;
+            Aabb::new(-half, half)
+        }
+        Kind::ExposureZone => {
+            let half = ExposureZone::default().half_extents;
             Aabb::new(-half, half)
         }
     }
@@ -629,6 +679,21 @@ pub fn create_command(
                 components: c,
             }
         }
+        Kind::ExposureZone => {
+            // Resting on the ground like the others; default 8 x 4 x 8 m with a 2 m blend
+            // and the Environment's default limits: tune them in the inspector.
+            let mut c = Map::new();
+            c.insert(
+                "Transform",
+                Transform::from_translation(position).to_value(),
+            );
+            c.insert("ExposureZone", ExposureZone::default().to_value());
+            Command::Spawn {
+                name: Some(name),
+                id: None,
+                components: c,
+            }
+        }
         Kind::Trigger | Kind::Exit | Kind::Pickup => {
             let mut c = Map::new();
             c.insert(
@@ -684,6 +749,33 @@ mod tests {
             local_bounds(Kind::GiVolume).min.y,
             -GiVolume::default().half_extents.y
         );
+    }
+
+    #[test]
+    fn create_exposure_zone_spawns_a_default_zone() {
+        let mut w = world();
+        let mut h = History::new();
+        let cmd = create_command(
+            Kind::ExposureZone,
+            Vec3::new(3.0, 2.0, -1.0),
+            None,
+            &HashSet::new(),
+        );
+        h.execute(&mut w, &cmd).unwrap();
+        let e = lg_command::identity::find_by_name(&w, "Exposure Zone")[0];
+        assert_eq!(*w.get::<ExposureZone>(e).unwrap(), ExposureZone::default());
+        // The camera inside it gets its limits.
+        let p = lg_engine::world_exposure(&w, Vec3::new(3.0, 2.0, -1.0));
+        assert_eq!(p.min_ev, ExposureZone::default().min_ev);
+        assert!(Kind::CREATABLE.contains(&Kind::ExposureZone));
+        // An icon for it, seen from a camera 10 m behind it (looking down -Z).
+        let view = ViewCamera {
+            transform: Transform::from_translation(Vec3::new(3.0, 2.0, 9.0)),
+            fov_y: 1.2,
+            aspect: 1.5,
+        };
+        let kinds: Vec<Kind> = icons(&w, &view, |p| p).iter().map(|i| i.kind).collect();
+        assert_eq!(kinds, [Kind::ExposureZone]);
     }
 
     #[test]

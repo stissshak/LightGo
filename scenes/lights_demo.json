@@ -1,6 +1,6 @@
 {
   "format": "lightgo.scene",
-  "version": 1,
+  "format_version": 2,
   "entities": [
     {
       "id": 1,
@@ -1710,7 +1710,17 @@
       },
       "ambient_intensity": 1.0,
       "exposure": 1.0,
-      "shadow_samples": 2
+      "shadow_samples": 2,
+      "sky_light": true,
+      "exposure_mode": "Manual",
+      "exposure_compensation": 0.0,
+      "exposure_min_ev": -2.0,
+      "exposure_max_ev": 1.0,
+      "exposure_speed_up": 3.0,
+      "exposure_speed_down": 1.0,
+      "exposure_metering": "CenterWeighted",
+      "exposure_low_percent": 50.0,
+      "exposure_high_percent": 90.0
     }
   }
 }
