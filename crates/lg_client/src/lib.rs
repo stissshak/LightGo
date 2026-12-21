@@ -205,6 +205,9 @@ struct Client {
     /// The 2D HUD drawn over the frame.
     hud: Hud,
     start: Instant,
+    /// Decoration clock frozen while the reference path tracer is on: spinning pickups
+    /// would change the scene every frame and restart its average (docs/learn/27).
+    frozen_decoration_time: Option<f32>,
     last_frame: Instant,
     // FPS counter, reported once per second.
     stats_since: Instant,
@@ -339,6 +342,7 @@ impl Client {
             title: String::new(),
             hud: Hud::from_env(),
             start: now,
+            frozen_decoration_time: None,
             last_frame: now,
             stats_since: now,
             frames_since: 0,
@@ -645,10 +649,19 @@ impl App for Client {
             &mut self.warned_meshes,
         );
         // Pickup items: cosmetic level instances on top (see `push_pickup_instances`).
-        let decoration_time = if scripted {
+        let live_time = if scripted {
             script_time
         } else {
             self.start.elapsed().as_secs_f32()
+        };
+        // The reference averages many frames of a *still* scene: hold the decorations at
+        // the pose they had when it was switched on, release them when it is switched off.
+        let reference_on = reference_settings(session.world()).enabled;
+        let decoration_time = if reference_on {
+            *self.frozen_decoration_time.get_or_insert(live_time)
+        } else {
+            self.frozen_decoration_time = None;
+            live_time
         };
         push_pickup_instances(
             &session.pickups(),
