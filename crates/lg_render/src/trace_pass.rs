@@ -503,6 +503,18 @@ impl TracePass {
 }
 
 impl TracePass {
+    /// Layout of the per-frame set 0 (the reference path tracer binds the same sets).
+    pub fn set_layout(&self) -> vk::DescriptorSetLayout {
+        self.set_layout
+    }
+
+    /// Frame `frame`'s set 0.
+    pub fn set(&self, frame: usize) -> vk::DescriptorSet {
+        self.sets[frame]
+    }
+}
+
+impl TracePass {
     /// Record one DDGI pass over `probes` probes of the batch with `rays` rays each
     /// (`GiPass` says the dispatch shape), using frame `frame`'s set. `push`: the frame's
     /// trace push constants (the probe trace samples textures with its LOD bias).
@@ -572,7 +584,7 @@ impl Drop for TracePass {
 }
 
 /// One compute pipeline of `spirv` with `layout`.
-fn create_compute(
+pub(crate) fn create_compute(
     d: &ash::Device,
     layout: vk::PipelineLayout,
     spirv: &[u8],

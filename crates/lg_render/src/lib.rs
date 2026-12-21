@@ -22,6 +22,10 @@
 //! Milestone 7d: dynamic diffuse global illumination ([`gi`], DDGI probes ray traced every
 //! frame; `docs/learn/20-global-illumination.md`), chosen with [`Renderer::set_gi`].
 //!
+//! Reference path tracer: a ground-truth render mode at the same camera, for comparing
+//! the real-time image against ([`reference`], `docs/learn/27-reference-path-tracer.md`),
+//! switched with [`Renderer::set_reference_settings`].
+//!
 //! Feature `egui`: a painter for [egui](https://github.com/emilk/egui) GUIs
 //! ([`Renderer::set_egui`]), drawn last, on top of the frame and the overlay. The editor
 //! (`apps/editor`) uses it; see `docs/learn/11-editor.md`.
@@ -47,6 +51,7 @@ pub mod pbr;
 pub mod perf_overlay;
 pub mod post;
 pub mod raster_pass;
+pub mod reference;
 mod renderer;
 mod scene;
 mod screenshot;
@@ -65,6 +70,7 @@ pub use post::{
     AntiAliasing, DEFAULT_REFLECTION_BIAS, DEFAULT_REFLECTION_CUTOFF, PostSettings,
     PrimaryVisibility,
 };
+pub use reference::ReferenceSettings;
 pub use renderer::{
     FrameParams, LevelInstance, PresentModePreference, Renderer, RendererOptions, Screenshot,
     Viewport, WaitStats,

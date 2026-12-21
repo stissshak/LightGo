@@ -1,0 +1,630 @@
+// The reference path tracer (docs/learn/27-reference-path-tracer.md; Rust side:
+// crates/lg_render/src/reference/). Ground truth to compare the real-time image against:
+// same TLAS, same materials (scene_shading.glsl, full material at every bounce), same
+// lights, sky, exposure and tone mapping (the composite pass), but the light transport is
+// solved by Monte Carlo instead of approximations (DDGI probes, hemisphere ambient,
+// split-sum reflections, denoiser).
+//
+// Theory and names follow the lectures (12: "Интеграл освещённости. Трассировка путей",
+// 13: "Продвинутые методы трассировки путей"):
+//
+//   L_o(p, ω_o) = L_e(p, ω_o) + ∫_Ω f(p, ω_i, ω_o) L_i(p, ω_i) cos θ_i dω_i
+//
+// (the rendering equation, Kajiya 1986), estimated by one random *path* per pixel per
+// frame: at every vertex one direction ω_i ~ p, the path weight β *= f cos θ / p
+// ("вес пути"), plus
+// - next event estimation (NEE, "явная выборка источников"): at every vertex one shadow
+//   ray to a point sampled on every light;
+// - multiple importance sampling (MIS, lecture 13): where a BSDF ray can also hit a light
+//   (sun disk, sphere lights), both strategies count, weighted by the power heuristic;
+// - Russian roulette ("русская рулетка") from the 3rd bounce, a maximum bounce count;
+// - quasi-Monte Carlo numbers: Owen-scrambled Sobol, a stratified (0,2)-sequence per pair
+//   of dimensions (reference/math.rs `qmc2`).
+//
+// The frame's sample is averaged into the accumulation image (set 3, RGBA32F); the
+// running mean goes to lit_base, which the composite tonemaps with the real-time path's
+// exposure and ACES curve (the denoiser is off in reference mode).
+#version 460
+#define SCENE_SHADING_NO_MAIN 1
+#define REFERENCE_PUSH 1
+#include "scene_shading.glsl"
+
+// x = running mean of the radiance (linear, before exposure), w = samples in it.
+layout(set = 3, binding = 0, rgba32f) uniform image2D accum;
+
+// pc.flags bits (reference/pass.rs FLAG_*).
+const uint REF_FLAG_DIFFUSE_INDIRECT_ONLY = 1u;
+const uint REF_FLAG_RESOLVE_ONLY = 2u;
+
+// --- Quasi-Monte Carlo numbers (CPU copy + tests: reference/math.rs) ---
+
+// Second Sobol dimension; the first is the bit-reversed index (van der Corput).
+uint sobol_dim1(uint index) {
+    uint result = 0u;
+    uint v = 0x80000000u;
+    for (; index != 0u; index >>= 1u, v ^= v >> 1u) {
+        if ((index & 1u) != 0u) {
+            result ^= v;
+        }
+    }
+    return result;
+}
+
+// Owen scrambling of a 32-bit fixed-point fraction (Burley 2020): each bit is flipped
+// depending only on the seed and the bits before it, which keeps the stratification.
+uint laine_karras_permutation(uint x, uint seed) {
+    x += seed;
+    x ^= x * 0x6c50b47cu;
+    x ^= x * 0xb82f1e52u;
+    x ^= x * 0xc7afe638u;
+    x ^= x * 0x8d22f6e6u;
+    return x;
+}
+
+uint nested_uniform_scramble(uint x, uint seed) {
+    return bitfieldReverse(laine_karras_permutation(bitfieldReverse(x), seed));
+}
+
+uint g_pixel_seed = 0u;
+
+uint pixel_seed(uvec2 p) {
+    return hash_u32(p.x ^ hash_u32(p.y + 0x9e3779b9u));
+}
+
+float to_unit(uint x) {
+    return float(x >> 8u) * (1.0 / 16777216.0);
+}
+
+// Two numbers in [0, 1): sample `index` of this pixel for the pair of dimensions `dim`.
+// Each pair is the same 2D Sobol set, Owen scrambled with its own seed and visited in its
+// own shuffled order: stratified within the pair, independent between pairs (lecture 13,
+// "Стратификация", "Квази-Монте-Карло").
+vec2 qmc2(uint index, uint dim) {
+    uint seed = hash_u32(g_pixel_seed ^ hash_u32(dim + 0x68bc21ebu));
+    uint i = nested_uniform_scramble(index, seed);
+    uint x = nested_uniform_scramble(bitfieldReverse(i), hash_u32(seed ^ 0xa511e9b3u));
+    uint y = nested_uniform_scramble(sobol_dim1(i), hash_u32(seed ^ 0x63d83595u));
+    return vec2(to_unit(x), to_unit(y));
+}
+
+// Dimension pairs (reference/math.rs DIM_PIXEL, dim_bsdf, dim_lobe_rr, dim_light).
+const uint DIM_PIXEL = 0u;
+uint dim_bsdf(uint bounce) { return 1u + 2u * bounce; }
+uint dim_lobe_rr(uint bounce) { return 2u + 2u * bounce; }
+uint dim_light(uint bounce, uint light) { return 0x10000u + bounce * 256u + light; }
+
+// --- Directions (reference/math.rs) ---
+
+// Cosine-weighted around +Z (Malley's method): p = cos θ / π.
+vec3 sample_cosine(vec2 u) {
+    float r = sqrt(u.x);
+    float phi = 2.0 * PI * u.y;
+    return vec3(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u.x, 0.0)));
+}
+
+// Uniform in the cone around +Z with 1 - cos θmax = omc: p = 1 / (2π omc).
+vec3 sample_cone(vec2 u, float omc) {
+    float a = u.x * omc;
+    float sin_theta = sqrt(max(a * (2.0 - a), 0.0));
+    float phi = 2.0 * PI * u.y;
+    return vec3(sin_theta * cos(phi), sin_theta * sin(phi), 1.0 - a);
+}
+
+// 1 - cos θmax from sin² θmax without cancellation (the sun is half a degree wide).
+float one_minus_cos_from_sin2(float sin2) {
+    return sin2 / (1.0 + sqrt(max(1.0 - sin2, 0.0)));
+}
+
+vec3 to_world(vec3 local, vec3 axis) {
+    vec3 t, b;
+    orthonormal_basis(axis, t, b);
+    return t * local.x + b * local.y + axis * local.z;
+}
+
+// --- MIS (lecture 13): power heuristic, β = 2 ---
+float power_heuristic(float pa, float pb) {
+    float a2 = pa * pa;
+    float b2 = pb * pb;
+    return a2 + b2 > 0.0 ? a2 / (a2 + b2) : 0.0;
+}
+
+// --- The path's surfaces: the real-time primary hit's full material at every vertex ---
+
+struct PathVertex {
+    vec3 p;          // the hit point
+    vec3 g;          // geometric normal, facing where the ray came from
+    Surface s;       // shading normal (normal mapped) + material, as the real-time path
+    vec3 emissive;
+    bool white;      // "diffuse indirect only" first vertex: a white Lambertian surface
+};
+
+// The surface a ray (origin + t dir) hit: exactly the material code of the real-time
+// primary hit (scene_shading.glsl main: normal map, metallic-roughness texture,
+// per-instance overrides), at every bounce. The real-time secondary rays simplify it
+// (secondary_surface: no normal map, roughness >= 0.3); a reference must not. The
+// occlusion texture is not used: it is an approximation of exactly the shadowing a path
+// tracer computes.
+void full_surface(SecondaryHit h, vec3 origin, vec3 dir, float cone_width, out PathVertex x) {
+    MeshInfo info = mesh_infos[h.mesh];
+    Material mat = MaterialRef(info.material_address).m;
+    InstanceData idata = instance_data[h.instance];
+    uvec3 idx = load_indices(info, h.prim);
+    vec3 p0 = load_position(info, idx.x);
+    vec3 p1 = load_position(info, idx.y);
+    vec3 p2 = load_position(info, idx.z);
+    Attributes ab = Attributes(info.attribute_address);
+    vec3 w = vec3(1.0 - h.bary.x - h.bary.y, h.bary.x, h.bary.y);
+    vec3 n_obj = load_normal(ab, idx.x) * w.x + load_normal(ab, idx.y) * w.y
+               + load_normal(ab, idx.z) * w.z;
+    vec4 t_obj = load_tangent(ab, idx.x) * w.x + load_tangent(ab, idx.y) * w.y
+               + load_tangent(ab, idx.z) * w.z;
+    vec2 uv0, uv1, uv2;
+    corner_uvs(info, mat, idx, p0, p1, p2, h.o2w, uv0, uv1, uv2);
+    vec2 uv = uv0 * w.x + uv1 * w.y + uv2 * w.z;
+
+    mat3 m = mat3(h.o2w);
+    vec3 n = normalize(n_obj * h.w2o);
+    vec3 e1 = m * (p1 - p0);
+    vec3 e2 = m * (p2 - p0);
+    vec3 g = normalize(cross(e1, e2));
+
+    vec3 tangent;
+    vec3 bitangent;
+    vec2 d1 = uv1 - uv0;
+    vec2 d2 = uv2 - uv0;
+    float det = d1.x * d2.y - d2.x * d1.y;
+    if (mat.params2.y <= 0.0 && dot(t_obj.xyz, t_obj.xyz) > 1e-8) {
+        tangent = normalize(m * t_obj.xyz);
+        tangent = normalize(tangent - n * dot(n, tangent));
+        bitangent = cross(n, tangent) * (t_obj.w < 0.0 ? -1.0 : 1.0);
+    } else if (abs(det) > 1e-12) {
+        vec3 du = (e1 * d2.y - e2 * d1.y) / det;
+        vec3 dv = (e2 * d1.x - e1 * d2.x) / det;
+        tangent = normalize(du - n * dot(n, du));
+        bitangent = cross(n, tangent);
+        if (dot(bitangent, dv) < 0.0) {
+            bitangent = -bitangent;
+        }
+    } else {
+        orthonormal_basis(n, tangent, bitangent);
+    }
+    // Both faces of every triangle are surfaces (culling is off): face the ray.
+    if (dot(g, dir) > 0.0) {
+        g = -g;
+    }
+    if (dot(n, g) < 0.0) {
+        n = -n;
+        tangent = -tangent;
+        bitangent = -bitangent;
+    }
+
+    float lod = cone_lod_base(uv0, uv1, uv2, e1, e2, cone_width, dot(g, dir));
+    vec3 factor = mix(mat.base_color.rgb, idata.color_override.rgb, idata.color_override.a);
+    vec3 base_color = factor * sample_texture(mat.textures.x, uv, lod).rgb * idata.tint.rgb;
+    vec4 mr = sample_texture(mat.textures.y, uv, lod);
+    float metallic = mat.params.x * mr.b;
+    float roughness = mat.params.y * mr.g;
+    if (idata.surface_override.x >= 0.0) {
+        roughness = idata.surface_override.x;
+    }
+    if (idata.surface_override.y >= 0.0) {
+        metallic = idata.surface_override.y;
+    }
+    vec3 tn = sample_texture(mat.textures.z, uv, lod).xyz * 2.0 - 1.0;
+    tn.xy *= mat.params.z;
+    vec3 n_mapped = normalize(tangent * tn.x + bitangent * tn.y + n * max(tn.z, 1e-3));
+    vec3 v = -dir;
+    float nv = dot(n_mapped, v);
+    if (nv < 0.01) {
+        n_mapped = normalize(n_mapped + v * (0.01 - nv));
+    }
+    vec3 emissive = mat.emissive.rgb * sample_texture(mat.textures2.x, uv, lod).rgb;
+    if (idata.emissive_override.w > 0.5) {
+        emissive = idata.emissive_override.rgb;
+    }
+
+    x.p = origin + h.t * dir;
+    x.g = g;
+    x.s.n = n_mapped;
+    x.s.base_color = base_color;
+    x.s.metallic = clamp(metallic, 0.0, 1.0);
+    x.s.roughness = clamp(roughness, MIN_ROUGHNESS, 1.0);
+    x.emissive = emissive;
+    x.white = false;
+}
+
+// --- The BSDF: f, its sampling and the density p_bsdf (reference/math.rs) ---
+
+// f(v, l) without cos θ: the real-time BRDF (brdf_split: Lambert for what Fresnel did not
+// reflect + Cook-Torrance GGX with height-correlated Smith and Schlick), or the white
+// Lambertian f = 1/π (lecture 11: "Ламберт: f = ρ/π") of the diffuse-only view.
+vec3 bsdf_eval(PathVertex x, vec3 v, vec3 l) {
+    if (dot(x.s.n, l) <= 0.0) {
+        return vec3(0.0);
+    }
+    if (x.white) {
+        return vec3(1.0 / PI);
+    }
+    vec3 f0 = mix(vec3(DIELECTRIC_F0), x.s.base_color, x.s.metallic);
+    vec3 albedo = x.s.base_color * (1.0 - x.s.metallic);
+    vec3 diffuse_weight, specular;
+    brdf_split(x.s.n, v, l, f0, x.s.roughness * x.s.roughness, diffuse_weight, specular);
+    return diffuse_weight * albedo + specular;
+}
+
+// Probability of sampling the GGX lobe (math.rs `specular_probability`).
+float specular_probability(vec3 f0, vec3 albedo, float n_dot_v) {
+    float fs = luminance(fresnel_schlick(f0, n_dot_v));
+    float fd = luminance(albedo) * (1.0 - fs);
+    if (fd <= 0.0) {
+        return 1.0;
+    }
+    return clamp(fs / (fs + fd), 0.1, 0.9);
+}
+
+float ggx_g1(float n_dot_v, float alpha) {
+    float a2 = alpha * alpha;
+    return 2.0 * n_dot_v / (n_dot_v + sqrt(a2 + (1.0 - a2) * n_dot_v * n_dot_v));
+}
+
+// The mixture density p_bsdf = P_spec G1(v) D(h) / (4 n.v) + (1 - P_spec) cos θ / π
+// (math.rs `bsdf_pdf`; VNDF reflected: lecture 11 "Выборка направлений по BRDF").
+float bsdf_pdf(PathVertex x, vec3 v, vec3 l) {
+    float n_dot_l = dot(x.s.n, l);
+    if (n_dot_l <= 0.0) {
+        return 0.0;
+    }
+    if (x.white) {
+        return n_dot_l / PI;
+    }
+    float alpha = x.s.roughness * x.s.roughness;
+    vec3 f0 = mix(vec3(DIELECTRIC_F0), x.s.base_color, x.s.metallic);
+    vec3 albedo = x.s.base_color * (1.0 - x.s.metallic);
+    float n_dot_v = max(dot(x.s.n, v), 1e-4);
+    float n_dot_h = max(dot(x.s.n, normalize(v + l)), 0.0);
+    float p_spec = specular_probability(f0, albedo, n_dot_v);
+    return p_spec * ggx_g1(n_dot_v, alpha) * ggx_d(n_dot_h, alpha) / (4.0 * n_dot_v)
+         + (1.0 - p_spec) * n_dot_l / PI;
+}
+
+// Sample ω_i: pick a lobe with u_lobe, then a GGX visible normal (Heitz 2018) or a cosine
+// direction. Out: the direction, its density, and the path weight f cos θ / p. False =
+// the direction is below the surface (the path ends; f cos θ = 0 there: unbiased).
+bool sample_bsdf(PathVertex x, vec3 v, float u_lobe, vec2 u, out vec3 l, out float pdf,
+                 out vec3 weight) {
+    vec3 t, b;
+    orthonormal_basis(x.s.n, t, b);
+    l = vec3(0.0, 0.0, 1.0);
+    pdf = 0.0;
+    weight = vec3(0.0);
+    if (x.white) {
+        vec3 c = sample_cosine(u);
+        l = t * c.x + b * c.y + x.s.n * c.z;
+        if (c.z <= 0.0) {
+            return false;
+        }
+        pdf = c.z / PI;
+        weight = vec3(1.0);  // f cos / p = (1/π) cos / (cos/π)
+        return true;
+    }
+    vec3 f0 = mix(vec3(DIELECTRIC_F0), x.s.base_color, x.s.metallic);
+    vec3 albedo = x.s.base_color * (1.0 - x.s.metallic);
+    float n_dot_v = max(dot(x.s.n, v), 1e-4);
+    if (u_lobe < specular_probability(f0, albedo, n_dot_v)) {
+        vec3 ve = vec3(dot(v, t), dot(v, b), dot(v, x.s.n));
+        vec3 hl = sample_ggx_vndf(ve, x.s.roughness * x.s.roughness, u);
+        vec3 h = t * hl.x + b * hl.y + x.s.n * hl.z;
+        l = reflect(-v, h);
+    } else {
+        vec3 c = sample_cosine(u);
+        l = t * c.x + b * c.y + x.s.n * c.z;
+    }
+    float n_dot_l = dot(x.s.n, l);
+    if (n_dot_l <= 0.0) {
+        return false;
+    }
+    pdf = bsdf_pdf(x, v, l);
+    if (!(pdf > 0.0)) {
+        return false;
+    }
+    weight = bsdf_eval(x, v, l) * n_dot_l / pdf;
+    return true;
+}
+
+// --- Lights (reference/math.rs; the engine's light model, docs/learn/12) ---
+
+// A point or spot light as seen from p: the vector to its center, the squared distance,
+// and its intensity there (radiance.rgb times the range window and spot cone, exactly as
+// direct_light computes them). False if it does not reach p.
+bool local_light(Light light, vec3 p, out vec3 d, out float dist2, out vec3 intensity) {
+    d = light.position.xyz - p;
+    dist2 = dot(d, d);
+    intensity = vec3(0.0);
+    float range = light.direction.w;
+    if (dist2 >= range * range || dist2 <= 0.0) {
+        return false;
+    }
+    float x2 = dist2 / (range * range);
+    float window = clamp(1.0 - x2 * x2, 0.0, 1.0);
+    float factor = window * window;
+    if (light.position.w == KIND_SPOT) {
+        float cos_axis = dot(light.direction.xyz, -d * inversesqrt(dist2));
+        float cone = clamp((cos_axis - light.params.x) * light.params.y, 0.0, 1.0);
+        factor *= cone * cone;
+    }
+    intensity = light.radiance.rgb * factor;
+    return factor > 0.0;
+}
+
+// Next event estimation at vertex x: one sampled point on every light, one shadow ray
+// each. A sphere light (radius > 0, x outside it) is sampled by solid angle, uniformly in
+// the cone it covers (lecture 12, "Выборка источников света": cos θmax = sqrt(1 - R²/d²),
+// p = 1 / (2π (1 - cos θmax))) with radiance L = I / (π R²) (which reproduces the
+// engine's I / max(d², R²) exactly, math.rs `sphere_light_radiance`); the sun disk the
+// same way (L = E / (π sin² θmax)). Those are MIS-weighted against BSDF sampling (power
+// heuristic), because a BSDF ray can hit them too (see emitters_along). Point lights and
+// a zero-size sun are delta lights: NEE alone, weight 1. A light with shadows off is
+// unoccluded by definition: NEE alone too (a BSDF ray "hitting" it through a wall would
+// have to ignore the wall).
+vec3 next_event(PathVertex x, vec3 v, uint bounce, float cone_width) {
+    vec3 sum = vec3(0.0);
+    vec3 origin = x.p + x.g * SHADOW_BIAS;
+    uint count = light_info.x;
+    for (uint i = 0u; i < count; ++i) {
+        Light light = lights[i];
+        bool shadows = light.params.z != 0.0;
+        vec2 u = qmc2(pc.sample_index, dim_light(bounce, i));
+        vec3 l;
+        float t_max;
+        vec3 le_over_p;     // L_e / p_light (radiance over the density)
+        float p_light = 0.0;  // 0: a delta light (no other strategy can reach it)
+        if (light.position.w == KIND_DIRECTIONAL) {
+            vec3 axis = -light.direction.xyz;
+            float t = light.radiance.w;
+            t_max = FAR;
+            if (t > 0.0) {
+                float sin2 = t * t / (1.0 + t * t);
+                float omc = one_minus_cos_from_sin2(sin2);
+                l = to_world(sample_cone(u, omc), axis);
+                float solid_angle = 2.0 * PI * omc;
+                le_over_p = light.radiance.rgb / (PI * sin2) * solid_angle;
+                p_light = 1.0 / solid_angle;
+            } else {
+                l = axis;
+                le_over_p = light.radiance.rgb;
+            }
+        } else {
+            vec3 d;
+            float dist2;
+            vec3 intensity;
+            if (!local_light(light, x.p, d, dist2, intensity)) {
+                continue;
+            }
+            float r = light.radiance.w;
+            if (r > 0.0 && dist2 > r * r) {
+                float sin2 = r * r / dist2;
+                float omc = one_minus_cos_from_sin2(sin2);
+                l = to_world(sample_cone(u, omc), d * inversesqrt(dist2));
+                float solid_angle = 2.0 * PI * omc;
+                le_over_p = intensity / (PI * r * r) * solid_angle;
+                p_light = 1.0 / solid_angle;
+                // Distance to the sphere's near surface along l (|p + t l - c| = R).
+                float bq = dot(l, d);
+                float t_near = bq - sqrt(max(bq * bq - (dist2 - r * r), 0.0));
+                t_max = max(t_near - 0.001, 0.0);
+            } else {
+                float dist = sqrt(dist2);
+                l = d / dist;
+                float rc = max(r, 0.01);
+                le_over_p = intensity / max(dist2, rc * rc);
+                t_max = max(dist - 0.001, 0.0);
+            }
+        }
+        float n_dot_l = dot(x.s.n, l);
+        if (n_dot_l <= 0.0 || dot(x.g, l) <= 0.0) {
+            continue;
+        }
+        vec3 f = bsdf_eval(x, v, l);
+        if (all(equal(f * le_over_p, vec3(0.0)))) {
+            continue;
+        }
+        if (shadows && !unoccluded(origin, l, t_max, cone_width)) {
+            continue;
+        }
+        float w = (shadows && p_light > 0.0) ? power_heuristic(p_light, bsdf_pdf(x, v, l)) : 1.0;
+        sum += f * n_dot_l * le_over_p * w;
+    }
+    return sum;
+}
+
+// The other half of MIS: the BSDF ray from x along l (density pdf_bsdf) hit the sphere
+// of a light before any geometry (t_hit; FAR on a miss), or left the scene inside the sun
+// disk. Its emitted radiance, weighted by the power heuristic against the light sampling
+// that next_event did for the same light. Returns the sum over lights (radiance; the
+// caller multiplies by the path weight).
+vec3 emitters_along(PathVertex x, vec3 l, float pdf_bsdf, float t_hit, bool missed) {
+    vec3 sum = vec3(0.0);
+    uint count = light_info.x;
+    for (uint i = 0u; i < count; ++i) {
+        Light light = lights[i];
+        if (light.params.z == 0.0) {
+            continue;  // no shadows: NEE alone (see next_event)
+        }
+        if (light.position.w == KIND_DIRECTIONAL) {
+            float t = light.radiance.w;
+            if (!missed || t <= 0.0) {
+                continue;
+            }
+            float sin2 = t * t / (1.0 + t * t);
+            float omc = one_minus_cos_from_sin2(sin2);
+            if (1.0 - dot(l, -light.direction.xyz) > omc) {
+                continue;  // outside the disk
+            }
+            float p_light = 1.0 / (2.0 * PI * omc);
+            sum += light.radiance.rgb / (PI * sin2) * power_heuristic(pdf_bsdf, p_light);
+        } else {
+            vec3 d;
+            float dist2;
+            vec3 intensity;
+            float r = light.radiance.w;
+            if (r <= 0.0 || !local_light(light, x.p, d, dist2, intensity) || dist2 <= r * r) {
+                continue;
+            }
+            float bq = dot(l, d);
+            float disc = bq * bq - (dist2 - r * r);
+            if (disc < 0.0) {
+                continue;
+            }
+            float t_near = bq - sqrt(disc);
+            if (t_near <= 0.0 || t_near >= t_hit) {
+                continue;  // behind, or a surface is in front of the light
+            }
+            float p_light = 1.0 / (2.0 * PI * one_minus_cos_from_sin2(r * r / dist2));
+            sum += intensity / (PI * r * r) * power_heuristic(pdf_bsdf, p_light);
+        }
+    }
+    return sum;
+}
+
+// Russian roulette (math.rs RR_START_BOUNCE, continue_probability).
+const uint RR_START_BOUNCE = 3u;
+
+// One path from the first hit `h` of the camera ray (origin, dir). Lecture 12's
+// tracePath, with MIS (lecture 13) instead of its "count a light hit only after a
+// mirror" rule. `max_depth` = bounces: vertex k is reached after k bounces; the loop
+// adds what vertex k emits, then (if k < max_depth) its direct light (NEE), samples the
+// next direction, and adds the lights and sky that ray reaches (MIS).
+vec3 trace_path(vec3 origin, vec3 dir, SecondaryHit h, bool diffuse_only, out vec3 first_n) {
+    vec3 radiance = vec3(0.0);
+    vec3 beta = vec3(1.0);  // path weight: product of f cos θ / p
+    // Ray cone for texture LOD (as the real-time path: the pixel's cone, widened by each
+    // bounce's roughness). Only selects texture mip levels.
+    float cone_width = 0.0;
+    float cone_spread = pc.pixel_spread;
+    first_n = vec3(0.0, 1.0, 0.0);
+    for (uint bounce = 0u;; ++bounce) {
+        cone_width += cone_spread * h.t;
+        PathVertex x;
+        full_surface(h, origin, dir, cone_width, x);
+        // "Diffuse indirect only": the first surface becomes white Lambertian and takes
+        // neither its emission nor direct light; everything after it is the full path.
+        // That is what the DDGI probes store (their rays see the sky, emission and the
+        // lit surfaces, never the lights directly).
+        bool skip_direct = diffuse_only && bounce == 0u;
+        x.white = skip_direct;
+        if (bounce == 0u) {
+            first_n = x.s.n;
+        }
+        vec3 v = -dir;
+        if (!skip_direct) {
+            radiance += beta * x.emissive;
+        }
+        if (bounce >= pc.max_depth) {
+            break;
+        }
+        if (!skip_direct) {
+            radiance += beta * next_event(x, v, bounce, cone_width);
+        }
+        vec2 lobe_rr = qmc2(pc.sample_index, dim_lobe_rr(bounce));
+        vec3 l;
+        float pdf;
+        vec3 weight;
+        if (!sample_bsdf(x, v, lobe_rr.x, qmc2(pc.sample_index, dim_bsdf(bounce)), l, pdf,
+                         weight)) {
+            break;
+        }
+        // Below the *geometric* surface (a normal map tilted the lobe past it): such a
+        // ray would start inside the object. Ending the path is the usual choice.
+        if (dot(l, x.g) <= 0.0) {
+            break;
+        }
+        beta *= weight;
+        origin = x.p + x.g * SHADOW_BIAS;
+        dir = l;
+        cone_spread += x.white ? 1.0 : x.s.roughness * x.s.roughness;
+        bool hit = trace_secondary(origin, dir, cone_width, cone_spread, h);
+        if (!skip_direct) {
+            radiance += beta * emitters_along(x, l, pdf, hit ? h.t : FAR, !hit);
+        }
+        if (!hit) {
+            // The sky dome (the gradient the real-time reflections and GI probes see; the
+            // sun disk is the directional light, counted above).
+            radiance += beta * sky_background(dir) * env_horizon.w;
+            break;
+        }
+        // Russian roulette before the next vertex: continue with q = min(max β, 0.95),
+        // divide by q (E = q · X/q = X).
+        if (bounce + 1u >= RR_START_BOUNCE) {
+            float q = clamp(max(beta.r, max(beta.g, beta.b)), 0.0, 0.95);
+            if (lobe_rr.y >= q) {
+                break;
+            }
+            beta /= q;
+        }
+    }
+    return radiance;
+}
+
+// What the composite reads: the mean in lit_base, no noisy parts (the denoiser is off).
+void write_result(ivec2 pixel, vec3 mean) {
+    imageStore(lit_diffuse, pixel, vec4(0.0));
+    imageStore(lit_specular, pixel, vec4(0.0));
+    imageStore(refl_weight, pixel, vec4(0.0));
+    imageStore(lit_base, pixel, vec4(mean, 1.0));
+    imageStore(gb_albedo, pixel, vec4(0.0));
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(pc.render_size);
+    if (pixel.x >= size.x || pixel.y >= size.y) {
+        return;
+    }
+    if ((pc.flags & REF_FLAG_RESOLVE_ONLY) != 0u) {
+        // Sample cap reached: keep showing the mean.
+        write_result(pixel, imageLoad(accum, pixel).rgb);
+        return;
+    }
+    g_pixel_seed = pixel_seed(uvec2(pixel));
+
+    // A random point in the pixel (box filter: the average over the pixel's area is the
+    // anti-aliased pixel, lecture 12 "по площади пикселя"), through the unjittered camera.
+    vec2 jitter = qmc2(pc.sample_index, DIM_PIXEL);
+    vec2 ndc = (vec2(pixel) + jitter) / vec2(size) * 2.0 - 1.0;
+    vec3 origin = (pc.inv_view * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+    vec4 target = pc.inv_proj * vec4(ndc, 1.0, 1.0);
+    vec3 dir = normalize((pc.inv_view * vec4(normalize(target.xyz / target.w), 0.0)).xyz);
+
+    vec3 radiance;
+    SecondaryHit h;
+    if (trace_secondary(origin, dir, 0.0, pc.pixel_spread, h)) {
+        bool diffuse_only = (pc.flags & REF_FLAG_DIFFUSE_INDIRECT_ONLY) != 0u;
+        vec3 n;
+        radiance = trace_path(origin, dir, h, diffuse_only, n);
+        // G-buffer of the first surface (debug views, and a sane state for the denoiser
+        // when switching back; it resets its history then anyway). Still camera: no motion.
+        float view_depth = h.t * dot(dir, -pc.inv_view[2].xyz);
+        imageStore(gb_depth_normal[pc.parity], pixel, uvec4(encode_depth_normal(view_depth, n), 0u, 0u));
+        imageStore(gb_object[pc.parity], pixel, uvec4(uint(h.mesh) + 1u, 0u, 0u, 0u));
+        imageStore(gb_motion, pixel, vec4(0.0, 0.0, view_depth, 0.0));
+    } else {
+        // The camera sees the sky exactly as the real-time path draws it (with the sun
+        // disk), in both views.
+        radiance = sky(dir);
+        imageStore(gb_depth_normal[pc.parity], pixel, uvec4(0u));
+        imageStore(gb_object[pc.parity], pixel, uvec4(0u));
+        imageStore(gb_motion, pixel, vec4(0.0));
+    }
+    // A NaN or infinity (a degenerate triangle, a 0/0 in a density) would poison the
+    // average forever: drop that one sample's value.
+    if (any(isnan(radiance)) || any(isinf(radiance))) {
+        radiance = vec3(0.0);
+    }
+    // Progressive average: mean_{n+1} = mean_n + (x - mean_n) / (n + 1). Sample 0 ignores
+    // the old contents (a restart).
+    float n = float(pc.sample_index);
+    vec3 old = pc.sample_index == 0u ? vec3(0.0) : imageLoad(accum, pixel).rgb;
+    vec3 mean = old + (radiance - old) / (n + 1.0);
+    imageStore(accum, pixel, vec4(mean, n + 1.0));
+    write_result(pixel, mean);
+}
