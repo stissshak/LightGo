@@ -27,6 +27,8 @@ lg_reflect_derive = { path = "crates/lg_reflect_derive" }
 lg_command = { path = "crates/lg_command" }
 lg_remote = { path = "crates/lg_remote" }
 lg_audio = { path = "crates/lg_audio" }
+# Packaging a game for players (`lightgo package`, editor File > Package game, MCP).
+lg_package = { path = "crates/lg_package" }
 # Optional shooter kit (game modes); games opt in, the core never depends on it.
 lg_fpskit = { path = "crates/lg_fpskit" }
 # No default features here: the simulation crates only need the zone macros. Apps add
@@ -96,8 +98,25 @@ egui-winit = { version = "0.35", default-features = false, features = ["clipboar
 # `cpal-realtime-dbus` (asks the desktop for a realtime audio thread over D-Bus: one more
 # system library for little gain at our scale).
 kira = { version = "0.12", default-features = false, features = ["cpal", "wav", "pcm"] }
+# Packaging (lg_package): .zip (deflate) and .tar.gz archives written in pure Rust.
+flate2 = "1"
+crc32fast = "1"
 # Ctrl+C / SIGTERM handler for the dedicated server (clean shutdown: send disconnects).
 ctrlc = { version = "3.4", features = ["termination"] }
+
+# `lightgo package` run from this repository packages the arena (docs/learn/26-packaging.md).
+# A game project puts the same keys in its own `[package.metadata.lightgo]` (all optional).
+[workspace.metadata.lightgo.package]
+name = "LightGo Arena"
+id = "lightgo_arena"
+client = { package = "client", bin = "client", exe = "arena" }
+server = { package = "server", bin = "server", exe = "arena-server" }
+# The arena's rules files keep their relative place in the package (games/arena/src/lib.rs
+# reads them from there).
+data_files = ["games/arena/weapons.json", "games/arena/mode.json"]
+# Its default level is the box-only glTF level (always shipped: scene files use it as their
+# mesh library).
+levels = ["assets/levels/test_level.glb"]
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

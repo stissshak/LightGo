@@ -32,6 +32,24 @@ holds the default meshes `floor_cube/0`, `wall_cube/0`, ... that the scene uses;
 default sounds are in `assets/sounds/`). Players spawn on a ring around the origin: keep
 5 m around it clear (the green pad marks it).
 
+## Ship it
+
+```sh
+lightgo package                          # dist/<name>/: the game for players
+lightgo package --server --archive zip   # + a headless dedicated server, + a .zip
+```
+
+(`lightgo` is the engine's `apps/lightgo-cli`: `cargo install --path <engine>/apps/lightgo-cli`
+once, or `cargo run -p lightgo-cli -- package --project <this folder>` from the engine.)
+It builds in release **without the editor** (`--no-default-features --features client`:
+see the `[features]` table in `Cargo.toml`), copies the files your scenes use (scenes,
+prefabs, models, sounds, `weapons.json`, `mode.json`; warnings name missing ones) and
+writes a README, default `settings.json` and license notices. The packaged game reads its
+data from its own folder, writes logs and crash reports to the user's data folder, and
+needs no Rust, engine checkout or environment variable. The editor has the same as
+*File > Package game...*. Extra files: `[package.metadata.lightgo] extra_files` in
+`Cargo.toml`. Details: the engine's `docs/learn/26-packaging.md`.
+
 ## Next steps
 
 - Add a level piece: `cargo run -- editor`, Create menu, or ask an LLM through

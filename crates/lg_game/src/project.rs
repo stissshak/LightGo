@@ -88,11 +88,20 @@ impl Game {
     /// A game called `name` living in folder `root`, with the engine defaults: the
     /// engine's test level, scene folders `assets/` and `scenes/`, the default loadout,
     /// no plugins.
+    ///
+    /// In a packaged game (`lg_core::package`: `lightgo package` put a
+    /// `lightgo-package.json` next to the executable) `root` is ignored and the
+    /// executable's folder is used instead. `root` is usually `env!("CARGO_MANIFEST_DIR")`,
+    /// a folder on the machine that *built* the game: on a player's machine it does not
+    /// exist, and on the developer's own machine it would quietly read the project instead
+    /// of the package. Doing it here means `with_weapons_file`/`with_mode_file` (which
+    /// read relative to the root right away) find the packaged copies too.
     #[must_use]
     pub fn new(name: impl Into<String>, root: impl Into<PathBuf>) -> Self {
+        let root = lg_core::package::root().map_or_else(|| root.into(), PathBuf::from);
         Self {
             name: name.into(),
-            root: root.into(),
+            root,
             default_level: crate::level::DEFAULT_LEVEL.to_owned(),
             scene_folders: ScenePaths::DEFAULT_ALLOWED
                 .iter()

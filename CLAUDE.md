@@ -53,7 +53,13 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
   `mode.json`: deathmatch), launched by the apps below.
 - `apps/client`, `apps/editor`: thin launchers of the arena in `lg_client` / `lg_editor`.
 - `apps/server`: headless dedicated server launcher (+ `examples/bot_client.rs` test bot).
-- `apps/lightgo-cli`: `lightgo new <path>` game project generator (`template/`).
+- `apps/lightgo-cli`: `lightgo new <path>` game project generator (`template/`),
+  `lightgo package` (builds a game for players).
+- `crates/lg_package`: packaging library (CLI, editor File > Package game, MCP
+  `package_game`): release client without the editor + headless server, referenced
+  assets, license notices, zip/tar.gz. Packaged games: `lg_core::package` (marker
+  `lightgo-package.json` next to the exe) + `lg_core::ship` (log file, crash reports).
+  docs/learn/26.
 - `apps/mcp`: `lightgo-mcp`, the MCP (LLM) server over stdio; live via `lg_remote` or offline.
 - `apps/levelgen`: writes `assets/levels/test_level.glb` (box-only test level).
 - `shaders/`: GLSL, compiled to SPIR-V with `glslc` (from shaderc).

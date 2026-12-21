@@ -26,6 +26,8 @@ lg_reflect.workspace = true
 lg_remote.workspace = true
 serde_json.workspace = true
 log.workspace = true
+# `package_game` / `package_status` (`package.rs`): `lightgo package` as a library.
+lg_package.workspace = true
 
 [dev-dependencies]
 lg_math.workspace = true

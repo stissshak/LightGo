@@ -9,6 +9,8 @@
 //!   file paths are looked up in.
 //! - [`log_init`]: `env_logger` setup (`RUST_LOG`); [`log_capture`]: the in-memory ring of
 //!   recent log lines that remote tools read.
+//! - [`package`]: "is this a packaged game?" (`lightgo-package.json` next to the
+//!   executable); [`ship`]: what changes then (log file, crash reports).
 //!
 //! ```
 //! use std::time::Duration;
@@ -28,7 +30,9 @@
 pub mod config;
 pub mod log_capture;
 pub mod log_init;
+pub mod package;
 pub mod paths;
+pub mod ship;
 pub mod time;
 
 pub use time::{FixedClock, Tick};

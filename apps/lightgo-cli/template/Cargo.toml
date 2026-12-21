@@ -12,9 +12,21 @@ publish = false
 # inside another one (e.g. next to the engine's checkout).
 [workspace]
 
+# What goes into the binary. `cargo run` builds the defaults: the game window and the
+# level editor (`cargo run`, `cargo run -- editor`; the server is always there).
+# `lightgo package` builds what players get instead (docs/learn/26-packaging.md):
+#   --no-default-features --features client   the game without the editor
+#   --no-default-features                     (with --server) a headless dedicated server
+#                                             that links no renderer, window or audio crate
+# This is why the engine's features are switched on here and not on the dependency line:
+# a feature named on the dependency could not be turned off for those builds.
+[features]
+default = ["client", "editor"]
+client = ["lightgo/client"]
+editor = ["lightgo/editor"]
+
 [dependencies]
-# The engine. `client` and `editor` add the window and the level editor to this binary
-# (`cargo run`, `cargo run -- editor`); the server works without them.
+# The engine (headless by default; the features above add the window and the editor).
 {{LIGHTGO_DEP}}
 # `#[derive(Reflect)]` (see `Spinner` in src/main.rs) generates code that names the
 # `lg_reflect` crate, so the game depends on it directly too.
@@ -28,3 +40,9 @@ opt-level = 2
 
 [profile.release]
 lto = "thin"
+
+# Options for `lightgo package` (docs/learn/26-packaging.md); all optional.
+[package.metadata.lightgo]
+# Extra files or folders to ship besides what is found automatically (the scenes in
+# `scenes/`, the prefabs and models they use, the sounds, weapons.json, mode.json).
+extra_files = []

@@ -1,0 +1,24 @@
+[package]
+name = "lg_package"
+description = "LightGo packaging: `lightgo package` as a library (the CLI, the editor's File > Package game and the MCP `package_game` tool call it). Builds a game for players and writes a self-contained folder (+ optional .zip / .tar.gz). Headless."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Headless and small: no engine crate except lg_core (the package manifest format). Scene
+# and prefab files are walked as plain JSON (we only need their file references, and a
+# game's own component types are unknown here), and the game itself is built by running
+# `cargo`, never linked.
+[dependencies]
+lg_core.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+log.workspace = true
+# .zip (deflate) and .tar.gz archives in pure Rust, so packaging works the same on Linux
+# and Windows without a `zip`/`tar` program installed.
+flate2.workspace = true
+crc32fast.workspace = true
+
+[lints]
+workspace = true

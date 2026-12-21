@@ -62,6 +62,7 @@ mod gizmo;
 mod hierarchy;
 mod inspector;
 mod lights;
+mod package_dialog;
 mod perf_panel;
 mod picking;
 mod play;

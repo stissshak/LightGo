@@ -27,6 +27,8 @@ pub enum Action {
     ExecuteCommand,
     GetGameData,
     SetGameData,
+    PackageGame,
+    PackageStatus,
 }
 
 /// One tool.
@@ -506,6 +508,49 @@ pub fn tools() -> Vec<Tool> {
             ),
             read_only: false,
             action: Action::SetGameData,
+        },
+        Tool {
+            name: "package_game",
+            title: "Package game",
+            description: "Build the game for players (like `lightgo package`): release build \
+                          without the editor, plus the data files its scenes use, written to \
+                          <project>/<out>/<Game>/ with a README, default settings.json and \
+                          license notices. Takes minutes, so it starts a background job and \
+                          returns {job} at once: then call package_status {job, wait_secs: 30} \
+                          until state is \"done\" (folder, files, warnings about missing \
+                          files) or \"failed\" (error). Works without a live app; one job at \
+                          a time."
+                .into(),
+            input_schema: object(
+                json!({
+                    "target": {"type": "string", "enum": ["linux", "windows"], "description": "Default: this machine's OS. Another OS needs a cross toolchain (the error says what is missing)."},
+                    "server": {"type": "boolean", "description": "Also build the headless dedicated server (default false)."},
+                    "all_assets": {"type": "boolean", "description": "Ship every file of assets/, scenes/, prefabs/ instead of only the referenced ones (default false)."},
+                    "archive": {"type": "string", "enum": ["none", "zip", "tar.gz"], "description": "Also write an archive of the folder (default none)."},
+                    "out": {"type": "string", "description": "Output folder inside the project (default \"dist\")."}
+                }),
+                &[],
+            ),
+            read_only: false,
+            action: Action::PackageGame,
+        },
+        Tool {
+            name: "package_status",
+            title: "Packaging status",
+            description: "The state of a package_game job: step, seconds, the newest build \
+                          lines, warnings, and when done the folder, size and files (or the \
+                          error). wait_secs (0..50) waits that long for the job to finish \
+                          before answering."
+                .into(),
+            input_schema: object(
+                json!({
+                    "job": {"type": "integer", "description": "From package_game; default: the latest job."},
+                    "wait_secs": {"type": "number", "description": "Wait up to this long (max 50) for the job to finish."}
+                }),
+                &[],
+            ),
+            read_only: true,
+            action: Action::PackageStatus,
         },
     ]);
     out
