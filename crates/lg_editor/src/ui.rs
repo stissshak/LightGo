@@ -49,6 +49,17 @@ pub enum BottomTab {
     Assets,
     /// The prefab browser (`prefabs/*.prefab.json`).
     Prefabs,
+    /// An editor plugin's panel (index into `EditorUi::plugins`).
+    Plugin(usize),
+}
+
+/// What to do once the user answered the unsaved-changes prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AfterUnsaved {
+    Open(String),
+    Quit,
+    /// Leave the prefab being edited (back to the scene).
+    ClosePrefab,
 }
 
 /// A modal dialog.
@@ -63,6 +74,10 @@ pub enum Dialog {
     /// Edit > "Create prefab from selection": where to write the file.
     CreatePrefab {
         path: String,
+    },
+    /// Unsaved changes: save, discard or cancel, then do `then`.
+    Unsaved {
+        then: AfterUnsaved,
     },
     /// Edit > "Rename selection": a base name for every selected entity.
     GroupRename {
@@ -166,6 +181,10 @@ pub struct EditorUi {
     clipboard: Option<String>,
     /// A box selection in progress: where the drag started (screen points).
     box_select: Option<Pos2>,
+    /// The fly camera of the scene while a prefab is open (restored on Back).
+    prefab_camera: Option<FlyCamera>,
+    /// The window's close button was pressed with unsaved changes (lib.rs): ask.
+    pub quit_requested: bool,
     /// The game's editor plugins (`plugin.rs`).
     pub plugins: Vec<std::sync::Arc<crate::plugin::PluginSlot>>,
 }
@@ -200,6 +219,8 @@ impl Default for EditorUi {
             prefab: None,
             clipboard: None,
             box_select: None,
+            quit_requested: false,
+            prefab_camera: None,
             plugins: Vec::new(),
         }
     }
@@ -207,6 +228,8 @@ impl Default for EditorUi {
 
 /// Tint of the toolbar while playing (Unity-style "you are in play mode" reminder).
 const PLAY_TINT: Color32 = Color32::from_rgb(40, 70, 110);
+/// Background of the breadcrumb bar while a prefab is open in isolation.
+const PREFAB_TINT: Color32 = Color32::from_rgb(30, 80, 60);
 const SELECTION_COLOR: Color32 = Color32::from_rgb(255, 170, 40);
 
 impl EditorUi {
@@ -338,20 +361,29 @@ impl EditorUi {
     /// The whole UI for one frame.
     pub fn show(&mut self, ui: &mut egui::Ui, doc: &mut Doc, info: &FrameInfo) -> UiRequests {
         let mut req = UiRequests::default();
+        if std::mem::take(&mut self.quit_requested) {
+            self.request_quit(doc, &mut req);
+        }
         self.shortcuts(ui.ctx(), doc, &mut req);
         self.menu_bar(ui, doc, &mut req);
+        self.prefab_bar(ui, doc);
         self.toolbar(ui, doc, &mut req);
         self.status_bar(ui, doc, info);
+        // Panel sizes come from the saved layout (`settings.rs`); what the user drags
+        // them to is measured below and saved when the mouse is released.
+        let layout = self.settings.layout.clone();
+        let mut measured = layout.clone();
         if self.show_bottom {
-            egui::Panel::bottom("bottom")
+            let r = egui::Panel::bottom("bottom")
                 .resizable(true)
-                .default_size(170.0)
+                .default_size(layout.bottom_height)
                 .show(ui, |ui| self.bottom_panel(ui, doc, &mut req));
+            measured.bottom_height = r.response.rect.height();
         }
         if self.show_hierarchy {
-            egui::Panel::left("hierarchy")
+            let r = egui::Panel::left("hierarchy")
                 .resizable(true)
-                .default_size(220.0)
+                .default_size(layout.hierarchy_width)
                 .show(ui, |ui| {
                     ui.heading("Hierarchy");
                     let actions = hierarchy::hierarchy_ui(
@@ -362,22 +394,125 @@ impl EditorUi {
                     );
                     self.apply_hierarchy(doc, actions);
                 });
+            measured.hierarchy_width = r.response.rect.width();
         }
         if self.show_inspector {
-            egui::Panel::right("inspector")
+            let r = egui::Panel::right("inspector")
                 .resizable(true)
-                .default_size(320.0)
+                .default_size(layout.inspector_width)
                 .show(ui, |ui| {
                     ui.heading("Inspector");
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| self.inspector_panel(ui, doc));
                 });
+            measured.inspector_width = r.response.rect.width();
         }
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport_ui(ui, doc, info));
         self.dialogs(ui.ctx(), doc, &mut req);
         self.environment_window(ui.ctx(), doc);
+        self.remember_layout(ui.ctx(), measured);
         req
+    }
+
+    /// Restore the saved layout's panels and bottom tab (startup).
+    pub fn apply_layout(&mut self) {
+        let l = &self.settings.layout;
+        self.show_hierarchy = l.show_hierarchy;
+        self.show_inspector = l.show_inspector;
+        self.show_bottom = l.show_bottom;
+        self.tab = match l.bottom_tab.as_str() {
+            "assets" => BottomTab::Assets,
+            "prefabs" => BottomTab::Prefabs,
+            "console" => BottomTab::Console,
+            name => self
+                .plugins
+                .iter()
+                .position(|p| p.name() == name)
+                .map_or(BottomTab::Console, BottomTab::Plugin),
+        };
+    }
+
+    /// The bottom tab's name in the settings file.
+    fn tab_name(&self) -> String {
+        match self.tab {
+            BottomTab::Console => "console".into(),
+            BottomTab::Assets => "assets".into(),
+            BottomTab::Prefabs => "prefabs".into(),
+            BottomTab::Plugin(i) => self.plugins.get(i).map_or("console".into(), |p| p.name()),
+        }
+    }
+
+    /// Save the layout when it changed, but not in the middle of dragging a panel edge
+    /// (that would write the file every frame of the drag).
+    fn remember_layout(&mut self, ctx: &egui::Context, mut measured: settings::Layout) {
+        measured.show_hierarchy = self.show_hierarchy;
+        measured.show_inspector = self.show_inspector;
+        measured.show_bottom = self.show_bottom;
+        measured.bottom_tab = self.tab_name();
+        // Half-point jitter of the measured sizes is not a change.
+        let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+        let l = &self.settings.layout;
+        let same = near(l.hierarchy_width, measured.hierarchy_width)
+            && near(l.inspector_width, measured.inspector_width)
+            && near(l.bottom_height, measured.bottom_height)
+            && l.show_hierarchy == measured.show_hierarchy
+            && l.show_inspector == measured.show_inspector
+            && l.show_bottom == measured.show_bottom
+            && l.bottom_tab == measured.bottom_tab;
+        if !same && !ctx.input(|i| i.pointer.any_down()) {
+            self.settings.layout = measured;
+            self.settings.save();
+        }
+    }
+
+    /// A scene was opened or saved: remember it in File > Open recent.
+    pub fn remember_recent(&mut self, path: &str) {
+        self.settings.push_recent(path);
+        self.settings.save();
+    }
+
+    /// The "Plugins" menu: a submenu per plugin with menu items.
+    fn plugins_menu(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
+        let mut requests = crate::plugin::PluginRequests::default();
+        let selection = self.selection.ids().to_vec();
+        let target = self.view_target();
+        for slot in &self.plugins {
+            let mut plugin = slot.lock();
+            if !plugin.has_menu() {
+                continue;
+            }
+            let name = plugin.name().to_owned();
+            ui.menu_button(name, |ui| {
+                let mut cx = crate::plugin::PluginCx::new(doc.world(), &selection, target);
+                plugin.menu_ui(ui, &mut cx);
+                requests.take_from(&mut cx);
+            });
+        }
+        self.apply_plugin_requests(doc, requests);
+    }
+
+    /// A point 5 m in front of the fly camera (where "add here" things go).
+    fn view_target(&self) -> Vec3 {
+        let t = self.camera.transform();
+        t.translation + self.camera.forward() * 5.0
+    }
+
+    fn apply_plugin_requests(&mut self, doc: &mut Doc, r: crate::plugin::PluginRequests) {
+        for cmd in r.commands {
+            if let Err(e) = doc.execute(&cmd) {
+                self.message(format!("plugin {}: {e}", cmd.op()), true);
+            }
+        }
+        if let Some(ids) = r.select {
+            self.select_many(ids);
+        }
+        if let Some(id) = r.focus {
+            self.focus(doc, id);
+        }
+        for (text, error) in r.messages {
+            self.message(text, error);
+        }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context, doc: &mut Doc, req: &mut UiRequests) {
@@ -447,16 +582,210 @@ impl EditorUi {
         }
     }
 
-    fn save(&mut self, doc: &mut Doc) {
+    /// Open scene file `path` (File > Open, Open recent, the asset browser). Returns
+    /// `true` if it opened or will open after importing its mesh libraries.
+    pub fn open_scene(&mut self, doc: &mut Doc, path: &str, req: &mut UiRequests) -> bool {
+        match doc.open(path) {
+            Ok(n) => {
+                self.message(format!("Opened {path} ({n} entities)"), false);
+                self.select(None);
+                self.remember_recent(path);
+                true
+            }
+            Err(e) => {
+                if let Some(m) = e.downcast_ref::<crate::doc::MissingLibraries>() {
+                    // Import them first (needs the renderer), then open again: lib.rs.
+                    req.open_after_import = Some((m.libraries.clone(), path.to_owned()));
+                    self.remember_recent(path);
+                    true
+                } else {
+                    self.message(format!("Open failed: {e:#}"), true);
+                    false
+                }
+            }
+        }
+    }
+
+    /// Open `path`, first asking what to do with unsaved changes.
+    pub fn request_open(&mut self, doc: &mut Doc, path: &str, req: &mut UiRequests) {
+        if doc.dirty {
+            self.dialog = Some(Dialog::Unsaved {
+                then: AfterUnsaved::Open(path.to_owned()),
+            });
+        } else {
+            self.open_scene(doc, path, req);
+        }
+    }
+
+    /// File > Quit / the window's close button: ask first if there are unsaved changes.
+    pub fn request_quit(&mut self, doc: &Doc, req: &mut UiRequests) {
+        if doc.has_unsaved_changes() {
+            self.dialog = Some(Dialog::Unsaved {
+                then: AfterUnsaved::Quit,
+            });
+        } else {
+            req.exit = true;
+        }
+    }
+
+    /// Open prefab `path` in isolation (its own world and undo history; see
+    /// `Doc::open_prefab`). The camera is kept for the way back and frames the prefab.
+    pub fn open_prefab(&mut self, doc: &mut Doc, path: &str) {
+        let camera = self.camera.clone();
+        match doc.open_prefab(path) {
+            Ok(()) => {
+                self.prefab_camera = Some(camera);
+                self.select(None);
+                let ids: Vec<u64> = doc
+                    .world()
+                    .query_ref::<&lg_command::EntityId>()
+                    .map(|id| id.0)
+                    .collect();
+                self.focus_many(doc, &ids);
+                self.message(
+                    format!("Editing {path}: Save writes the file, Back returns to the scene"),
+                    false,
+                );
+            }
+            Err(e) => self.message(format!("Open prefab: {e:#}"), true),
+        }
+    }
+
+    /// Save the open prefab (its instances in the scene update). Returns whether saved.
+    pub fn save_prefab(&mut self, doc: &mut Doc) -> bool {
+        let path = doc.prefab_path().unwrap_or_default().to_owned();
+        match doc.save_prefab() {
+            Ok(()) => {
+                self.message(
+                    format!("Saved {path} (instances in the scene updated)"),
+                    false,
+                );
+                self.prefab_files = None;
+                true
+            }
+            Err(e) => {
+                self.message(format!("Save prefab failed: {e:#}"), true);
+                false
+            }
+        }
+    }
+
+    /// Back to the scene (asks first if the prefab has unsaved changes, unless
+    /// `answered`).
+    pub fn close_prefab(&mut self, doc: &mut Doc, answered: bool) {
+        if doc.dirty && !answered {
+            self.dialog = Some(Dialog::Unsaved {
+                then: AfterUnsaved::ClosePrefab,
+            });
+            return;
+        }
+        match doc.close_prefab(false) {
+            Ok(_) => {
+                if let Some(camera) = self.prefab_camera.take() {
+                    self.camera = camera;
+                    self.camera_cut = true;
+                }
+                self.select(None);
+                self.message("Back in the scene", false);
+            }
+            Err(e) => self.message(format!("{e:#}"), true),
+        }
+    }
+
+    /// The breadcrumb bar shown while a prefab is open: "Scene › pillar.prefab.json",
+    /// with Back and Save.
+    fn prefab_bar(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
+        let Some(path) = doc.prefab_path().map(str::to_owned) else {
+            return;
+        };
+        let frame = egui::Frame::side_top_panel(ui.style()).fill(PREFAB_TINT);
+        egui::Panel::top("prefab_bar").frame(frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .button("← Back")
+                    .on_hover_text("Return to the scene (asks to save unsaved changes)")
+                    .clicked()
+                {
+                    self.close_prefab(doc, false);
+                    return;
+                }
+                ui.separator();
+                let scene = doc
+                    .prefab_scene_name()
+                    .unwrap_or_else(|| "Scene".to_owned());
+                if ui.link(scene).on_hover_text("Back to the scene").clicked() {
+                    self.close_prefab(doc, false);
+                    return;
+                }
+                ui.label("›");
+                let file = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                ui.label(
+                    egui::RichText::new(format!("{file}{}", if doc.dirty { " *" } else { "" }))
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .on_hover_text(&path);
+                ui.separator();
+                if ui
+                    .add_enabled(doc.dirty, egui::Button::new("Save prefab"))
+                    .on_hover_text("Write the prefab file (Ctrl+S); every instance updates")
+                    .clicked()
+                {
+                    self.save_prefab(doc);
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Editing the prefab in isolation: only its entities, its own undo history.",
+                    )
+                    .weak(),
+                );
+            });
+        });
+    }
+
+    /// File > Open recent: the last scenes opened or saved (saved in the settings).
+    fn recent_menu(&mut self, ui: &mut egui::Ui, doc: &mut Doc, req: &mut UiRequests) {
+        if self.settings.recent.is_empty() {
+            ui.label(egui::RichText::new("(none yet)").weak());
+            return;
+        }
+        for path in self.settings.recent.clone() {
+            if ui.button(&path).clicked() {
+                self.request_open(doc, &path, req);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Clear list").clicked() {
+            self.settings.recent.clear();
+            self.settings.save();
+            ui.close();
+        }
+    }
+
+    /// Ctrl+S: save to the current file (or ask for one); the prefab while one is open.
+    /// Returns whether it saved.
+    fn save(&mut self, doc: &mut Doc) -> bool {
+        if doc.prefab_path().is_some() {
+            return self.save_prefab(doc);
+        }
         match doc.scene_path.clone() {
             Some(path) => match doc.save_as(&path) {
-                Ok(file) => self.message(format!("Saved {}", file.display()), false),
-                Err(e) => self.message(format!("Save failed: {e:#}"), true),
+                Ok(file) => {
+                    self.message(format!("Saved {}", file.display()), false);
+                    self.remember_recent(&path);
+                    true
+                }
+                Err(e) => {
+                    self.message(format!("Save failed: {e:#}"), true);
+                    false
+                }
             },
             None => {
                 self.dialog = Some(Dialog::SaveAs {
                     path: "scenes/untitled.json".into(),
                 });
+                false
             }
         }
     }
@@ -583,6 +912,9 @@ impl EditorUi {
                         });
                         ui.close();
                     }
+                    ui.add_enabled_ui(editing, |ui| {
+                        ui.menu_button("Open recent", |ui| self.recent_menu(ui, doc, req));
+                    });
                     ui.separator();
                     if ui
                         .add_enabled(editing, egui::Button::new("Save").shortcut_text("Ctrl+S"))
@@ -608,7 +940,7 @@ impl EditorUi {
                     }
                     ui.separator();
                     if ui.button("Quit").clicked() {
-                        req.exit = true;
+                        self.request_quit(doc, req);
                         ui.close();
                     }
                 });
@@ -803,6 +1135,11 @@ impl EditorUi {
                         }
                     });
                 });
+                if !self.plugins.is_empty() {
+                    ui.add_enabled_ui(editing, |ui| {
+                        ui.menu_button("Plugins", |ui| self.plugins_menu(ui, doc));
+                    });
+                }
                 ui.menu_button("Help", |ui| {
                     if ui.button("Controls").clicked() {
                         self.dialog = Some(Dialog::Help);
@@ -857,6 +1194,25 @@ impl EditorUi {
                     }
                     ui.separator();
                     self.gizmo.toolbar_ui(ui);
+                    ui.separator();
+                    // Where a multi-selection rotates / scales around (saved).
+                    let before = self.settings.pivot;
+                    egui::ComboBox::from_id_salt("pivot")
+                        .selected_text(format!("Pivot: {}", self.settings.pivot.label()))
+                        .show_ui(ui, |ui| {
+                            for p in settings::PivotChoice::ALL {
+                                ui.selectable_value(&mut self.settings.pivot, p, p.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "Several entities selected: rotate / scale around the center of \
+                             the selection, the active entity (bold in the hierarchy), or \
+                             each entity around itself",
+                        );
+                    if self.settings.pivot != before {
+                        self.settings.save();
+                    }
                     ui.separator();
                     ui.label(
                         egui::RichText::new(
@@ -932,12 +1288,35 @@ impl EditorUi {
             {
                 self.prefab_files = None; // re-scan the folders
             }
+            // Editor plugins with a panel get a tab each.
+            for (i, slot) in self.plugins.iter().enumerate() {
+                if slot.lock().has_panel() {
+                    ui.selectable_value(&mut self.tab, BottomTab::Plugin(i), slot.name());
+                }
+            }
         });
         ui.separator();
         match self.tab {
             BottomTab::Console => console_ui(ui, &mut self.console),
             BottomTab::Assets => self.assets_ui(ui, doc, req),
             BottomTab::Prefabs => self.prefabs_ui(ui, doc),
+            BottomTab::Plugin(i) => {
+                let Some(slot) = self.plugins.get(i).cloned() else {
+                    self.tab = BottomTab::Console;
+                    return;
+                };
+                let mut requests = crate::plugin::PluginRequests::default();
+                let selection = self.selection.ids().to_vec();
+                let target = self.view_target();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut cx = crate::plugin::PluginCx::new(doc.world(), &selection, target);
+                        slot.lock().panel_ui(ui, &mut cx);
+                        requests.take_from(&mut cx);
+                    });
+                self.apply_plugin_requests(doc, requests);
+            }
         }
     }
 
@@ -962,6 +1341,16 @@ impl EditorUi {
                 && let Some(p) = self.prefab.clone()
             {
                 self.place_prefab(doc, &p, None);
+            }
+            let can_open =
+                self.prefab.is_some() && !doc.is_playing() && doc.prefab_path().is_none();
+            if ui
+                .add_enabled(can_open, egui::Button::new("Open"))
+                .on_hover_text("Edit the prefab file in isolation (Back returns to the scene)")
+                .clicked()
+                && let Some(p) = self.prefab.clone()
+            {
+                self.open_prefab(doc, &p);
             }
             if ui.button("Refresh").clicked() {
                 self.prefab_files = None;
@@ -1342,6 +1731,44 @@ impl EditorUi {
                 self.message(format!("{}: {e}", cmd.op()), true);
             }
         }
+        self.plugin_inspector(ui, doc, id, e);
+    }
+
+    /// Plugin widgets for the components of entity `id` they asked for.
+    fn plugin_inspector(&mut self, ui: &mut egui::Ui, doc: &mut Doc, id: u64, e: lg_ecs::Entity) {
+        if self.plugins.is_empty() {
+            return;
+        }
+        let names: Vec<String> = doc
+            .world()
+            .registry()
+            .and_then(|r| r.components_of(doc.world(), e))
+            .map(|c| c.into_iter().map(|(n, _)| n).collect::<Vec<String>>())
+            .unwrap_or_default();
+        let mut requests = crate::plugin::PluginRequests::default();
+        let selection = self.selection.ids().to_vec();
+        let target = self.view_target();
+        for slot in &self.plugins {
+            let mut plugin = slot.lock();
+            let wanted: Vec<String> = plugin
+                .inspector_components()
+                .iter()
+                .filter(|c| names.iter().any(|n| n == *c))
+                .map(|c| (*c).to_owned())
+                .collect();
+            for component in wanted {
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!("{component} · {}", plugin.name()))
+                        .strong()
+                        .small(),
+                );
+                let mut cx = crate::plugin::PluginCx::new(doc.world(), &selection, target);
+                plugin.inspector_ui(ui, &mut cx, id, &component);
+                requests.take_from(&mut cx);
+            }
+        }
+        self.apply_plugin_requests(doc, requests);
     }
 
     /// The inspector for a multi-selection: shared components, mixed values as "—";
@@ -1393,6 +1820,7 @@ impl EditorUi {
     fn prefab_header(&mut self, ui: &mut egui::Ui, doc: &mut Doc, p: &inspector::PrefabView) {
         let root = EntityRef::Id(p.root);
         let mut cmd = None;
+        let mut open_prefab = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("Prefab instance").strong());
@@ -1408,6 +1836,13 @@ impl EditorUi {
             ui.horizontal_wrapped(|ui| {
                 if !p.is_root && ui.small_button("Select root").clicked() {
                     self.select(Some(p.root));
+                }
+                if ui
+                    .small_button("Open prefab")
+                    .on_hover_text("Edit the prefab file in isolation (Back returns here)")
+                    .clicked()
+                {
+                    open_prefab = Some(p.prefab.clone());
                 }
                 if ui
                     .add_enabled(p.total > 0, egui::Button::new("Apply to prefab").small())
@@ -1448,6 +1883,9 @@ impl EditorUi {
         {
             self.message(format!("{}: {e}", cmd.op()), true);
         }
+        if let Some(path) = open_prefab {
+            self.open_prefab(doc, &path);
+        }
     }
 
     /// The 3D view: where the renderer draws, plus selection box, gizmo and picking.
@@ -1460,7 +1898,14 @@ impl EditorUi {
             let p = from_ndc(ndc, min, size);
             egui::pos2(p.x, p.y)
         };
-        let view = info.view;
+        // The camera's aspect ratio from *this* frame's viewport rect. `info.view` was
+        // made before the UI ran, from last frame's rect: right after a window resize or
+        // a panel drag the two differ, and overlays (gizmo, outlines, picking rays) would
+        // be off for one frame. The renderer gets the same fix in lib.rs.
+        let mut view = info.view;
+        if rect.height() > 0.0 && rect.width() > 0.0 {
+            view.aspect = rect.width() / rect.height();
+        }
 
         self.viewport = ViewportFrame {
             rect,
@@ -1563,6 +2008,20 @@ impl EditorUi {
             self.selection.ids(),
             SELECTION_COLOR,
         );
+        // Editor plugins draw over the scene (their requests run after the loop).
+        if !self.plugins.is_empty() {
+            let project = |p: Vec3| view.project(p).map(&to_screen);
+            let mut requests = crate::plugin::PluginRequests::default();
+            let selection = self.selection.ids().to_vec();
+            let target = self.view_target();
+            for slot in &self.plugins {
+                let mut cx = crate::plugin::PluginCx::new(world, &selection, target);
+                cx.project = Some(&project);
+                slot.lock().viewport_ui(&painter, &mut cx);
+                requests.take_from(&mut cx);
+            }
+            self.apply_plugin_requests(doc, requests);
+        }
         let target = self.gizmo_target(doc);
         if !self.flying && !ui.ctx().egui_wants_keyboard_input() {
             self.gizmo.shortcuts(ui.ctx());
@@ -1614,9 +2073,7 @@ impl EditorUi {
                         .map(|(e, id, t)| {
                             let p = picking::entity_box(world, e, &doc.mesh_bounds)
                                 .map_or(t.translation, |b| (b.min + b.max) * 0.5);
-                            let screen = view
-                                .project_segment(p, p)
-                                .map(|(ndc, _)| vec2_from(to_screen(ndc)));
+                            let screen = view.project(p).map(|ndc| vec2_from(to_screen(ndc)));
                             (id.0, screen)
                         })
                         .collect::<Vec<_>>();
@@ -1749,29 +2206,7 @@ impl EditorUi {
                         }
                         ui.horizontal(|ui| {
                             if ui.button("Open").clicked() {
-                                match doc.open(&path) {
-                                    Ok(n) => {
-                                        self.message(
-                                            format!("Opened {path} ({n} entities)"),
-                                            false,
-                                        );
-                                        self.select(None);
-                                        close = true;
-                                    }
-                                    Err(e) => {
-                                        if let Some(m) =
-                                            e.downcast_ref::<crate::doc::MissingLibraries>()
-                                        {
-                                            // Import them first (needs the renderer),
-                                            // then open again: see main.rs.
-                                            req.open_after_import =
-                                                Some((m.libraries.clone(), path.clone()));
-                                            close = true;
-                                        } else {
-                                            self.message(format!("Open failed: {e:#}"), true);
-                                        }
-                                    }
-                                }
+                                close = self.open_scene(doc, &path, req);
                             }
                             if ui.button("Cancel").clicked() {
                                 close = true;
@@ -1796,6 +2231,7 @@ impl EditorUi {
                                 match doc.save_as(&path) {
                                     Ok(file) => {
                                         self.message(format!("Saved {}", file.display()), false);
+                                        self.remember_recent(&path);
                                         close = true;
                                     }
                                     Err(e) => self.message(format!("Save failed: {e:#}"), true),
@@ -1833,6 +2269,57 @@ impl EditorUi {
                     });
                 if !close {
                     self.dialog = Some(Dialog::CreatePrefab { path });
+                }
+            }
+            Dialog::Unsaved { then } => {
+                let what = match &then {
+                    AfterUnsaved::ClosePrefab => "the prefab",
+                    _ => "the scene",
+                };
+                let mut choice = None;
+                egui::Window::new("Unsaved changes")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.label(format!("Save the changes to {what} first?"));
+                        ui.horizontal(|ui| {
+                            if ui.button("Save").clicked() {
+                                choice = Some(true);
+                            }
+                            if ui.button("Don't save").clicked() {
+                                choice = Some(false);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                match choice {
+                    Some(save) => {
+                        let saved = if !save {
+                            true
+                        } else if matches!(then, AfterUnsaved::ClosePrefab) {
+                            self.save_prefab(doc)
+                        } else {
+                            self.save(doc)
+                        };
+                        // A failed save (or a Save As dialog opened) cancels the action.
+                        if saved {
+                            close = true;
+                            match then {
+                                AfterUnsaved::Open(path) => {
+                                    // Discarding: the open replaces the scene (undoable).
+                                    self.open_scene(doc, &path, req);
+                                }
+                                AfterUnsaved::Quit => req.exit = true,
+                                AfterUnsaved::ClosePrefab => self.close_prefab(doc, true),
+                            }
+                        }
+                    }
+                    None if !close => self.dialog = Some(Dialog::Unsaved { then }),
+                    None => {}
                 }
             }
             Dialog::GroupRename { mut base } => {
@@ -1896,6 +2383,19 @@ const HELP: &[(&str, &str)] = &[
     ("Mouse wheel", "fly speed"),
     ("Left click", "select (in the view or the hierarchy)"),
     (
+        "Ctrl+click / Shift+click",
+        "add to / remove from the selection; Shift+click in the hierarchy selects a range",
+    ),
+    (
+        "Left drag in the view",
+        "box select (Shift or Ctrl adds to the selection)",
+    ),
+    ("Ctrl+A", "select everything"),
+    (
+        "Ctrl+C / Ctrl+X / Ctrl+V",
+        "copy / cut / paste entities (scene JSON: works between scenes and editors)",
+    ),
+    (
         "W / E / R",
         "gizmo: move / rotate / scale (also in the toolbar)",
     ),
@@ -1914,7 +2414,7 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("Esc while dragging", "cancel the drag (no undo entry)"),
     ("F / double-click", "focus the selection"),
-    ("F2", "rename the selection"),
+    ("F2", "rename the selection (several: base, base_2, ...)"),
     ("Ctrl+D / Del", "duplicate / delete the selection"),
     (
         "Ctrl+Z / Ctrl+Y",

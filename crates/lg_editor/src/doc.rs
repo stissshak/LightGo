@@ -47,6 +47,38 @@ pub struct Doc {
     /// Hashes of scene files as we last wrote/read them: our own Ctrl+S comes back from
     /// the file watcher as a change event, and must not reload the scene (hot reload).
     memo: lg_game::hot_reload::ContentMemo,
+    /// `Some` while a prefab is open in isolation ("prefab document"), see
+    /// [`Doc::open_prefab`]. The scene waits inside it.
+    prefab: Option<PrefabEdit>,
+}
+
+/// A prefab open in isolation: the prefab's own world is `Doc::edit_world` (so every
+/// tool, the renderer and MCP simply work on it), and the scene is set aside here, whole:
+/// its world, its undo history, its file and dirty flag. Back swaps them again.
+///
+/// Why swap whole worlds instead of hiding the rest of the scene: the prefab file stores
+/// the prefab in *its own space* (root at its own transform, nothing else around), and
+/// that is exactly what this world holds; saving is then "export this world", and
+/// nothing in the scene can be touched by accident while the prefab is open.
+struct PrefabEdit {
+    /// The prefab file (normalized, e.g. `prefabs/pillar.prefab.json`).
+    path: String,
+    /// Id of the prefab's root entity in the prefab world (saved first: the root).
+    root: u64,
+    /// The scene, set aside.
+    scene_world: World,
+    scene_history: History,
+    scene_path: Option<String>,
+    scene_dirty: bool,
+}
+
+/// What [`Doc::close_prefab`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosedPrefab {
+    /// Back in the scene, nothing written.
+    Discarded,
+    /// The prefab was saved; the scene's instances were rebuilt from it.
+    Saved,
 }
 
 /// [`Doc::open`] error: the scene needs mesh libraries the renderer has not loaded yet.
@@ -91,6 +123,7 @@ impl Doc {
             source,
             dirty: false,
             memo: lg_game::hot_reload::ContentMemo::default(),
+            prefab: None,
         }
     }
 
@@ -184,6 +217,7 @@ impl Doc {
     /// document dirty if anything changed outside play mode.
     pub fn drain_events(&mut self) -> Vec<ChangeEvent> {
         let events = self.history.drain_events();
+        // (While a prefab is open, `dirty` is the prefab's.)
         if !events.is_empty() && self.play.is_none() {
             self.dirty = true;
         }
@@ -214,6 +248,10 @@ impl Doc {
         if self.play.is_some() {
             return Ok(());
         }
+        anyhow::ensure!(
+            self.prefab.is_none(),
+            "go back to the scene to play (a prefab is open)"
+        );
         self.history.end_merge();
         let session = PlaySession::start(&mut self.edit_world)?;
         self.stashed_history = Some(std::mem::take(&mut self.history));
@@ -230,6 +268,179 @@ impl Doc {
             self.history = self.stashed_history.take().unwrap_or_default();
             log::info!("Play mode stopped; the edit world is as it was before Play");
         }
+    }
+
+    // ---- prefab documents ---------------------------------------------------------------
+
+    /// The prefab open in isolation, if any (its path).
+    #[must_use]
+    pub fn prefab_path(&self) -> Option<&str> {
+        self.prefab.as_ref().map(|p| p.path.as_str())
+    }
+
+    /// The scene's file name while a prefab is open (the breadcrumb's first part).
+    #[must_use]
+    pub fn prefab_scene_name(&self) -> Option<String> {
+        let p = self.prefab.as_ref()?;
+        Some(match &p.scene_path {
+            Some(path) => path.rsplit('/').next().unwrap_or(path).to_owned(),
+            None => "Scene".to_owned(),
+        })
+    }
+
+    /// Unsaved changes in the prefab being edited, or (no prefab open) in the scene.
+    #[must_use]
+    pub fn has_unsaved_changes(&self) -> bool {
+        match &self.prefab {
+            Some(p) => self.dirty || p.scene_dirty,
+            None => self.dirty && !self.is_playing(),
+        }
+    }
+
+    /// Open prefab file `path` in isolation: the document's world becomes a fresh world
+    /// holding only the prefab's entities (in prefab space) and its nested instances,
+    /// with a neutral environment and its own empty undo history. The scene is set aside
+    /// until [`Doc::close_prefab`].
+    ///
+    /// # Errors
+    /// Playing, a prefab already open, a bad path or an invalid prefab file.
+    pub fn open_prefab(&mut self, path: &str) -> Result<()> {
+        anyhow::ensure!(!self.is_playing(), "stop play mode first");
+        anyhow::ensure!(
+            self.prefab.is_none(),
+            "a prefab is already open: go back to the scene first"
+        );
+        let path = lg_command::prefab::normalize_prefab_path(path)?;
+        self.history.end_merge();
+        // The scene's library knows every prefab already loaded (and their file hashes);
+        // the prefab world shares a copy so nested prefabs expand the same way.
+        let mut library = self
+            .edit_world
+            .resource::<lg_command::PrefabLibrary>()
+            .cloned()
+            .unwrap_or_else(|| lg_command::PrefabLibrary::new(self.paths.clone()));
+        let prefab = library.get(&path)?.clone();
+        let root = prefab
+            .entities
+            .first()
+            .map(|e| e.id)
+            .ok_or_else(|| anyhow::anyhow!("{path} has no entities"))?;
+
+        let mut world = World::new();
+        lg_engine::reflect::register_world_types(&mut world);
+        world.insert_resource(library);
+        // Same render settings as the scene (the same look), default environment (a
+        // neutral sky; the editor adds a preview sun if the prefab has no light).
+        if let Some(rs) = self
+            .edit_world
+            .resource::<lg_engine::RenderSettings>()
+            .copied()
+        {
+            world.insert_resource(rs);
+        }
+        let mut scene = Scene::new(prefab.entities);
+        scene.instances = prefab.instances;
+        let mut history = History::new();
+        history.execute(
+            &mut world,
+            &Command::ImportScene {
+                scene,
+                keep_ids: true,
+            },
+        )?;
+        // Opening is not an undo step of the prefab document.
+        let mut history = History::new();
+        std::mem::swap(&mut history, &mut self.history);
+        let scene_world = std::mem::replace(&mut self.edit_world, world);
+        self.prefab = Some(PrefabEdit {
+            path,
+            root,
+            scene_world,
+            scene_history: history,
+            scene_path: self.scene_path.take(),
+            scene_dirty: self.dirty,
+        });
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// The prefab world as a prefab document: plain entities (the root first) and
+    /// nested instances with their overrides.
+    ///
+    /// # Errors
+    /// No prefab open, export failed, or the root was deleted.
+    pub fn prefab_document(&mut self) -> Result<lg_command::prefab::Prefab> {
+        let root = self
+            .prefab
+            .as_ref()
+            .map(|p| p.root)
+            .ok_or_else(|| anyhow::anyhow!("no prefab is open"))?;
+        let mut scene = save_scene(&mut self.edit_world, &EntityFilter::default())?;
+        let Some(pos) = scene.entities.iter().position(|e| e.id == root) else {
+            anyhow::bail!(
+                "the prefab's root entity (id {root}) was deleted: undo that, or make a new \
+                 prefab from the entities"
+            );
+        };
+        // The root first (a prefab's first entity is its root).
+        let root_entity = scene.entities.remove(pos);
+        scene.entities.insert(0, root_entity);
+        let mut prefab = lg_command::prefab::Prefab::new(scene.entities);
+        prefab.instances = scene.instances;
+        Ok(prefab)
+    }
+
+    /// Save the open prefab to its file. The scene's instances are rebuilt from it right
+    /// away (in the set-aside scene world, as one undo step of the *scene's* history:
+    /// the `save_prefab` command, so Ctrl+Z in the scene brings the old version back).
+    ///
+    /// # Errors
+    /// No prefab open, or the save failed (nothing written).
+    pub fn save_prefab(&mut self) -> Result<()> {
+        let prefab = self.prefab_document()?;
+        let edit = self.prefab.as_mut().expect("checked by prefab_document");
+        let cmd = Command::SavePrefab {
+            path: edit.path.clone(),
+            prefab: prefab.clone(),
+        };
+        edit.scene_history.execute(&mut edit.scene_world, &cmd)?;
+        // The scene's instances changed: its file is out of date now.
+        edit.scene_history.drain_events();
+        edit.scene_dirty = true;
+        // Keep the prefab world's own library in step (nested copies of this prefab).
+        if let Some(mut lib) = self
+            .edit_world
+            .remove_resource::<lg_command::PrefabLibrary>()
+        {
+            let result = lib.insert(&edit.path, prefab);
+            self.edit_world.insert_resource(lib);
+            result?;
+        }
+        self.dirty = false;
+        log::info!("Saved prefab {}", edit.path);
+        Ok(())
+    }
+
+    /// Back to the scene. With `save`, the prefab is saved first (an error keeps the
+    /// prefab open); without, its unsaved edits are dropped.
+    ///
+    /// # Errors
+    /// Saving failed.
+    pub fn close_prefab(&mut self, save: bool) -> Result<ClosedPrefab> {
+        anyhow::ensure!(self.prefab.is_some(), "no prefab is open");
+        let saved = if save && self.dirty {
+            self.save_prefab()?;
+            ClosedPrefab::Saved
+        } else {
+            ClosedPrefab::Discarded
+        };
+        let edit = self.prefab.take().expect("checked above");
+        self.history.end_merge();
+        self.edit_world = edit.scene_world;
+        self.history = edit.scene_history;
+        self.scene_path = edit.scene_path;
+        self.dirty = edit.scene_dirty;
+        Ok(saved)
     }
 
     // ---- files -----------------------------------------------------------------------
@@ -253,6 +464,10 @@ impl Doc {
     /// what would be saved, the play world or the edit world, is ambiguous).
     pub fn save_as(&mut self, path: &str) -> Result<PathBuf> {
         anyhow::ensure!(!self.is_playing(), "stop play mode before saving");
+        anyhow::ensure!(
+            self.prefab.is_none(),
+            "a prefab is open: File > Save saves the prefab; go back to save the scene"
+        );
         let file = self.paths.resolve(path, true)?;
         let scene = self.export()?;
         let text = scene.to_json() + "\n";
@@ -275,6 +490,10 @@ impl Doc {
     /// Path not allowed, unreadable or invalid scene, unknown meshes (nothing changes).
     pub fn open(&mut self, path: &str) -> Result<usize> {
         anyhow::ensure!(!self.is_playing(), "stop play mode before opening a scene");
+        anyhow::ensure!(
+            self.prefab.is_none(),
+            "go back to the scene first (a prefab is open)"
+        );
         let file = self.paths.resolve(path, false)?;
         let text = std::fs::read_to_string(&file)
             .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
@@ -321,7 +540,7 @@ impl Doc {
     /// # Errors
     /// Unreadable or invalid file, or refused while playing (the caller queues it).
     pub fn reload_scene_file(&mut self, path: &str) -> Result<Option<usize>> {
-        if self.scene_path.as_deref() != Some(path) {
+        if self.scene_path.as_deref() != Some(path) || self.prefab.is_some() {
             return Ok(None);
         }
         anyhow::ensure!(!self.is_playing(), "not while playing");
@@ -348,6 +567,7 @@ impl Doc {
     /// Invalid prefab (instances keep the old one), or refused while playing.
     pub fn reload_prefab_file(&mut self, path: &str) -> Result<bool> {
         anyhow::ensure!(!self.is_playing(), "not while playing");
+        anyhow::ensure!(self.prefab.is_none(), "not while a prefab is open");
         let events = lg_command::prefab::refresh_prefab(
             &mut self.edit_world,
             path,
@@ -362,6 +582,7 @@ impl Doc {
     /// Refused in play mode.
     pub fn new_scene(&mut self) -> Result<()> {
         anyhow::ensure!(!self.is_playing(), "stop play mode first");
+        anyhow::ensure!(self.prefab.is_none(), "go back to the scene first");
         let commands = self.despawn_all_commands();
         if !commands.is_empty() {
             self.execute(&Command::Batch { commands })?;
@@ -496,6 +717,62 @@ mod tests {
         .unwrap();
         assert_eq!(d.execute(&bad).unwrap_err().kind(), "rejected");
         assert_eq!(d.world().len(), 0);
+    }
+
+    /// Prefab isolation: only the prefab's entities, an own history; Save writes the file
+    /// and rebuilds the scene's instances (one scene undo step); Back restores the scene.
+    #[test]
+    fn prefab_document_save_and_back() {
+        let root = std::env::temp_dir().join(format!("lg_editor_pdoc_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("prefabs")).unwrap();
+        let mut d = doc(&root);
+        d.edit_world_mut()
+            .insert_resource(lg_command::PrefabLibrary::new(ScenePaths::new(&root)));
+        spawn(&mut d, "pillar");
+        spawn(&mut d, "other");
+        // Make "pillar" a prefab (the scene now has one instance of it).
+        let id = lg_command::identity::id_of(
+            d.world(),
+            lg_command::identity::find_by_name(d.world(), "pillar")[0],
+        )
+        .unwrap();
+        d.execute(&Command::CreatePrefabFromEntities {
+            entities: vec![EntityRef::Id(id)],
+            path: "prefabs/pillar.prefab.json".into(),
+            name: None,
+        })
+        .unwrap();
+        d.drain_events();
+        let scene_steps = d.history().undo_labels().count();
+        let scene_len = d.world().len();
+
+        d.open_prefab("prefabs/pillar.prefab.json").unwrap();
+        assert_eq!(d.prefab_path(), Some("prefabs/pillar.prefab.json"));
+        assert_eq!(d.world().len(), 1, "only the prefab's entity");
+        assert!(!d.history().can_undo(), "own, empty history");
+        assert!(
+            d.open("scenes/x.json").is_err(),
+            "no scene ops inside a prefab"
+        );
+        // Edit: add a second entity to the prefab.
+        spawn(&mut d, "cap");
+        d.drain_events();
+        assert!(d.has_unsaved_changes());
+        d.save_prefab().unwrap();
+        let text = std::fs::read_to_string(root.join("prefabs/pillar.prefab.json")).unwrap();
+        let saved = lg_command::prefab::Prefab::from_json(&text).unwrap();
+        assert_eq!(saved.entities.len(), 2);
+        assert_eq!(saved.entities[0].id, 1, "the root stays first");
+
+        assert_eq!(d.close_prefab(false).unwrap(), ClosedPrefab::Discarded);
+        assert_eq!(d.prefab_path(), None);
+        // The scene's instance got the new member; the save is one scene undo step.
+        assert_eq!(d.world().len(), scene_len + 1);
+        assert!(d.dirty, "the scene's instances changed");
+        assert_eq!(d.history().undo_labels().count(), scene_steps + 1);
+        d.undo().unwrap();
+        assert_eq!(d.world().len(), scene_len);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// Play gets its own history; Stop brings the edit history back.

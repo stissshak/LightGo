@@ -60,6 +60,13 @@ pub trait App {
     /// event is opaque on purpose ([`RawWindowEvent`]), so winit types still stay inside
     /// this crate.
     fn raw_window_event(&mut self, _window: &Window, _event: &RawWindowEvent<'_>) {}
+
+    /// The user asked to close the window (its close button, Alt+F4). Return `true`
+    /// (the default) to close now, `false` to keep running: the editor does that to ask
+    /// about unsaved changes first, then exits itself with [`AppControl::Exit`].
+    fn close_requested(&mut self) -> bool {
+        true
+    }
 }
 
 /// One OS window event, passed through untouched (see [`App::raw_window_event`]). Only
@@ -152,7 +159,11 @@ impl<A: App> ApplicationHandler for Runner<A> {
             app.raw_window_event(window, &RawWindowEvent(&event));
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if app.close_requested() {
+                    event_loop.exit();
+                }
+            }
             WindowEvent::Resized(size) => {
                 log::debug!("window resized to {}x{}", size.width, size.height);
                 app.resized(size.width, size.height);

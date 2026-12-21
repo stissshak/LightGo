@@ -182,6 +182,8 @@ impl Editor {
             ui: {
                 let mut ui = EditorUi::default();
                 ui.settings = settings::EditorSettings::load();
+                ui.plugins = plugin::installed_plugins();
+                ui.apply_layout();
                 // `LIGHTGO_EDITOR_PERF=1`: start with View > Performance open.
                 ui.show_performance = env("LIGHTGO_EDITOR_PERF").is_some_and(|v| v != "0");
                 if let Some(v) = env("LIGHTGO_EDITOR_GIZMO") {
@@ -530,6 +532,16 @@ impl App for Editor {
         }
     }
 
+    /// The window's close button: with unsaved changes, keep running and let the UI ask
+    /// (Save / Don't save / Cancel); it exits itself afterwards.
+    fn close_requested(&mut self) -> bool {
+        let dirty = self.doc.as_ref().is_some_and(Doc::has_unsaved_changes);
+        if dirty {
+            self.ui.quit_requested = true;
+        }
+        !dirty
+    }
+
     fn frame(&mut self, window: &Window, input: &InputState) -> Result<AppControl> {
         let now = Instant::now();
         // Frame time + Tracy frame mark, then CPU phases (View > Performance).
@@ -678,6 +690,15 @@ impl App for Editor {
             }
         }
 
+        // The viewport rect may have changed during the UI (window resize, a panel edge
+        // dragged): render with *this* frame's aspect ratio, not the one `view` was built
+        // with from last frame's rect, else the image is stretched for one frame (the
+        // "UI lags one frame after resize" effect). Same fix inside `viewport_ui`.
+        let mut view = view;
+        if let Some(v) = viewport_pixels(self.ui.viewport.rect, self.egui_ctx.pixels_per_point()) {
+            view.aspect = v.width as f32 / v.height.max(1) as f32;
+        }
+
         // ---- remote tools, then events -------------------------------------------------
         self.perf.phase("tools");
         self.pump_remote();
@@ -707,8 +728,12 @@ impl App for Editor {
             push_play_pickups(&play.pickups(), &doc.library, &mut self.level_instances);
         }
         renderer.set_level_instances(&self.level_instances)?;
-        self.light_gather
-            .update(doc.world(), view.transform.translation, renderer);
+        self.light_gather.update(
+            doc.world(),
+            view.transform.translation,
+            doc.prefab_path().is_some(),
+            renderer,
+        );
 
         self.frames_since += 1;
         let elapsed = now - self.stats_since;
@@ -897,7 +922,12 @@ impl Editor {
         use lg_game::hot_reload::ChangeKind;
         let Some(hot) = &mut self.hot else { return };
         let mut changes = hot.poll(now);
-        let playing = self.doc.as_ref().is_some_and(Doc::is_playing);
+        // While playing, or while a prefab is open in isolation, scene/prefab files are
+        // not reloaded under the user's feet: they wait until Stop / Back.
+        let playing = self
+            .doc
+            .as_ref()
+            .is_some_and(|d| d.is_playing() || d.prefab_path().is_some());
         if !playing && !self.hot_queue.is_empty() {
             changes.splice(0..0, self.hot_queue.drain(..));
         }
@@ -907,7 +937,7 @@ impl Editor {
                 ChangeKind::Scene | ChangeKind::Prefab if playing => {
                     if !self.hot_queue.contains(&change) {
                         log::info!(
-                            "Hot reload: {} changed, applied when Play stops",
+                            "Hot reload: {} changed, applied after Play / prefab editing",
                             change.path
                         );
                         self.hot_queue.push(change);
@@ -1118,13 +1148,34 @@ struct LightGather {
     gathered: Vec<GatheredLight>,
     lights: Vec<lg_render::Light>,
     warned_cap: bool,
+    /// The default sun as a gathered light, for prefab previews (made once, from a tiny
+    /// world holding only `lg_game::ensure_default_lighting`'s sun).
+    preview_sun: Option<GatheredLight>,
 }
 
 impl LightGather {
     /// Hand `world`'s current lighting to `renderer`. `camera` decides which local lights
     /// to keep when there are more than the renderer's cap.
-    fn update(&mut self, world: &World, camera: Vec3, renderer: &mut Renderer) {
+    /// `preview_sun`: a prefab is open in isolation; if it has no directional light of
+    /// its own, light it with a default sun (renderer-side only: the prefab's world and
+    /// file never get it).
+    fn update(&mut self, world: &World, camera: Vec3, preview_sun: bool, renderer: &mut Renderer) {
         let report = gather_lights(world, camera, lg_render::MAX_LIGHTS, &mut self.gathered);
+        if preview_sun
+            && !self
+                .gathered
+                .iter()
+                .any(|l| matches!(l.kind, LightKind::Directional))
+        {
+            let sun = self.preview_sun.get_or_insert_with(|| {
+                let mut w = World::new();
+                lg_game::ensure_default_lighting(&mut w);
+                let mut out = Vec::new();
+                gather_lights(&w, Vec3::ZERO, 1, &mut out);
+                out.remove(0)
+            });
+            self.gathered.push(*sun);
+        }
         if report.dropped > 0 && !self.warned_cap {
             self.warned_cap = true;
             log::warn!(
