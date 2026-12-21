@@ -441,6 +441,21 @@ pub fn save_perf_overlay(mode: lg_profile::OverlayMode) {
 mod tests {
     use super::*;
 
+    /// `lightgo package` writes `lg_package::DEFAULT_SETTINGS` as a game's default
+    /// `settings.json`: it must equal the client's own defaults, except the perf overlay,
+    /// which a shipped game hides by default.
+    #[test]
+    fn packaged_default_settings_are_the_client_defaults() {
+        let text = lg_package::DEFAULT_SETTINGS;
+        assert_eq!(Graphics::from_json(text), Graphics::default());
+        assert_eq!(audio_volumes_from_json(text), lg_audio::Volumes::default());
+        let input = Input::from_json(text);
+        let d = Input::default();
+        assert!((input.sensitivity_deg - d.sensitivity_deg).abs() < 1e-6);
+        assert!((input.fov_deg - d.fov_deg).abs() < 1e-4);
+        assert_eq!(perf_overlay_from_json(text), lg_profile::OverlayMode::Off);
+    }
+
     #[test]
     fn player_sections_win_over_package_defaults() {
         let defaults = r#"{"graphics": {"aa": "smaa"}, "hud": {"perf_overlay": "off"}}"#;

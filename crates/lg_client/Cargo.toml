@@ -32,5 +32,9 @@ anyhow.workspace = true
 # docs/learn/22-profiling.md). Off by default: no Tracy code in the binary.
 profile = ["lg_profile/profile"]
 
+[dev-dependencies]
+# The packaged default settings.json is checked against our defaults (settings.rs tests).
+lg_package.workspace = true
+
 [lints]
 workspace = true
