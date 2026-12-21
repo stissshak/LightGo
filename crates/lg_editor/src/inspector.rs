@@ -1022,8 +1022,8 @@ fn vector_ui(
             .max_decimals(3)
             .prefix(format!("{} ", f.name));
         if cx.is_mixed(&format!("{path}.{}", f.name)) {
-            let name = f.name.clone();
-            drag = drag.custom_formatter(move |_, _| format!("{name} {MIXED}"));
+            // (The prefix "x " is still drawn by the DragValue.)
+            drag = drag.custom_formatter(|_, _| MIXED.to_owned());
         }
         let r = ui.add(drag);
         if r.changed() {
@@ -1087,7 +1087,7 @@ fn quat_ui(ui: &mut egui::Ui, cx: &mut Cx<'_>, value: &mut Value, path: &str) ->
             .prefix(format!("{name} "))
             .suffix("°");
         if mixed {
-            drag = drag.custom_formatter(move |_, _| format!("{name} {MIXED}"));
+            drag = drag.custom_formatter(|_, _| MIXED.to_owned());
         }
         changed |= ui.add(drag).changed();
     }

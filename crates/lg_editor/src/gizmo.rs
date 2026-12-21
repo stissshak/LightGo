@@ -1671,11 +1671,13 @@ mod tests {
             individual: false,
         };
         let steps = doc.history().undo_labels().count();
-        let mut gizmo = GizmoState::default();
-        gizmo.drag = Some(Drag {
-            start: target,
-            kind: DragKind::Scale(ScaleDrag::begin_uniform(center, Vec3::ONE, Vec2::ZERO)),
-        });
+        let mut gizmo = GizmoState {
+            drag: Some(Drag {
+                start: target,
+                kind: DragKind::Scale(ScaleDrag::begin_uniform(center, Vec3::ONE, Vec2::ZERO)),
+            }),
+            ..GizmoState::default()
+        };
         for f in 1..=10 {
             let input = DragInput {
                 ray: (Vec3::ZERO, Vec3::NEG_Z),

@@ -186,10 +186,11 @@ impl EditorPlugin for SpawnPoints {
             ) {
                 painter.arrow(a, b - a, egui::Stroke::new(width, color));
             }
-            if let Some(label) = project(p + Vec3::Y * 0.3) {
+            // The name below the ring (the arrow points away from the camera's side).
+            if let Some(label) = project(p - fwd * 0.6) {
                 painter.text(
                     label,
-                    egui::Align2::CENTER_BOTTOM,
+                    egui::Align2::CENTER_TOP,
                     name,
                     egui::FontId::proportional(12.0),
                     color,

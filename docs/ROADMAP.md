@@ -65,6 +65,18 @@ This supersedes the stage order below where they differ; the stage sections rema
   `is_relevant`, client keys for weapon slots 3..7, game-defined sounds/effects, rules hot
   reload, HUD hooks (stage D).
 
+- C1 done (2026-12-21): editor for makers: multi-select (Ctrl/Shift click, box select,
+  group gizmo around center / active / individual pivots, mixed values "—" in the
+  inspector, duplicate keeping prefab overrides, group rename, copy/paste as scene JSON),
+  asset browser (folders, search, type filter, texture thumbnails, drag meshes into the
+  view, sound preview), prefab editing in isolation (breadcrumb, Save / Back), editor
+  plugins v0 (`with_editor_plugin`: panels, menus, inspector widgets, viewport drawing;
+  "Spawn points" example), recent files, unsaved-changes prompt, layout persistence,
+  resize-lag fix; Command API `duplicate` / `transform_entities`; MCP `get_selection`,
+  `select_entities`, `open_prefab`, `close_prefab`. See docs/learn/25. Still open in C:
+  per-entity textures (`MaterialOverride` has colors only), mesh preview thumbnails,
+  dockable panels.
+
 ### Decided
 - "Bigger" first means more features for game makers (2026-12-14).
 

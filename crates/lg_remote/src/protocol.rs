@@ -20,7 +20,8 @@
 //! for programs, `message` is written for LLMs.
 //!
 //! Methods: `hello` (auth + app name), `execute` (a Command), `status`, `screenshot`,
-//! `logs`, `play`, `pause`, `step`, `stop`.
+//! `logs`, `play`, `pause`, `step`, `stop`, `editor` (editor UI state: selection, prefab
+//! document; only the editor implements it).
 
 use serde_json::{Value, json};
 

@@ -23,7 +23,10 @@
 //! `hierarchy.rs`, `console.rs`, `camera.rs` (fly camera, rays, projection), `picking.rs`
 //! (CPU raycast), `lights.rs` (light icons, wireframes, Create menu), `volumes.rs` (jump pads, teleporters, trigger boxes: icons, wireframes, Create menu), `gizmo.rs` (move/rotate/scale gizmo: math, drawing, drags), `doc.rs`
 //! (world + history + files), `play.rs` (play mode), `remote.rs` (endpoint hooks),
-//! `settings.rs` (snap steps saved in the user's config folder).
+//! `settings.rs` (snap steps, pivot, layout, recent files saved in the user's config
+//! folder), `selection.rs` (the ordered multi-selection), `clipboard.rs` (copy/paste as
+//! scene JSON), `assets.rs` (asset browser), `plugin.rs` (editor plugins, API v0). See
+//! `docs/learn/25-editor-for-makers.md`.
 //!
 //! One frame (`Editor::frame`):
 //!
@@ -40,12 +43,13 @@
 //! - `LIGHTGO_SMOKE_TEST_SECS=6`: run that long (resizing the window halfway), then exit.
 //! - `LIGHTGO_SCREENSHOT=out.png`: save one frame, after `LIGHTGO_SCREENSHOT_DELAY_SECS`
 //!   (default 1.5 s; egui needs a few frames to lay out).
-//! - `LIGHTGO_EDITOR_SELECT=crate_a`: select that entity at startup and focus the camera.
+//! - `LIGHTGO_EDITOR_SELECT=crate_a`: select that entity at startup and focus the camera
+//!   (`crate_a,crate_b`: several).
 //! - `LIGHTGO_EDITOR_GIZMO=translate|rotate|scale`: start with that gizmo mode;
 //!   `LIGHTGO_EDITOR_SPACE=local|world`: and that space.
 //! - `LIGHTGO_EDITOR_SETTINGS=file.json`: where the editor settings live (see `settings.rs`).
 //! - `LIGHTGO_EDITOR_PLAY=1`: enter play mode right after startup.
-//! - `LIGHTGO_EDITOR_TAB=prefabs|assets`: open that bottom tab at startup.
+//! - `LIGHTGO_EDITOR_TAB=prefabs|assets|Spawn points`: open that bottom tab (or a plugin's) at startup.
 //! - `LIGHTGO_EDITOR_IMPORT=assets/x/model.glb`: Assets > Import glTF that file on the
 //!   first frame (scripted tests of the run-time import).
 //! - `LIGHTGO_HOT_RELOAD=0`: do not watch files (hot reload is on by default in the
@@ -199,11 +203,16 @@ impl Editor {
                 if env("LIGHTGO_EDITOR_SPACE").is_some_and(|v| v.eq_ignore_ascii_case("local")) {
                     ui.gizmo.space = gizmo::Space::Local;
                 }
-                // `LIGHTGO_EDITOR_TAB=prefabs|assets`: start on that bottom tab.
+                // `LIGHTGO_EDITOR_TAB=prefabs|assets|PLUGIN NAME`: start on that tab.
                 match env("LIGHTGO_EDITOR_TAB").as_deref() {
                     Some("prefabs") => ui.tab = ui::BottomTab::Prefabs,
                     Some("assets") => ui.tab = ui::BottomTab::Assets,
-                    _ => {}
+                    Some(name) => {
+                        if let Some(i) = ui.plugins.iter().position(|p| p.name() == name) {
+                            ui.tab = ui::BottomTab::Plugin(i);
+                        }
+                    }
+                    None => {}
                 }
                 ui
             },
@@ -369,16 +378,18 @@ impl Editor {
     /// Startup conveniences driven by environment variables.
     fn startup_actions(&mut self, window: &Window) {
         let running = self.start.elapsed();
-        if let (Some(name), Some(doc)) = (self.preselect.take(), &self.doc) {
-            match lg_command::identity::find_by_name(doc.world(), &name).first() {
-                Some(&e) => {
-                    let id = lg_command::identity::id_of(doc.world(), e);
-                    self.ui.select(id);
-                    if let Some(id) = id {
-                        self.ui.focus(doc, id);
-                    }
+        if let (Some(names), Some(doc)) = (self.preselect.take(), &self.doc) {
+            // A comma-separated list selects several (the last one active).
+            let mut ids = Vec::new();
+            for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                match lg_command::identity::find_by_name(doc.world(), name).first() {
+                    Some(&e) => ids.extend(lg_command::identity::id_of(doc.world(), e)),
+                    None => log::warn!("LIGHTGO_EDITOR_SELECT: no entity named {name:?}"),
                 }
-                None => log::warn!("LIGHTGO_EDITOR_SELECT: no entity named {name:?}"),
+            }
+            if !ids.is_empty() {
+                self.ui.select_many(ids.clone());
+                self.ui.focus_many(doc, &ids);
             }
         }
         if self.auto_play && running > Duration::from_millis(300) {

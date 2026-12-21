@@ -322,3 +322,8 @@ while the editor runs: that is how the "LLM edits, inspector updates" screenshot
 Multi-selection, an entity hierarchy with parents, a real file
 dialog, adding *new* meshes at runtime (only meshes loaded at startup can be used), and
 undo of play-mode edits after Stop (by design they are gone).
+
+## Later: multi-select, asset browser, prefab isolation, plugins
+
+Milestone C1 added multi-selection, the asset browser, editing prefabs in isolation,
+editor plugins and saved layouts: see `docs/learn/25-editor-for-makers.md`.

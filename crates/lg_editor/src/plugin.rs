@@ -129,7 +129,7 @@ pub trait EditorPlugin: Send + 'static {
     /// Draw the plugin's panel (only called if [`EditorPlugin::has_panel`]).
     fn panel_ui(&mut self, _ui: &mut egui::Ui, _cx: &mut PluginCx<'_>) {}
 
-    /// Whether the plugin has menu items ("Plugins > <name>").
+    /// Whether the plugin has menu items ("Plugins > `name`").
     fn has_menu(&self) -> bool {
         false
     }

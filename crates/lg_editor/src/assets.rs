@@ -493,95 +493,104 @@ impl AssetBrowser {
             return;
         }
         let tile = egui::vec2(96.0, 96.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            for e in shown {
-                let abs = index.absolute(e);
-                let selected = self.selected.as_deref() == Some(e.path.as_str());
-                let thumb = (e.kind == AssetKind::Texture)
-                    .then(|| self.thumbs.get(ui.ctx(), &abs))
-                    .flatten();
-                let id = egui::Id::new(("asset", e.root, &e.path));
-                let draw = |ui: &mut egui::Ui| {
-                    let (rect, r) = ui.allocate_exact_size(tile, egui::Sense::click());
-                    let visuals = ui.style().interact_selectable(&r, selected);
-                    ui.painter().rect_filled(rect, 4.0, visuals.bg_fill);
-                    let icon_rect = egui::Rect::from_center_size(
-                        rect.center_top() + egui::vec2(0.0, 36.0),
-                        egui::vec2(56.0, 56.0),
-                    );
-                    match &thumb {
-                        Some(t) => {
-                            let size = t.size_vec2();
-                            let scale = (56.0 / size.x.max(size.y)).min(1.0);
-                            let r = egui::Rect::from_center_size(icon_rect.center(), size * scale);
-                            ui.painter().image(
-                                t.id(),
-                                r,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                egui::Color32::WHITE,
-                            );
+        // Rows of as many tiles as fit (computed, not `horizontal_wrapped`: drag sources
+        // draw into child UIs, which do not wrap).
+        let gap = 6.0;
+        let per_row = ((ui.available_width() + gap) / (tile.x + gap))
+            .floor()
+            .max(1.0) as usize;
+        for row in shown.chunks(per_row) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+                for &e in row {
+                    let abs = index.absolute(e);
+                    let selected = self.selected.as_deref() == Some(e.path.as_str());
+                    let thumb = (e.kind == AssetKind::Texture)
+                        .then(|| self.thumbs.get(ui.ctx(), &abs))
+                        .flatten();
+                    let id = egui::Id::new(("asset", e.root, &e.path));
+                    let draw = |ui: &mut egui::Ui| {
+                        let (rect, r) = ui.allocate_exact_size(tile, egui::Sense::click());
+                        let visuals = ui.style().interact_selectable(&r, selected);
+                        ui.painter().rect_filled(rect, 4.0, visuals.bg_fill);
+                        let icon_rect = egui::Rect::from_center_size(
+                            rect.center_top() + egui::vec2(0.0, 36.0),
+                            egui::vec2(56.0, 56.0),
+                        );
+                        match &thumb {
+                            Some(t) => {
+                                let size = t.size_vec2();
+                                let scale = (56.0 / size.x.max(size.y)).min(1.0);
+                                let r =
+                                    egui::Rect::from_center_size(icon_rect.center(), size * scale);
+                                ui.painter().image(
+                                    t.id(),
+                                    r,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                            None => {
+                                ui.painter().text(
+                                    icon_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    e.kind.icon(),
+                                    egui::FontId::proportional(30.0),
+                                    visuals.text_color(),
+                                );
+                            }
                         }
-                        None => {
-                            ui.painter().text(
-                                icon_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                e.kind.icon(),
-                                egui::FontId::proportional(30.0),
-                                visuals.text_color(),
-                            );
-                        }
-                    }
-                    let name = e.file_name();
-                    let short: String = if name.chars().count() > 14 {
-                        name.chars().take(13).collect::<String>() + "…"
-                    } else {
-                        name.to_owned()
+                        let name = e.file_name();
+                        let short: String = if name.chars().count() > 14 {
+                            name.chars().take(13).collect::<String>() + "…"
+                        } else {
+                            name.to_owned()
+                        };
+                        ui.painter().text(
+                            rect.center_bottom() - egui::vec2(0.0, 10.0),
+                            egui::Align2::CENTER_CENTER,
+                            short,
+                            egui::FontId::proportional(11.0),
+                            visuals.text_color(),
+                        );
+                        r
                     };
-                    ui.painter().text(
-                        rect.center_bottom() - egui::vec2(0.0, 10.0),
-                        egui::Align2::CENTER_CENTER,
-                        short,
-                        egui::FontId::proportional(11.0),
-                        visuals.text_color(),
-                    );
-                    r
-                };
-                // Textures and prefabs can be dragged (onto an entity / into the view).
-                let r = match e.kind {
-                    AssetKind::Texture => {
-                        ui.dnd_drag_source(id, AssetDrag::Texture(e.path.clone()), draw)
-                            .inner
-                    }
-                    AssetKind::Prefab => ui.dnd_drag_source(id, e.path.clone(), draw).inner,
-                    _ => draw(ui),
-                };
-                let r = r.on_hover_text(format!(
-                    "{} ({}, {})\n{}",
-                    e.path,
-                    index.roots[e.root].0,
-                    human_size(e.size_bytes),
-                    hint(e.kind)
-                ));
-                if r.clicked() {
-                    self.selected = Some(e.path.clone());
-                }
-                if r.double_clicked() {
-                    actions.push(match e.kind {
-                        AssetKind::Scene => AssetAction::OpenScene(e.path.clone()),
-                        AssetKind::Prefab => AssetAction::OpenPrefab(e.path.clone()),
-                        AssetKind::Mesh => AssetAction::Import(e.path.clone()),
-                        AssetKind::Sound => AssetAction::PlaySound(abs.clone()),
-                        AssetKind::Texture | AssetKind::Data => {
-                            AssetAction::Message(format!("{}: {}", e.path, hint(e.kind)), false)
+                    // Textures and prefabs can be dragged (onto an entity / into the view).
+                    let r = match e.kind {
+                        AssetKind::Texture => {
+                            ui.dnd_drag_source(id, AssetDrag::Texture(e.path.clone()), draw)
+                                .inner
                         }
-                    });
+                        AssetKind::Prefab => ui.dnd_drag_source(id, e.path.clone(), draw).inner,
+                        _ => draw(ui),
+                    };
+                    let r = r.on_hover_text(format!(
+                        "{} ({}, {})\n{}",
+                        e.path,
+                        index.roots[e.root].0,
+                        human_size(e.size_bytes),
+                        hint(e.kind)
+                    ));
+                    if r.clicked() {
+                        self.selected = Some(e.path.clone());
+                    }
+                    if r.double_clicked() {
+                        actions.push(match e.kind {
+                            AssetKind::Scene => AssetAction::OpenScene(e.path.clone()),
+                            AssetKind::Prefab => AssetAction::OpenPrefab(e.path.clone()),
+                            AssetKind::Mesh => AssetAction::Import(e.path.clone()),
+                            AssetKind::Sound => AssetAction::PlaySound(abs.clone()),
+                            AssetKind::Texture | AssetKind::Data => {
+                                AssetAction::Message(format!("{}: {}", e.path, hint(e.kind)), false)
+                            }
+                        });
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     fn mesh_list(

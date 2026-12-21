@@ -134,7 +134,10 @@ impl EditorHooks {
                 self.ui_requests.push(UiRequest::OpenPrefab(path.clone()));
                 Ok(json!({
                     "prefab": path,
-                    "note": "the prefab opens in isolation on the next frame: execute commands                              then edit the prefab's own entities (prefab space, own undo history);                              close_prefab with save=true writes the file and updates every instance"
+                    "note": "the prefab opens in isolation on the next frame: commands then edit \
+                             the prefab's own entities (prefab space, own undo history); \
+                             close_prefab with save=true writes the file and updates every \
+                             instance"
                 }))
             }
             "close_prefab" => {

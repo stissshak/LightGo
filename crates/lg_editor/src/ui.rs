@@ -631,7 +631,7 @@ impl EditorUi {
     /// Open prefab `path` in isolation (its own world and undo history; see
     /// `Doc::open_prefab`). The camera is kept for the way back and frames the prefab.
     pub fn open_prefab(&mut self, doc: &mut Doc, path: &str) {
-        let camera = self.camera.clone();
+        let camera = self.camera;
         match doc.open_prefab(path) {
             Ok(()) => {
                 self.prefab_camera = Some(camera);
@@ -692,7 +692,7 @@ impl EditorUi {
         }
     }
 
-    /// The breadcrumb bar shown while a prefab is open: "Scene › pillar.prefab.json",
+    /// The breadcrumb bar shown while a prefab is open: "Scene > pillar.prefab.json",
     /// with Back and Save.
     fn prefab_bar(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
         let Some(path) = doc.prefab_path().map(str::to_owned) else {
@@ -702,7 +702,7 @@ impl EditorUi {
         egui::Panel::top("prefab_bar").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui
-                    .button("← Back")
+                    .button("< Back")
                     .on_hover_text("Return to the scene (asks to save unsaved changes)")
                     .clicked()
                 {
@@ -717,7 +717,7 @@ impl EditorUi {
                     self.close_prefab(doc, false);
                     return;
                 }
-                ui.label("›");
+                ui.label(">");
                 let file = path.rsplit('/').next().unwrap_or(&path).to_owned();
                 ui.label(
                     egui::RichText::new(format!("{file}{}", if doc.dirty { " *" } else { "" }))

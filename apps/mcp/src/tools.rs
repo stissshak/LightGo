@@ -217,8 +217,8 @@ const COMMAND_TOOLS: &[(&str, &str, &str, bool)] = &[
         "transform_entities",
         "Move/rotate/scale a group",
         "Move, rotate and/or scale several entities together, as one undo step, like the \
-      editor's gizmo on a multi-selection: translate [x,y,z] (meters), rotate (quaternion \
-      [x,y,z,w] or {\"yaw\",\"pitch\",\"roll\"} degrees), scale [x,y,z] factors, around pivot: \
+      editor's gizmo on a multi-selection: translate [x,y,z] (meters), rotate \
+      ({\"yaw_pitch_roll_deg\": [90, 0, 0]} or a quaternion {x, y, z, w}), scale [x,y,z] factors, around pivot: \
       \"center\" (middle of the group, default), \"first\" (the first entity), \"individual\" \
       (each around itself) or a point [x,y,z].",
         false,
