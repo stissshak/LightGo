@@ -161,7 +161,11 @@ impl Selection {
             return;
         };
         let (lo, hi) = (a.min(b), a.max(b));
-        let mut ids: Vec<u64> = order[lo..=hi].iter().copied().filter(|x| *x != id).collect();
+        let mut ids: Vec<u64> = order[lo..=hi]
+            .iter()
+            .copied()
+            .filter(|x| *x != id)
+            .collect();
         ids.push(id);
         self.ids = ids;
         self.anchor = anchor;
@@ -285,7 +289,10 @@ mod tests {
     fn modifiers_pick_the_mode() {
         let ctrl = egui::Modifiers::COMMAND;
         let shift = egui::Modifiers::SHIFT;
-        assert_eq!(ClickMode::from_modifiers(egui::Modifiers::NONE, true), ClickMode::Replace);
+        assert_eq!(
+            ClickMode::from_modifiers(egui::Modifiers::NONE, true),
+            ClickMode::Replace
+        );
         assert_eq!(ClickMode::from_modifiers(ctrl, false), ClickMode::Toggle);
         assert_eq!(ClickMode::from_modifiers(shift, true), ClickMode::Range);
         assert_eq!(ClickMode::from_modifiers(shift, false), ClickMode::Add);

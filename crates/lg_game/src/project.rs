@@ -82,6 +82,12 @@ pub struct Game {
     /// The game's code: components to register, per-frame updates, server hooks. `Arc`
     /// so the server can hold its own list (tests add plugins to one server only).
     pub plugins: Vec<Arc<dyn GamePlugin>>,
+    /// Editor-only extensions (panels, menu items, inspector widgets), stored
+    /// *type-erased*: this crate is headless and must not know the editor's
+    /// `EditorPlugin` trait (that would pull egui into the server). `lg_editor` adds them
+    /// with its `GameEditorExt::with_editor_plugin` and downcasts them back; nothing else
+    /// looks at this list.
+    pub editor_extensions: Vec<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl Game {
@@ -102,6 +108,7 @@ impl Game {
             weapons: WeaponTable::builtin(),
             movement: MoveConfig::default(),
             plugins: Vec::new(),
+            editor_extensions: Vec::new(),
         }
     }
 

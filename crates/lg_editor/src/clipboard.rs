@@ -36,7 +36,7 @@ pub fn copy_text(world: &mut World, ids: &[u64]) -> Result<String, CommandError>
 pub fn paste_command(world: &World, text: &str) -> Result<Command, String> {
     let mut scene = Scene::from_json(text.trim())
         .map_err(|e| format!("the clipboard has no LightGo entities ({e})"))?;
-    scene.resources.clear();
+    scene.resources = lg_reflect::Map::new();
     if scene.entities.is_empty() && scene.instances.is_empty() {
         return Err("the clipboard scene has no entities".into());
     }
@@ -125,13 +125,20 @@ mod tests {
         for round in 0..2 {
             let cmd = paste_command(&b, &text).unwrap();
             let r = hb.execute(&mut b, &cmd).unwrap();
-            assert_eq!(pasted_ids(&r).len(), 2, "crate + instance root, round {round}");
+            assert_eq!(
+                pasted_ids(&r).len(),
+                2,
+                "crate + instance root, round {round}"
+            );
         }
         for n in ["crate", "crate_2", "post", "post_2", "post_2/lamp"] {
             assert_eq!(lg_command::identity::find_by_name(&b, n).len(), 1, "{n}");
         }
         let lamp = lg_command::identity::find_by_name(&b, "post_2/lamp")[0];
-        let color = b.get::<lg_engine::MaterialOverride>(lamp).unwrap().base_color;
+        let color = b
+            .get::<lg_engine::MaterialOverride>(lamp)
+            .unwrap()
+            .base_color;
         assert_eq!(color.y, 1.0);
         assert_eq!(color.x, 0.0, "the override was pasted");
         let c = lg_command::identity::find_by_name(&b, "crate_2")[0];
@@ -148,8 +155,16 @@ mod tests {
     #[test]
     fn junk_on_the_clipboard_is_explained() {
         let w = world();
-        assert!(paste_command(&w, "hello").unwrap_err().contains("no LightGo"));
+        assert!(
+            paste_command(&w, "hello")
+                .unwrap_err()
+                .contains("no LightGo")
+        );
         let empty = Scene::new(Vec::new()).to_json();
-        assert!(paste_command(&w, &empty).unwrap_err().contains("no entities"));
+        assert!(
+            paste_command(&w, &empty)
+                .unwrap_err()
+                .contains("no entities")
+        );
     }
 }

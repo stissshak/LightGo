@@ -56,6 +56,7 @@
 //!   `LIGHTGO_MCP_ALLOW`: which folders File > Open/Save may use (same as lightgo-mcp).
 
 mod camera;
+mod clipboard;
 mod console;
 mod doc;
 mod gizmo;
@@ -66,7 +67,9 @@ mod perf_panel;
 mod picking;
 mod play;
 mod play_audio;
+mod plugin;
 mod remote;
+mod selection;
 mod settings;
 mod ui;
 mod volumes;
@@ -90,6 +93,8 @@ use lg_platform::{
 };
 use lg_remote::{RemoteConfig, RemoteEndpoint, RemoteError};
 use lg_render::{FrameParams, LevelInstance, Renderer, RendererOptions, Viewport};
+
+pub use crate::plugin::{EditorPlugin, GameEditorExt, PluginCx};
 
 use crate::camera::{FlyInput, ViewCamera};
 use crate::doc::Doc;
@@ -389,7 +394,8 @@ impl Editor {
         hooks.scene = doc.scene_path.clone();
         hooks.source = doc.source.clone();
         hooks.dirty = doc.dirty;
-        hooks.selected = self.ui.selected.and_then(|id| {
+        hooks.selection = self.ui.selection.ids().to_vec();
+        hooks.selected = self.ui.active().and_then(|id| {
             lg_command::identity::find_by_id(doc.world(), id)
                 .and_then(|e| lg_command::identity::name_of(doc.world(), e))
                 .or_else(|| Some(id.to_string()))
@@ -430,10 +436,12 @@ impl Editor {
     fn handle_events(&mut self, events: &[ChangeEvent]) {
         for event in events {
             if let ChangeEvent::EntityDespawned { id } = event
-                && self.ui.selected == Some(*id)
+                && self.ui.selection.contains(*id)
             {
                 // Undo may bring it back: then the user can click it again.
-                self.ui.select(None);
+                let mut s = self.ui.selection.clone();
+                s.remove(*id);
+                self.ui.set_selection(s);
             }
         }
     }
@@ -911,11 +919,11 @@ impl Editor {
                         Ok(Some(n)) => {
                             // Ids are kept: the selection still points at the same entity
                             // if the file kept it (else it is cleared).
-                            if let Some(id) = self.ui.selected
-                                && lg_command::identity::find_by_id(doc.world(), id).is_none()
-                            {
-                                self.ui.select(None);
-                            }
+                            let mut s = self.ui.selection.clone();
+                            s.retain(|id| {
+                                lg_command::identity::find_by_id(doc.world(), id).is_some()
+                            });
+                            self.ui.set_selection(s);
                             self.ui.message(
                                 format!("Reloaded {} ({n} entities, Ctrl+Z undoes)", change.path),
                                 false,

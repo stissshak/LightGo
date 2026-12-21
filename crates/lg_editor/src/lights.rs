@@ -113,10 +113,10 @@ pub fn pick_icon(icons: &[Icon], pointer: Vec2, radius: f32) -> Option<u64> {
 
 /// Draw the icons: a disc in the light's color with a white or orange (selected) ring,
 /// plus a kind marker (sun rays, a cone tick, nothing for a bulb).
-pub fn draw_icons(painter: &egui::Painter, icons: &[Icon], selected: Option<u64>, accent: Color32) {
+pub fn draw_icons(painter: &egui::Painter, icons: &[Icon], selected: &[u64], accent: Color32) {
     for icon in icons {
         let c = egui::pos2(icon.screen.x, icon.screen.y);
-        let ring = if Some(icon.id) == selected {
+        let ring = if selected.contains(&icon.id) {
             accent
         } else {
             Color32::from_white_alpha(220)

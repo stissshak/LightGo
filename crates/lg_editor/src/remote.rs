@@ -42,6 +42,8 @@ pub struct EditorHooks {
     pub paused: bool,
     pub tick: Option<u32>,
     pub selected: Option<String>,
+    /// Every selected entity id (the active one last).
+    pub selection: Vec<u64>,
     pub scene: Option<String>,
     pub source: String,
     pub dirty: bool,
@@ -71,6 +73,7 @@ impl RemoteHost for EditorHooks {
             m.insert("tick".into(), json!(t));
         }
         m.insert("selected".into(), json!(self.selected));
+        m.insert("selection".into(), json!(self.selection));
         m.insert("scene_file".into(), json!(self.scene));
         m.insert("loaded_from".into(), json!(self.source));
         m.insert("unsaved_changes".into(), json!(self.dirty));

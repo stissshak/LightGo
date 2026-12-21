@@ -11,9 +11,11 @@
 use std::collections::HashSet;
 
 use lg_command::{Command, EntityId, EntityRef, Name};
-use lg_ecs::{Entity, World};
+use lg_ecs::World;
 use lg_math::{Transform, Vec3};
-use lg_reflect::{Map, Reflect, ReflectWorldExt, Value};
+use lg_reflect::{Map, Reflect, Value};
+
+use crate::selection::{ClickMode, Selection};
 
 /// One row of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,21 +65,11 @@ pub fn rows(world: &World, search: &str) -> Vec<Row> {
     rows
 }
 
-/// `base` if free, else `base_2`, `base_3`, ... (an existing `_N` suffix is replaced, so
-/// duplicating `crate_2` gives `crate_3`, not `crate_2_2`).
+/// `base` if free, else `base_2`, `base_3`, ... (see `lg_command::multi::unique_name`;
+/// the command layer owns it because `duplicate` names copies the same way).
 #[must_use]
 pub fn unique_name(base: &str, taken: &HashSet<String>) -> String {
-    if !taken.contains(base) {
-        return base.to_owned();
-    }
-    let stem = match base.rsplit_once('_') {
-        Some((stem, n)) if !stem.is_empty() && n.parse::<u32>().is_ok() => stem,
-        _ => base,
-    };
-    (2..)
-        .map(|n| format!("{stem}_{n}"))
-        .find(|candidate| !taken.contains(candidate))
-        .expect("an unused name exists")
+    lg_command::multi::unique_name(base, taken)
 }
 
 /// All names in use.
@@ -86,53 +78,78 @@ pub fn taken_names(world: &World) -> HashSet<String> {
     lg_command::identity::all_names(world).into_iter().collect()
 }
 
-/// A `spawn` that copies entity `e` (every reflected component), with a unique name and
-/// moved 1 m along +X so the copy is visible next to the original (and clickable).
+/// Ctrl+D: a `duplicate` of `ids` moved 1 m along +X, so the copies are visible next
+/// to the originals (and clickable). Prefab instances keep their overrides (the
+/// command layer copies the instance record, see `lg_command::multi`).
 #[must_use]
-pub fn duplicate_command(world: &World, e: Entity) -> Option<Command> {
-    // An instance root duplicates as a new instance of the same prefab, 1 m along +X
-    // (its overrides are not copied: Apply them to the prefab first to share them).
-    if let (Some(inst), Some(t)) = (
-        world.get::<lg_command::PrefabInstance>(e),
-        world.get::<Transform>(e),
-    ) {
-        let moved = Transform {
-            translation: t.translation + Vec3::X,
-            ..*t
-        };
-        return Some(Command::InstantiatePrefab {
-            prefab: inst.prefab.clone(),
-            name: None,
-            id: None,
-            transform: Some(moved.to_value()),
+pub fn duplicate_command(ids: &[u64]) -> Command {
+    Command::Duplicate {
+        entities: ids.iter().map(|id| EntityRef::Id(*id)).collect(),
+        offset: Some(Vec3::X.to_value()),
+    }
+}
+
+/// Rename `ids` to `base`, `base_2`, `base_3`, ... in one batch (one undo step). Names
+/// are picked against every name in the world *except* the renamed entities' own, so
+/// renaming `crate`, `crate_2` to `crate` gives them back their names. To avoid two
+/// entities briefly wanting the same name inside the batch, the entities first lose
+/// their names, then get the new ones. (Instance roots rename their members along:
+/// `pillar_1/cap` follows `pillar_1`; members of a renamed root are left to it.)
+#[must_use]
+pub fn group_rename_command(world: &World, ids: &[u64], base: &str) -> Option<Command> {
+    let base = base.trim();
+    if base.is_empty() || ids.is_empty() {
+        return None;
+    }
+    let own: HashSet<String> = ids
+        .iter()
+        .filter_map(|id| lg_command::identity::find_by_id(world, *id))
+        .filter_map(|e| lg_command::identity::name_of(world, e))
+        .collect();
+    let mut taken: HashSet<String> = taken_names(world)
+        .into_iter()
+        .filter(|n| !own.contains(n))
+        .collect();
+    let mut commands = Vec::new();
+    let mut second = Vec::new();
+    for id in ids {
+        let name = unique_name(base, &taken);
+        taken.insert(name.clone());
+        let entity = EntityRef::Id(*id);
+        // Plain entities: clear first (frees the name for a sibling). Instance roots keep
+        // their old name until the rename, so their members are renamed with them.
+        let is_root = lg_command::identity::find_by_id(world, *id)
+            .is_some_and(|e| world.contains::<lg_command::PrefabInstance>(e));
+        if !is_root {
+            commands.push(Command::Rename {
+                entity: entity.clone(),
+                name: None,
+            });
+        }
+        second.push(Command::Rename {
+            entity,
+            name: Some(name),
         });
     }
-    let registry = world.registry()?;
-    let mut components: Map = registry.components_of(world, e)?.into_iter().collect();
-    // A member of an instance duplicates as a plain entity.
-    for b in lg_command::prefab::BOOKKEEPING {
-        components.remove(b);
-    }
-    if let Some(t) = world.get::<Transform>(e) {
-        let moved = Transform {
-            translation: t.translation + Vec3::X,
-            ..*t
-        };
-        components.insert("Transform", moved.to_value());
-    }
-    let name =
-        lg_command::identity::name_of(world, e).map(|n| unique_name(&n, &taken_names(world)));
-    Some(Command::Spawn {
-        name,
-        id: None,
-        components,
-    })
+    commands.extend(second);
+    Some(Command::Batch { commands })
 }
 
 /// What the user did in the panel.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HierarchyAction {
-    Select(Option<u64>),
+    /// A row was clicked with these modifiers (see `selection.rs`).
+    Click {
+        id: u64,
+        mode: ClickMode,
+    },
+    /// Click on empty space: nothing selected.
+    ClearSelection,
+    /// Context menu on the selection.
+    DuplicateSelection,
+    DeleteSelection,
+    /// Rename several entities at once (opens the group-rename dialog).
+    RenameSelection,
     /// Run this command (rename, delete, duplicate). `select_result`: select the spawned
     /// entity afterwards (duplicate).
     Command {
@@ -151,12 +168,15 @@ pub struct HierarchyState {
     renaming: Option<(u64, String)>,
     /// Scroll the selected row into view next frame (selection changed elsewhere).
     pub scroll_to_selected: bool,
+    /// The ids of the rows shown last frame, top to bottom: Shift+click ranges follow
+    /// this order (what the user sees, search filter included).
+    pub order: Vec<u64>,
 }
 
 pub fn hierarchy_ui(
     ui: &mut egui::Ui,
     world: &World,
-    selected: Option<u64>,
+    selection: &Selection,
     state: &mut HierarchyState,
 ) -> Vec<HierarchyAction> {
     let mut actions = Vec::new();
@@ -168,10 +188,16 @@ pub fn hierarchy_ui(
         }
     });
     let rows = rows(world, &state.search);
+    state.order = rows.iter().map(|r| r.id).collect();
+    let n_sel = selection.len();
     ui.label(
-        egui::RichText::new(format!("{} entit(y/ies)", rows.len()))
-            .weak()
-            .small(),
+        egui::RichText::new(if n_sel > 1 {
+            format!("{} entit(y/ies), {n_sel} selected", rows.len())
+        } else {
+            format!("{} entit(y/ies)", rows.len())
+        })
+        .weak()
+        .small(),
     );
     ui.separator();
     let scroll_to = std::mem::take(&mut state.scroll_to_selected);
@@ -203,41 +229,56 @@ pub fn hierarchy_ui(
                     }
                     continue;
                 }
-                let is_selected = selected == Some(row.id);
-                let r = ui.selectable_label(is_selected, row.label());
-                if is_selected && scroll_to {
+                let is_selected = selection.contains(row.id);
+                let is_active = selection.active() == Some(row.id);
+                let text = if is_active && n_sel > 1 {
+                    // The active entity (gizmo orientation, pivot "Active"): bold.
+                    egui::RichText::new(row.label()).strong()
+                } else {
+                    egui::RichText::new(row.label())
+                };
+                let r = ui.selectable_label(is_selected, text);
+                if is_active && scroll_to {
                     r.scroll_to_me(Some(egui::Align::Center));
                 }
                 if r.clicked() {
-                    actions.push(HierarchyAction::Select(Some(row.id)));
+                    let mode = ClickMode::from_modifiers(ui.input(|i| i.modifiers), true);
+                    actions.push(HierarchyAction::Click { id: row.id, mode });
                 }
                 if r.double_clicked() {
                     actions.push(HierarchyAction::Focus(row.id));
                 }
                 r.context_menu(|ui| {
-                    actions.push(HierarchyAction::Select(Some(row.id)));
-                    if ui.button("Rename").clicked() {
-                        state.renaming = Some((row.id, row.name.clone().unwrap_or_default()));
-                        ui.close();
+                    // Right-click outside the selection selects that row first; inside
+                    // it, the menu acts on the whole selection.
+                    if !is_selected {
+                        actions.push(HierarchyAction::Click {
+                            id: row.id,
+                            mode: ClickMode::Replace,
+                        });
                     }
-                    if ui.button("Duplicate    Ctrl+D").clicked() {
-                        if let Some(e) = lg_command::identity::find_by_id(world, row.id)
-                            && let Some(command) = duplicate_command(world, e)
-                        {
-                            actions.push(HierarchyAction::Command {
-                                command,
-                                select_result: true,
-                            });
+                    let many = is_selected && n_sel > 1;
+                    if ui
+                        .button(if many {
+                            "Rename selection…"
+                        } else {
+                            "Rename"
+                        })
+                        .clicked()
+                    {
+                        if many {
+                            actions.push(HierarchyAction::RenameSelection);
+                        } else {
+                            state.renaming = Some((row.id, row.name.clone().unwrap_or_default()));
                         }
                         ui.close();
                     }
+                    if ui.button("Duplicate    Ctrl+D").clicked() {
+                        actions.push(HierarchyAction::DuplicateSelection);
+                        ui.close();
+                    }
                     if ui.button("Delete    Del").clicked() {
-                        actions.push(HierarchyAction::Command {
-                            command: Command::Despawn {
-                                entity: EntityRef::Id(row.id),
-                            },
-                            select_result: false,
-                        });
+                        actions.push(HierarchyAction::DeleteSelection);
                         ui.close();
                     }
                     if ui.button("Focus    F").clicked() {
@@ -252,17 +293,22 @@ pub fn hierarchy_ui(
                 egui::Sense::click(),
             );
             if rest.clicked() {
-                actions.push(HierarchyAction::Select(None));
+                actions.push(HierarchyAction::ClearSelection);
             }
         });
-    // F2 renames the selection (when no text field has the keyboard).
-    if let Some(id) = selected
+    // F2 renames the selection (when no text field has the keyboard): inline for one
+    // entity, the group-rename dialog for several.
+    if let Some(id) = selection.active()
         && !ui.ctx().egui_wants_keyboard_input()
         && ui.input(|i| i.key_pressed(egui::Key::F2))
     {
-        let name = lg_command::identity::find_by_id(world, id)
-            .and_then(|e| lg_command::identity::name_of(world, e));
-        state.renaming = Some((id, name.unwrap_or_default()));
+        if selection.len() > 1 {
+            actions.push(HierarchyAction::RenameSelection);
+        } else {
+            let name = lg_command::identity::find_by_id(world, id)
+                .and_then(|e| lg_command::identity::name_of(world, e));
+            state.renaming = Some((id, name.unwrap_or_default()));
+        }
     }
     actions
 }
@@ -342,10 +388,30 @@ mod tests {
     }
 
     #[test]
+    fn group_rename_gives_unique_names_in_one_step() {
+        let mut w = world();
+        let mut h = History::new();
+        let ids: Vec<u64> = rows(&w, "").iter().map(|r| r.id).collect();
+        let cmd = group_rename_command(&w, &ids, "box").unwrap();
+        h.execute(&mut w, &cmd).unwrap();
+        let mut names: Vec<String> = rows(&w, "").iter().map(Row::label).collect();
+        names.sort();
+        assert_eq!(names, ["box", "box_2", "box_3"]);
+        // Renaming to a name they already hold is fine (own names are free).
+        let cmd = group_rename_command(&w, &ids, "box").unwrap();
+        h.execute(&mut w, &cmd).unwrap();
+        h.undo(&mut w).unwrap();
+        h.undo(&mut w).unwrap();
+        assert_eq!(rows(&w, "crate_b").len(), 1, "one undo per group rename");
+        assert!(group_rename_command(&w, &ids, "  ").is_none());
+    }
+
+    #[test]
     fn duplicate_copies_components_with_a_new_name_and_offset() {
         let mut w = world();
         let e = lg_command::identity::find_by_name(&w, "crate_b")[0];
-        let cmd = duplicate_command(&w, e).unwrap();
+        let id = lg_command::identity::id_of(&w, e).unwrap();
+        let cmd = duplicate_command(&[id]);
         History::new().execute(&mut w, &cmd).unwrap();
         let copy = lg_command::identity::find_by_name(&w, "crate_b_2")[0];
         assert_eq!(

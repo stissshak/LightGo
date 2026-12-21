@@ -39,6 +39,7 @@ use crate::hierarchy::{self, HierarchyAction, HierarchyState};
 use crate::inspector::{self, InspectorAction, InspectorState};
 use crate::lights;
 use crate::picking;
+use crate::selection::Selection;
 use crate::settings::{self, EditorSettings};
 use crate::volumes;
 
@@ -62,6 +63,10 @@ pub enum Dialog {
     /// Edit > "Create prefab from selection": where to write the file.
     CreatePrefab {
         path: String,
+    },
+    /// Edit > "Rename selection": a base name for every selected entity.
+    GroupRename {
+        base: String,
     },
     Help,
 }
@@ -117,7 +122,8 @@ pub struct UiRequests {
 }
 
 pub struct EditorUi {
-    pub selected: Option<u64>,
+    /// The selected entities (ordered, the last active), see `selection.rs`.
+    pub selection: Selection,
     pub camera: FlyCamera,
     pub hierarchy: HierarchyState,
     pub inspector: InspectorState,
@@ -156,12 +162,18 @@ pub struct EditorUi {
     prefab_files: Option<Vec<String>>,
     /// Prefab selected in the Prefabs tab.
     prefab: Option<String>,
+    /// The last copied scene JSON (Edit > Paste without the OS clipboard).
+    clipboard: Option<String>,
+    /// A box selection in progress: where the drag started (screen points).
+    box_select: Option<Pos2>,
+    /// The game's editor plugins (`plugin.rs`).
+    pub plugins: Vec<std::sync::Arc<crate::plugin::PluginSlot>>,
 }
 
 impl Default for EditorUi {
     fn default() -> Self {
         Self {
-            selected: None,
+            selection: Selection::default(),
             camera: FlyCamera::default(),
             hierarchy: HierarchyState::default(),
             inspector: InspectorState::default(),
@@ -186,6 +198,9 @@ impl Default for EditorUi {
             import_candidates: Vec::new(),
             prefab_files: None,
             prefab: None,
+            clipboard: None,
+            box_select: None,
+            plugins: Vec::new(),
         }
     }
 }
@@ -206,14 +221,41 @@ impl EditorUi {
         self.message = Some((text, error, Instant::now()));
     }
 
-    /// Select an entity (or nothing); resets per-entity inspector state.
+    /// Select exactly one entity (or nothing).
     pub fn select(&mut self, id: Option<u64>) {
-        if id != self.selected {
+        let mut s = Selection::default();
+        s.set_only(id);
+        self.set_selection(s);
+    }
+
+    /// Select exactly these entities (the last one active).
+    pub fn select_many(&mut self, ids: impl IntoIterator<Item = u64>) {
+        let mut s = Selection::default();
+        s.set(ids);
+        self.set_selection(s);
+    }
+
+    /// Replace the selection; resets per-entity inspector state if it changed.
+    pub fn set_selection(&mut self, s: Selection) {
+        if s.ids() != self.selection.ids() {
             self.inspector.clear();
             self.gizmo.drag = None;
             self.hierarchy.scroll_to_selected = true;
         }
-        self.selected = id;
+        self.selection = s;
+    }
+
+    /// The active entity (the one selected last), if any.
+    #[must_use]
+    pub fn active(&self) -> Option<u64> {
+        self.selection.active()
+    }
+
+    /// The selection reduced to what group operations act on (instance members whose
+    /// root is selected are carried by it), active entity first.
+    #[must_use]
+    pub fn top_level(&self, doc: &Doc) -> Vec<u64> {
+        lg_command::multi::top_level(doc.world(), &self.selection.active_first())
     }
 
     /// Did the camera jump since the last call (focus, reset camera)?
@@ -223,22 +265,40 @@ impl EditorUi {
 
     /// Point the fly camera at entity `id`.
     pub fn focus(&mut self, doc: &Doc, id: u64) {
-        self.camera_cut = true;
+        self.focus_many(doc, &[id]);
+    }
+
+    /// Point the fly camera at the box around all of `ids` (F with a multi-selection).
+    pub fn focus_many(&mut self, doc: &Doc, ids: &[u64]) {
         let world = doc.world();
-        let Some(e) = lg_command::identity::find_by_id(world, id) else {
-            return;
+        let mut bounds: Option<(Vec3, Vec3)> = None;
+        let mut grow = |lo: Vec3, hi: Vec3| {
+            bounds = Some(match bounds {
+                Some((a, b)) => (a.min(lo), b.max(hi)),
+                None => (lo, hi),
+            });
         };
-        match picking::entity_box(world, e, &doc.mesh_bounds) {
-            Some(b) => self
-                .camera
-                .focus((b.min + b.max) * 0.5, (b.max - b.min).length() * 0.5),
-            None => {
-                if let Some(t) = world.get::<Transform>(e) {
-                    // A light: frame its reach (half of it: the bright part).
-                    let radius = lights::focus_radius(world, e).unwrap_or(1.0);
-                    self.camera.focus(t.translation, radius);
+        for id in ids {
+            let Some(e) = lg_command::identity::find_by_id(world, *id) else {
+                continue;
+            };
+            match picking::entity_box(world, e, &doc.mesh_bounds) {
+                Some(b) => grow(b.min, b.max),
+                None => {
+                    if let Some(t) = world.get::<Transform>(e) {
+                        // A light: frame its reach (half of it: the bright part).
+                        let r = lights::focus_radius(world, e).unwrap_or(1.0);
+                        grow(
+                            t.translation - Vec3::splat(r),
+                            t.translation + Vec3::splat(r),
+                        );
+                    }
                 }
             }
+        }
+        if let Some((lo, hi)) = bounds {
+            self.camera_cut = true;
+            self.camera.focus((lo + hi) * 0.5, (hi - lo).length() * 0.5);
         }
     }
 
@@ -297,7 +357,7 @@ impl EditorUi {
                     let actions = hierarchy::hierarchy_ui(
                         ui,
                         doc.world(),
-                        self.selected,
+                        &self.selection,
                         &mut self.hierarchy,
                     );
                     self.apply_hierarchy(doc, actions);
@@ -362,11 +422,28 @@ impl EditorUi {
         if key(Key::Delete) {
             self.delete_selected(doc);
         }
-        if key(Key::F)
-            && !self.flying
-            && let Some(id) = self.selected
-        {
-            self.focus(doc, id);
+        if key(Key::F) && !self.flying && !self.selection.is_empty() {
+            let ids = self.selection.ids().to_vec();
+            self.focus_many(doc, &ids);
+        }
+        if pressed(ctrl(Key::A)) {
+            let all: Vec<u64> = doc
+                .world()
+                .query_ref::<&lg_command::EntityId>()
+                .map(|id| id.0)
+                .collect();
+            self.select_many(all);
+        }
+        // Copy / cut / paste arrive as egui events (egui-winit turns Ctrl+C/X/V into
+        // them and reads the OS clipboard for paste).
+        let events = ctx.input(|i| i.events.clone());
+        for e in events {
+            match e {
+                egui::Event::Copy => self.copy_selection(ctx, doc, false),
+                egui::Event::Cut => self.copy_selection(ctx, doc, true),
+                egui::Event::Paste(text) => self.paste(doc, Some(&text)),
+                _ => {}
+            }
         }
     }
 
@@ -384,26 +461,95 @@ impl EditorUi {
         }
     }
 
-    fn duplicate_selected(&mut self, doc: &mut Doc) {
-        let Some(id) = self.selected else { return };
-        let world = doc.world();
-        let cmd = lg_command::identity::find_by_id(world, id)
-            .and_then(|e| hierarchy::duplicate_command(world, e));
-        if let Some(cmd) = cmd
-            && let Some(new) = self.run(doc, &cmd)
-        {
-            self.select(Some(new));
+    /// Ctrl+D: copy the selection 1 m along +X (one undo step; instances keep their
+    /// overrides), and select the copies.
+    pub fn duplicate_selected(&mut self, doc: &mut Doc) {
+        let ids = self.top_level(doc);
+        if ids.is_empty() {
+            return;
+        }
+        let cmd = hierarchy::duplicate_command(&ids);
+        match doc.execute(&cmd) {
+            Ok(lg_command::Response::Duplicated { ids: copies }) => {
+                // Active entity first in `ids`: make its copy the active one again.
+                let mut order = copies;
+                if !order.is_empty() {
+                    let first = order.remove(0);
+                    order.push(first);
+                }
+                self.select_many(order);
+            }
+            Ok(_) => {}
+            Err(e) => self.message(format!("duplicate: {e}"), true),
         }
     }
 
-    fn delete_selected(&mut self, doc: &mut Doc) {
-        if let Some(id) = self.selected {
-            self.run(
-                doc,
-                &Command::Despawn {
-                    entity: EntityRef::Id(id),
-                },
-            );
+    /// Del: despawn the selection (one undo step).
+    pub fn delete_selected(&mut self, doc: &mut Doc) {
+        let ids = self.top_level(doc);
+        if ids.is_empty() {
+            return;
+        }
+        let commands = ids
+            .iter()
+            .map(|id| Command::Despawn {
+                entity: EntityRef::Id(*id),
+            })
+            .collect();
+        match doc.execute(&Command::Batch { commands }) {
+            Ok(_) => self.select(None),
+            Err(e) => self.message(format!("delete: {e}"), true),
+        }
+    }
+
+    /// Ctrl+C / Ctrl+X: the selection as scene JSON on the clipboard (`clipboard.rs`).
+    fn copy_selection(&mut self, ctx: &egui::Context, doc: &mut Doc, cut: bool) {
+        let ids = self.top_level(doc);
+        if ids.is_empty() {
+            return;
+        }
+        let (world, _, _) = doc.split();
+        match crate::clipboard::copy_text(world, &ids) {
+            Ok(text) => {
+                ctx.copy_text(text.clone());
+                self.clipboard = Some(text);
+                self.message(
+                    format!(
+                        "{} {} entit(y/ies) (scene JSON on the clipboard)",
+                        if cut { "Cut" } else { "Copied" },
+                        ids.len()
+                    ),
+                    false,
+                );
+                if cut {
+                    self.delete_selected(doc);
+                }
+            }
+            Err(e) => self.message(format!("copy: {e}"), true),
+        }
+    }
+
+    /// Ctrl+V: import clipboard scene JSON (`text`, or the last copy of this editor) as
+    /// new entities with free names, one undo step; select them.
+    pub fn paste(&mut self, doc: &mut Doc, text: Option<&str>) {
+        let Some(text) = text.map(str::to_owned).or_else(|| self.clipboard.clone()) else {
+            self.message("Nothing to paste (copy entities with Ctrl+C first)", true);
+            return;
+        };
+        let cmd = match crate::clipboard::paste_command(doc.world(), &text) {
+            Ok(c) => c,
+            Err(e) => {
+                self.message(e, true);
+                return;
+            }
+        };
+        match doc.execute(&cmd) {
+            Ok(r) => {
+                let ids = crate::clipboard::pasted_ids(&r);
+                self.message(format!("Pasted {} entit(y/ies)", ids.len()), false);
+                self.select_many(ids);
+            }
+            Err(e) => self.message(format!("paste: {e}"), true),
         }
     }
 
@@ -493,7 +639,7 @@ impl EditorUi {
                         ui.close();
                     }
                     ui.separator();
-                    let has_sel = self.selected.is_some();
+                    let has_sel = !self.selection.is_empty();
                     if ui
                         .add_enabled(
                             has_sel,
@@ -511,26 +657,69 @@ impl EditorUi {
                         self.delete_selected(doc);
                         ui.close();
                     }
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Copy").shortcut_text("Ctrl+C"))
+                        .clicked()
+                    {
+                        self.copy_selection(ui.ctx(), doc, false);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.clipboard.is_some(),
+                            egui::Button::new("Paste").shortcut_text("Ctrl+V"),
+                        )
+                        .clicked()
+                    {
+                        self.paste(doc, None);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.selection.len() > 1,
+                            egui::Button::new("Rename selection…").shortcut_text("F2"),
+                        )
+                        .clicked()
+                    {
+                        self.dialog = Some(Dialog::GroupRename {
+                            base: String::new(),
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Select all").on_hover_text("Ctrl+A").clicked() {
+                        let all: Vec<u64> = doc
+                            .world()
+                            .query_ref::<&lg_command::EntityId>()
+                            .map(|id| id.0)
+                            .collect();
+                        self.select_many(all);
+                        ui.close();
+                    }
                     ui.separator();
-                    let plain = self.selected.is_some_and(|id| {
-                        lg_command::identity::find_by_id(doc.world(), id).is_some_and(|e| {
-                            doc.world().get::<lg_command::PrefabMember>(e).is_none()
-                        })
-                    });
+                    // Plain entities and whole instances can go into a prefab; a lone
+                    // member of an instance cannot (unpack it, or select its root).
+                    let top = self.top_level(doc);
+                    let plain = !top.is_empty()
+                        && top.iter().all(|id| {
+                            lg_command::identity::find_by_id(doc.world(), *id).is_some_and(|e| {
+                                doc.world().get::<lg_command::PrefabMember>(e).is_none()
+                                    || doc.world().get::<lg_command::PrefabInstance>(e).is_some()
+                            })
+                        });
                     if ui
                         .add_enabled(
                             plain && !doc.is_playing(),
                             egui::Button::new("Create prefab from selection…"),
                         )
                         .on_hover_text(
-                            "Save the selected entity as a prefab file and replace it by an \
-                             instance of it (undoable). Several entities: MCP \
-                             create_prefab_from_entities.",
+                            "Save the selected entities as a prefab file (the active one is \
+                             the root; selected instances become nested prefabs) and replace \
+                             them by one instance of it (undoable).",
                         )
                         .clicked()
                     {
                         let stem = self
-                            .selected
+                            .active()
                             .and_then(|id| lg_command::identity::find_by_id(doc.world(), id))
                             .and_then(|e| lg_command::identity::name_of(doc.world(), e))
                             .unwrap_or_else(|| "new".to_owned());
@@ -591,14 +780,13 @@ impl EditorUi {
                     ui.separator();
                     if ui
                         .add_enabled(
-                            self.selected.is_some(),
+                            !self.selection.is_empty(),
                             egui::Button::new("Focus selection").shortcut_text("F"),
                         )
                         .clicked()
                     {
-                        if let Some(id) = self.selected {
-                            self.focus(doc, id);
-                        }
+                        let ids = self.selection.ids().to_vec();
+                        self.focus_many(doc, &ids);
                         ui.close();
                     }
                     if ui.button("Reset camera").clicked() {
@@ -687,15 +875,20 @@ impl EditorUi {
             ui.horizontal(|ui| {
                 ui.label(format!("{} entities", doc.world().len()));
                 ui.separator();
-                let sel = self
-                    .selected
-                    .and_then(|id| {
-                        let w = doc.world();
-                        lg_command::identity::find_by_id(w, id).map(|e| {
-                            lg_command::identity::name_of(w, e).unwrap_or_else(|| format!("#{id}"))
+                let sel = match self.selection.len() {
+                    0 => "nothing selected".to_owned(),
+                    1 => self
+                        .active()
+                        .and_then(|id| {
+                            let w = doc.world();
+                            lg_command::identity::find_by_id(w, id).map(|e| {
+                                lg_command::identity::name_of(w, e)
+                                    .unwrap_or_else(|| format!("#{id}"))
+                            })
                         })
-                    })
-                    .unwrap_or_else(|| "nothing selected".into());
+                        .unwrap_or_else(|| "nothing selected".into()),
+                    n => format!("{n} entities"),
+                };
                 ui.label(format!("Selected: {sel}"));
                 ui.separator();
                 ui.label(format!("{:.0} FPS", info.fps));
@@ -839,20 +1032,25 @@ impl EditorUi {
     /// Edit > Create prefab from selection: write the selected (plain) entity as a prefab
     /// file and replace it by an instance of it, as one undo step.
     fn create_prefab(&mut self, doc: &mut Doc, path: &str) -> bool {
-        let Some(id) = self.selected else {
+        // The active entity first: it becomes the prefab's root.
+        let ids = self.top_level(doc);
+        if ids.is_empty() {
             return false;
-        };
+        }
         let cmd = Command::CreatePrefabFromEntities {
-            entities: vec![EntityRef::Id(id)],
+            entities: ids.iter().map(|id| EntityRef::Id(*id)).collect(),
             path: path.trim().to_owned(),
             name: None,
         };
         match doc.execute(&cmd) {
-            Ok(_) => {
+            Ok(r) => {
                 self.message(
                     format!("Created {path}: the selection is now an instance"),
                     false,
                 );
+                if let lg_command::Response::Instantiated { id, .. } = r {
+                    self.select(Some(id));
+                }
                 self.prefab_files = None;
                 true
             }
@@ -1053,7 +1251,21 @@ impl EditorUi {
     fn apply_hierarchy(&mut self, doc: &mut Doc, actions: Vec<HierarchyAction>) {
         for a in actions {
             match a {
-                HierarchyAction::Select(id) => self.select(id),
+                HierarchyAction::Click { id, mode } => {
+                    let mut s = self.selection.clone();
+                    s.click(Some(id), mode, &self.hierarchy.order);
+                    self.set_selection(s);
+                    // A click in the list must not jump the list.
+                    self.hierarchy.scroll_to_selected = false;
+                }
+                HierarchyAction::ClearSelection => self.select(None),
+                HierarchyAction::DuplicateSelection => self.duplicate_selected(doc),
+                HierarchyAction::DeleteSelection => self.delete_selected(doc),
+                HierarchyAction::RenameSelection => {
+                    self.dialog = Some(Dialog::GroupRename {
+                        base: String::new(),
+                    });
+                }
                 HierarchyAction::Focus(id) => {
                     self.select(Some(id));
                     self.focus(doc, id);
@@ -1072,7 +1284,11 @@ impl EditorUi {
     }
 
     fn inspector_panel(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
-        let Some(id) = self.selected else {
+        if self.selection.len() > 1 {
+            self.multi_inspector_panel(ui, doc);
+            return;
+        }
+        let Some(id) = self.active() else {
             ui.label(
                 egui::RichText::new("Select an entity (click it in the view or the hierarchy).")
                     .weak(),
@@ -1120,6 +1336,50 @@ impl EditorUi {
                         }
                     })
                 }
+                _ => doc.execute(&cmd),
+            };
+            if let Err(e) = result {
+                self.message(format!("{}: {e}", cmd.op()), true);
+            }
+        }
+    }
+
+    /// The inspector for a multi-selection: shared components, mixed values as "—";
+    /// each edit is one `batch` over every selected entity (merged per drag).
+    fn multi_inspector_panel(&mut self, ui: &mut egui::Ui, doc: &mut Doc) {
+        let world = doc.world();
+        let ids: Vec<(u64, lg_ecs::Entity)> = self
+            .selection
+            .ids()
+            .iter()
+            .filter_map(|id| lg_command::identity::find_by_id(world, *id).map(|e| (*id, e)))
+            .collect();
+        let meshes = doc.library.names().to_vec();
+        let actions =
+            inspector::multi_inspector_ui(ui, doc.world(), &ids, &mut self.inspector, &meshes);
+        for action in actions {
+            let targets: Vec<u64> = match &action {
+                // Adding only where it is missing (the others already have it).
+                InspectorAction::AddComponent { component } => ids
+                    .iter()
+                    .filter(|(_, e)| {
+                        doc.world()
+                            .registry()
+                            .and_then(|r| r.get(component))
+                            .is_some_and(|r| !r.contains(doc.world(), *e))
+                    })
+                    .map(|(id, _)| *id)
+                    .collect(),
+                _ => ids.iter().map(|(id, _)| *id).collect(),
+            };
+            let cmd = Command::Batch {
+                commands: targets
+                    .iter()
+                    .map(|id| inspector::action_command(*id, &action))
+                    .collect(),
+            };
+            let result = match &action {
+                InspectorAction::SetField { .. } => doc.execute_merge(&cmd),
                 _ => doc.execute(&cmd),
             };
             if let Err(e) = result {
@@ -1256,29 +1516,31 @@ impl EditorUi {
             }
         }
 
-        // Selection: outline box and gizmo.
-        let selected = self
-            .selected
-            .and_then(|id| lg_command::identity::find_by_id(world, id).map(|e| (id, e)));
-        if let Some((_, e)) = selected
-            && let Some(b) = picking::entity_box(world, e, &doc.mesh_bounds)
-        {
-            draw_box(
-                &painter,
-                &view,
-                &b,
-                Stroke::new(2.0, SELECTION_COLOR),
-                to_screen,
-            );
-        }
-        // Lights: an icon each (they have no mesh to see or click), and the selected
-        // one's range / cone wireframe.
-        if let Some((_, e)) = selected {
+        // Selection: outline boxes (the active entity brighter) and the gizmo.
+        let active = self.selection.active();
+        let selected_entities: Vec<(u64, lg_ecs::Entity)> = self
+            .selection
+            .ids()
+            .iter()
+            .filter_map(|id| lg_command::identity::find_by_id(world, *id).map(|e| (*id, e)))
+            .collect();
+        let selected =
+            active.and_then(|id| selected_entities.iter().find(|(i, _)| *i == id).copied());
+        for (id, e) in &selected_entities {
+            if let Some(b) = picking::entity_box(world, *e, &doc.mesh_bounds) {
+                let (w, c) = if Some(*id) == active {
+                    (2.0, SELECTION_COLOR)
+                } else {
+                    (1.5, SELECTION_COLOR.gamma_multiply(0.7))
+                };
+                draw_box(&painter, &view, &b, Stroke::new(w, c), to_screen);
+            }
+            // Lights: the selected ones' range / cone wireframe.
             lights::draw_wireframe(
                 &painter,
                 &view,
                 world,
-                e,
+                *e,
                 Stroke::new(1.5, SELECTION_COLOR),
                 to_screen,
             );
@@ -1288,11 +1550,20 @@ impl EditorUi {
         // own to click).
         volumes::draw_overlays(&painter, &view, world, selected.map(|(_, e)| e), to_screen);
         let volume_icons = volumes::icons(world, &view, |ndc| vec2_from(to_screen(ndc)));
-        volumes::draw_icons(&painter, &volume_icons, self.selected, SELECTION_COLOR);
+        volumes::draw_icons(
+            &painter,
+            &volume_icons,
+            self.selection.ids(),
+            SELECTION_COLOR,
+        );
         let light_icons = lights::icons(world, &view, |ndc| vec2_from(to_screen(ndc)));
-        lights::draw_icons(&painter, &light_icons, self.selected, SELECTION_COLOR);
-        let selected_transform =
-            selected.and_then(|(id, e)| world.get::<Transform>(e).map(|t| (id, *t)));
+        lights::draw_icons(
+            &painter,
+            &light_icons,
+            self.selection.ids(),
+            SELECTION_COLOR,
+        );
+        let target = self.gizmo_target(doc);
         if !self.flying && !ui.ctx().egui_wants_keyboard_input() {
             self.gizmo.shortcuts(ui.ctx());
         }
@@ -1307,7 +1578,7 @@ impl EditorUi {
                 ray_at: &ray_at,
             },
             doc,
-            selected_transform,
+            target.as_ref(),
             &self.settings.snap,
         );
         if let Some(e) = gizmo_out.error {
@@ -1315,6 +1586,51 @@ impl EditorUi {
         }
         if let Some(i) = gizmo_out.info {
             self.message(i, false);
+        }
+        // Box select: a left drag that did not grab a gizmo handle.
+        if self.gizmo.drag.is_none()
+            && !gizmo_out.busy
+            && response.drag_started_by(egui::PointerButton::Primary)
+        {
+            self.box_select = ui.input(|i| i.pointer.press_origin());
+        }
+        if let Some(start) = self.box_select {
+            if let Some(now) = response.interact_pointer_pos() {
+                let r = egui::Rect::from_two_pos(start, rect.clamp(now));
+                painter.rect(
+                    r,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(255, 170, 40, 24),
+                    Stroke::new(1.0, SELECTION_COLOR),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                self.box_select = None;
+                if let Some(end) = response.interact_pointer_pos().or(response.hover_pos()) {
+                    let world = doc.world();
+                    let points = world
+                        .query_ref::<(lg_ecs::Entity, &lg_command::EntityId, &Transform)>()
+                        .map(|(e, id, t)| {
+                            let p = picking::entity_box(world, e, &doc.mesh_bounds)
+                                .map_or(t.translation, |b| (b.min + b.max) * 0.5);
+                            let screen = view
+                                .project_segment(p, p)
+                                .map(|(ndc, _)| vec2_from(to_screen(ndc)));
+                            (id.0, screen)
+                        })
+                        .collect::<Vec<_>>();
+                    let hits = crate::selection::inside_box(
+                        points,
+                        vec2_from(start),
+                        vec2_from(rect.clamp(end)),
+                    );
+                    let m = ui.input(|i| i.modifiers);
+                    let mut s = self.selection.clone();
+                    s.boxed(&hits, m.shift || m.command);
+                    self.set_selection(s);
+                }
+            }
         }
         if !gizmo_out.busy
             && self.gizmo.drag.is_none()
@@ -1331,7 +1647,11 @@ impl EditorUi {
                         let (o, d) = ray_at(p);
                         picking::pick(doc.world(), o, d, &doc.mesh_bounds).map(|(id, _)| id)
                     });
-                self.select(hit);
+                let mode =
+                    crate::selection::ClickMode::from_modifiers(ui.input(|i| i.modifiers), false);
+                let mut s = self.selection.clone();
+                s.click(hit, mode, &[]);
+                self.set_selection(s);
             }
         }
 
@@ -1357,6 +1677,37 @@ impl EditorUi {
                 egui::FontId::proportional(16.0),
                 Color32::from_white_alpha(160),
             );
+        }
+    }
+
+    /// What the gizmo moves this frame: the selection's top-level entities with
+    /// Transforms, around the pivot chosen in the toolbar (one entity: itself).
+    fn gizmo_target(&self, doc: &Doc) -> Option<gizmo::GizmoTarget> {
+        let ids = self.top_level(doc);
+        let entities = lg_command::multi::transforms_of(doc.world(), &ids);
+        match entities.as_slice() {
+            [] => None,
+            [(id, t)] => Some(gizmo::GizmoTarget::single(*id, *t)),
+            many => {
+                // `ids` has the active entity first: its rotation orients the gizmo.
+                let active = many[0].1;
+                let point = match self.settings.pivot {
+                    crate::settings::PivotChoice::Center => {
+                        lg_command::multi::bounds_center(many.iter().map(|(_, t)| t.translation))
+                    }
+                    crate::settings::PivotChoice::Active
+                    | crate::settings::PivotChoice::Individual => active.translation,
+                };
+                Some(gizmo::GizmoTarget {
+                    entities: entities.clone(),
+                    pivot: Transform {
+                        translation: point,
+                        rotation: active.rotation,
+                        scale: Vec3::ONE,
+                    },
+                    individual: self.settings.pivot == crate::settings::PivotChoice::Individual,
+                })
+            }
         }
     }
 
@@ -1482,6 +1833,38 @@ impl EditorUi {
                     });
                 if !close {
                     self.dialog = Some(Dialog::CreatePrefab { path });
+                }
+            }
+            Dialog::GroupRename { mut base } => {
+                egui::Window::new("Rename selection")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .default_width(340.0)
+                    .show(ctx, |ui| {
+                        ui.label(format!(
+                            "New name for the {} selected entities: base, base_2, base_3, …",
+                            self.selection.len()
+                        ));
+                        let r = ui.text_edit_singleline(&mut base);
+                        r.request_focus();
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.horizontal(|ui| {
+                            if ui.button("Rename").clicked() || enter {
+                                let ids = self.selection.ids().to_vec();
+                                if let Some(cmd) =
+                                    hierarchy::group_rename_command(doc.world(), &ids, &base)
+                                {
+                                    self.run(doc, &cmd);
+                                }
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if !close {
+                    self.dialog = Some(Dialog::GroupRename { base });
                 }
             }
             Dialog::Help => {

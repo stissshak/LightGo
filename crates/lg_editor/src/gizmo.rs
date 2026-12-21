@@ -1689,7 +1689,10 @@ mod tests {
         gizmo.finish(&mut doc);
         let (na, nb) = (transform(&doc, a), transform(&doc, b));
         // x2 around the center: 4 m apart -> 8 m apart, sizes doubled.
-        assert!(approx(nb.translation - na.translation, Vec3::new(8.0, 0.0, 0.0)));
+        assert!(approx(
+            nb.translation - na.translation,
+            Vec3::new(8.0, 0.0, 0.0)
+        ));
         assert!(approx(na.scale, ta.scale * 2.0), "{}", na.scale);
         assert!(approx((na.translation + nb.translation) * 0.5, center));
         assert_eq!(doc.history().undo_labels().count(), steps + 1);
