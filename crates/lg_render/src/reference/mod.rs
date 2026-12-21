@@ -105,7 +105,7 @@ pub struct AccumulationKey {
     pub size: [u32; 2],
     pub max_depth: u32,
     pub diffuse_indirect_only: bool,
-    /// [`SceneHasher`] digest of the geometry, instance overrides and lights.
+    /// Digest (`SceneHasher`) of the geometry, instance overrides and lights.
     pub scene: u64,
 }
 

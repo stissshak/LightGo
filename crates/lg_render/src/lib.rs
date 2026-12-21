@@ -23,7 +23,7 @@
 //! frame; `docs/learn/20-global-illumination.md`), chosen with [`Renderer::set_gi`].
 //!
 //! Reference path tracer: a ground-truth render mode at the same camera, for comparing
-//! the real-time image against ([`reference`], `docs/learn/27-reference-path-tracer.md`),
+//! the real-time image against ([`mod@reference`], `docs/learn/27-reference-path-tracer.md`),
 //! switched with [`Renderer::set_reference_settings`].
 //!
 //! Feature `egui`: a painter for [egui](https://github.com/emilk/egui) GUIs

@@ -54,7 +54,7 @@ pub const FLAG_RESOLVE_ONLY: u32 = 2;
 /// | 148    | max_depth (bounces) |
 /// | 152    | flags (`FLAG_*`) |
 /// | 156    | parity (which copy of the double-buffered G-buffer images to write) |
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReferencePush {
     pub inv_view: Mat4,
     pub inv_proj: Mat4,
