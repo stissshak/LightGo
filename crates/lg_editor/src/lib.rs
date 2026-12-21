@@ -55,6 +55,7 @@
 //!   as for the client. `LIGHTGO_PROJECT_ROOT`: where `scenes/` and `assets/` are;
 //!   `LIGHTGO_MCP_ALLOW`: which folders File > Open/Save may use (same as lightgo-mcp).
 
+mod assets;
 mod camera;
 mod clipboard;
 mod console;
@@ -932,6 +933,10 @@ impl Editor {
             changes.splice(0..0, self.hot_queue.drain(..));
         }
         let mut reload_assets = false;
+        if !changes.is_empty() {
+            // Something changed on disk: the asset browser scans again when shown.
+            self.ui.assets.invalidate();
+        }
         for change in changes {
             match change.kind {
                 ChangeKind::Scene | ChangeKind::Prefab if playing => {

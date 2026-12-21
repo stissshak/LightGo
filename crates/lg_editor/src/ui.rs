@@ -167,8 +167,8 @@ pub struct EditorUi {
     camera_cut: bool,
     /// Inspector state of the Environment window (separate keys from the entity's).
     environment_state: InspectorState,
-    /// Mesh selected in the Assets tab.
-    asset: Option<String>,
+    /// The asset browser (Assets tab, `assets.rs`).
+    pub assets: crate::assets::AssetBrowser,
     /// Assets tab: the glTF path typed or picked for "Import glTF".
     import_path: String,
     /// glTF files found in the allowed folders (refreshed when the tab opens a picker).
@@ -212,7 +212,7 @@ impl Default for EditorUi {
             show_performance: false,
             camera_cut: false,
             environment_state: InspectorState::default(),
-            asset: None,
+            assets: crate::assets::AssetBrowser::default(),
             import_path: String::new(),
             import_candidates: Vec::new(),
             prefab_files: None,
@@ -1497,44 +1497,41 @@ impl EditorUi {
                 req.import_gltf = Some(self.import_path.trim().to_owned());
             }
         });
-        ui.horizontal(|ui| {
-            let can = self.asset.is_some();
-            if ui
-                .add_enabled(can, egui::Button::new("Spawn at camera"))
-                .on_hover_text(
-                    "New entity with this mesh and a fitting BoxCollider, in front of the camera",
-                )
-                .clicked()
-                && let Some(mesh) = self.asset.clone()
-            {
-                self.spawn_at_camera(doc, &mesh);
-            }
-            ui.label(egui::RichText::new("Double-click a mesh to spawn it").weak());
-        });
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let names: Vec<String> = doc.library.names().to_vec();
-                for name in names {
-                    let size = doc
-                        .mesh_bounds
-                        .get(&name)
-                        .map(|b| b.max - b.min)
-                        .map_or(String::new(), |s| {
-                            format!("   {:.2} x {:.2} x {:.2} m", s.x, s.y, s.z)
-                        });
-                    let r = ui.selectable_label(
-                        self.asset.as_ref() == Some(&name),
-                        format!("{name}{size}"),
-                    );
-                    if r.clicked() {
-                        self.asset = Some(name.clone());
-                    }
-                    if r.double_clicked() {
-                        self.spawn_at_camera(doc, &name);
+        ui.separator();
+        // The browser (`assets.rs`): files of the asset roots, game first.
+        let roots: Vec<(String, std::path::PathBuf)> = {
+            let game = lg_core::paths::game_root();
+            let engine = lg_core::paths::engine_root();
+            vec![("game".into(), game), ("engine".into(), engine)]
+        };
+        let folders = doc.paths.allowed().to_vec();
+        let meshes: Vec<(String, Option<Vec3>)> = doc
+            .library
+            .names()
+            .iter()
+            .map(|n| (n.clone(), doc.mesh_bounds.get(n).map(|b| b.max - b.min)))
+            .collect();
+        let actions = self.assets.ui(ui, &roots, &folders, &meshes);
+        for action in actions {
+            match action {
+                crate::assets::AssetAction::OpenScene(path) => {
+                    if doc.prefab_path().is_some() {
+                        self.message("Go back to the scene first (a prefab is open)", true);
+                    } else {
+                        self.request_open(doc, &path, req);
                     }
                 }
-            });
+                crate::assets::AssetAction::OpenPrefab(path) => self.open_prefab(doc, &path),
+                crate::assets::AssetAction::Import(path) => req.import_gltf = Some(path),
+                crate::assets::AssetAction::SpawnMesh(mesh) => self.spawn_at_camera(doc, &mesh),
+                crate::assets::AssetAction::PlaySound(path) => {
+                    if let Err(e) = self.assets.play_sound(&path) {
+                        self.message(e, true);
+                    }
+                }
+                crate::assets::AssetAction::Message(text, error) => self.message(text, error),
+            }
+        }
     }
 
     /// Create > light: a new light above the camera focus point, selected.
@@ -2124,6 +2121,52 @@ impl EditorUi {
                 .or_else(|| (d.y < -1e-3).then(|| -o.y / d.y))
                 .unwrap_or(5.0);
             self.place_prefab(doc, &prefab, Some(o + d * t));
+        }
+
+        // Asset browser drops: a loaded mesh lands where the cursor points (fitted
+        // BoxCollider), a texture on the entity under the cursor.
+        if let Some(drag) = response.dnd_release_payload::<crate::assets::AssetDrag>()
+            && let Some(p) = response.hover_pos()
+            && !doc.is_playing()
+        {
+            let (o, d) = ray_at(p);
+            let hit = picking::pick(doc.world(), o, d, &doc.mesh_bounds);
+            match &*drag {
+                crate::assets::AssetDrag::Mesh(mesh) => {
+                    let bounds = doc.mesh_bounds.get(mesh).copied();
+                    let t = hit
+                        .map(|(_, t)| t)
+                        .or_else(|| (d.y < -1e-3).then(|| -o.y / d.y))
+                        .unwrap_or(5.0);
+                    let mut at = o + d * t;
+                    // Rest the mesh on the surface (its bottom at the hit point).
+                    if let Some(b) = &bounds {
+                        at.y -= b.min.y;
+                    }
+                    let cmd = hierarchy::spawn_mesh_command(
+                        mesh,
+                        bounds.as_ref(),
+                        at,
+                        &hierarchy::taken_names(doc.world()),
+                    );
+                    if let Some(id) = self.run(doc, &cmd) {
+                        self.select(Some(id));
+                    }
+                }
+                crate::assets::AssetDrag::Texture(path) => {
+                    // Documented limitation (docs/learn/25): `MaterialOverride` has colors
+                    // only; per-entity textures need a renderer-side texture slot.
+                    let target = hit.map_or("nothing".to_owned(), |(id, _)| format!("#{id}"));
+                    self.message(
+                        format!(
+                            "{path} dropped on {target}: entities cannot take a texture yet \
+                             (MaterialOverride has colors only); textures come with glTF \
+                             materials"
+                        ),
+                        true,
+                    );
+                }
+            }
         }
 
         if doc.world().is_empty() {
