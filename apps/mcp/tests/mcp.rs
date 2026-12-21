@@ -1049,3 +1049,27 @@ fn game_data_files_are_read_validated_and_written() {
     fails(&mut s, "get_game_data", json!({"kind": "rockets"}));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `package_game` is a background job polled with `package_status`. Here the folder is
+/// not a Cargo project, so the job fails quickly with a readable error (a real build is
+/// covered by lg_package's tests and `lightgo package`).
+#[test]
+fn package_game_runs_as_a_job() {
+    let root = temp_root("package");
+    let mut s = offline_server(&root);
+    assert!(fails(&mut s, "package_status", json!({})).contains("no such job"));
+    assert!(fails(&mut s, "package_game", json!({"target": "amiga"})).contains("target"));
+    assert!(fails(&mut s, "package_game", json!({"out": "../elsewhere"})).contains("inside"));
+    let started = ok(&mut s, "package_game", json!({"server": true}));
+    assert_eq!(started["job"], 1);
+    assert_eq!(started["state"], "running");
+    let st = ok(&mut s, "package_status", json!({"job": 1, "wait_secs": 30}));
+    assert_eq!(st["state"], "failed", "{st}");
+    assert!(st["error"].as_str().unwrap().contains("cargo metadata"), "{st}");
+    assert!(
+        st["log_tail"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("== Reading the project")
+    );
+}

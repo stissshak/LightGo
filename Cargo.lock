@@ -1711,6 +1711,7 @@ dependencies = [
  "lg_engine",
  "lg_game",
  "lg_math",
+ "lg_package",
  "lg_reflect",
  "lg_remote",
  "log",
