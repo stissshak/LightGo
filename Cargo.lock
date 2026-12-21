@@ -1492,6 +1492,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lg_package"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crc32fast",
+ "flate2",
+ "lg_core",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "lg_platform"
 version = "0.1.0"
 dependencies = [
