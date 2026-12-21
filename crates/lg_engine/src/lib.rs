@@ -22,6 +22,7 @@
 //! - [`demo`]: the scripted scene shared by the `sim_demo` example and the golden test.
 //! - [`gi`]: the [`GiVolume`] component (dynamic diffuse global illumination probes,
 //!   docs/learn/20), its probe grid, and the volume fitted around levels that have none.
+//! - [`exposure`]: manual / automatic exposure settings and [`ExposureZone`]s (docs/learn/30).
 //! - [`gameplay`]: arena volumes (trigger boxes, jump pads, teleporters) applied after
 //!   each movement step on client and server alike.
 //!
@@ -50,6 +51,7 @@
 pub mod app;
 pub mod combat;
 pub mod demo;
+pub mod exposure;
 pub mod gameplay;
 pub mod gi;
 pub mod input;
@@ -65,6 +67,9 @@ pub mod render_settings;
 pub mod sim_math;
 
 pub use app::{App, AppExit, CurrentTick, FixedDt, FrameAlpha, FrameDt, FrameTicks, Plugin, Stage};
+pub use exposure::{
+    ExposureMode, ExposureParams, ExposureZone, Metering, resolve_exposure, world_exposure,
+};
 pub use gameplay::{
     GameplayVolumes, JumpPad, Teleporter, TriggerVolume, VolumeEffect, VolumeHit, apply_volumes,
     step_with_volumes,

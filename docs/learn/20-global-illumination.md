@@ -197,6 +197,11 @@ Several volumes (a dense one for a room inside a sparse one for the outside, ble
 the borders) are the obvious extension; the shader would loop over volumes.
 
 Outside the volume, shading fades to the old hemisphere ambient over half a spacing.
+Inside it the weight is 1 everywhere, up to the box faces: the ambient is never added on
+top of the probes (they already see the sky). A closed level turns the sky light off
+altogether with `Environment.sky_light = false` (no ambient, and probe and reflection
+rays that leave the level see black): see `30-exposure-and-sky-light.md`, which also
+measures how little of gi_demo's real-time/reference gap the ambient was.
 
 **Spacing**: probes cannot be closer together than walls are thin; what matters is
 that every room has probes *inside* it. A 0.3 m wall with 1 m probes works (the

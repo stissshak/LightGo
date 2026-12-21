@@ -888,6 +888,7 @@ impl App for Editor {
             }
             .to_owned(),
             waits: self.perf_waits.clone(),
+            exposure: renderer.exposure_description(),
         });
         Ok(AppControl::Continue)
     }
@@ -1292,9 +1293,32 @@ impl LightGather {
                 ambient_intensity: env.ambient_intensity,
                 exposure: env.exposure,
                 shadow_samples: env.shadow_samples,
+                sky_light: env.sky_light,
             },
         );
+        // Exposure (docs/learn/30): Manual, or Auto with the camera's ExposureZones
+        // blended in.
+        renderer
+            .set_auto_exposure(auto_exposure(&lg_engine::world_exposure(world, camera)).as_ref());
     }
+}
+
+/// The renderer's auto exposure settings for `p` (`None`: Manual). Field by field: the
+/// renderer cannot depend on `lg_engine`.
+fn auto_exposure(p: &lg_engine::ExposureParams) -> Option<lg_render::AutoExposure> {
+    (p.mode == lg_engine::ExposureMode::Auto).then_some(lg_render::AutoExposure {
+        compensation: p.compensation,
+        min_ev: p.min_ev,
+        max_ev: p.max_ev,
+        speed_up: p.speed_up,
+        speed_down: p.speed_down,
+        metering: match p.metering {
+            lg_engine::Metering::Average => lg_render::exposure::Metering::Average,
+            lg_engine::Metering::CenterWeighted => lg_render::exposure::Metering::CenterWeighted,
+        },
+        low_percent: p.low_percent,
+        high_percent: p.high_percent,
+    })
 }
 
 /// The world's [`RenderSettings`] as the renderer's denoiser settings (same mapping as

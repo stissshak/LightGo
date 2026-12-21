@@ -30,6 +30,7 @@ use lg_ecs::World;
 use lg_math::Transform;
 use lg_reflect::{ReflectWorldExt, TypeRegistry};
 
+use crate::exposure::ExposureZone;
 use crate::gameplay::{JumpPad, Teleporter, TriggerVolume};
 use crate::gi::GiVolume;
 use crate::interp::{Camera, PreviousTransform};
@@ -59,6 +60,7 @@ pub fn register_types(registry: &mut TypeRegistry) {
         .register::<Teleporter>()
         .register::<Pickup>()
         .register::<GiVolume>()
+        .register::<ExposureZone>()
         .register_resource::<MoveConfig>()
         .register_resource::<RenderSettings>()
         .register_scene_resource::<Environment>();

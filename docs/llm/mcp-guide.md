@@ -298,6 +298,29 @@ The `Environment` resource holds the sky colors (`zenith_color`, `horizon_color`
 it is saved in scene files. For a night scene: lower the sun's `illuminance`, darken the
 sky and ambient colors, and add point lights.
 
+Sky light and exposure (docs/learn/30): `sky_light` (bool, default true) says whether the
+sky *lights* the level (the flat ambient outside the GI volume, and the sky that GI probe
+rays and reflection rays see when they leave the level). Set it `false` for a closed
+indoor level: then only lights, the sun through openings and emissive surfaces light it,
+and no sky light leaks in (the sky is still drawn behind windows). `exposure_mode` is
+`Manual` (the default: `exposure` always) or `Auto` (eye adaptation: the renderer meters
+the image and adapts). Auto settings, all `Environment` fields: `exposure_compensation`
+(EV, +1 = twice as bright), `exposure_min_ev` / `exposure_max_ev` (-16..16: how dark /
+bright a scene may be and still be corrected; EV 0 = as bright as the default daylight
+level, -2 = four times darker; equal = locked; defaults -2 and 1, deliberately modest so
+a player in a dark room still sees an enemy in a bright doorway), `exposure_speed_up` /
+`exposure_speed_down` (1/s, defaults 3 and 1), `exposure_metering` (`CenterWeighted`,
+`Average`), `exposure_low_percent` / `exposure_high_percent` (the histogram window,
+defaults 50 and 90). In Auto, `exposure` is the exposure at EV 0. An `ExposureZone`
+component (entity `Transform` = center; `half_extents`, `blend_distance` m, `priority`,
+`min_ev`, `max_ev`, `compensation`, `enabled`) replaces those three values while the
+camera is inside its box, fading over `blend_distance` outside it.
+
+```json
+{"name": "set_resource", "arguments": {"resource": "Environment", "value": {"sky_light": false, "exposure_mode": "Auto", "exposure_min_ev": -3.0}}}
+{"name": "spawn", "arguments": {"name": "Dark corridor", "components": {"Transform": {"translation": [0, 2, -6]}, "ExposureZone": {"half_extents": [2, 2, 4], "min_ev": -1, "max_ev": -1}}}}
+```
+
 The `RenderSettings` resource is a viewer setting (not saved in scenes): `denoiser`
 (filter the ray traced lighting; on by default), `atrous_iterations` (0..5 spatial
 passes), `temporal_alpha` (0.02..1: weight of the newest frame), `temporal_gradients`

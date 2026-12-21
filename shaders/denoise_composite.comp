@@ -13,6 +13,7 @@
 #define DENOISE_SET 0
 #include "gbuffer.glsl"
 #include "denoise_common.glsl"
+#include "exposure_common.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -160,11 +161,23 @@ vec3 filtered_specular(ivec2 p, float z, vec3 n, float roughness) {
     return sum / weight;
 }
 
-void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (!inside(p)) {
-        return;
-    }
+// Auto exposure (docs/learn/30). Bits of pc.flags (denoise/pass.rs FLAG_*):
+// apply the GPU's exposure_value instead of pc.exposure, meter this frame into the
+// histogram, and meter center-weighted (else every pixel the same).
+const uint FLAG_AUTO_EXPOSURE = 8u;
+const uint FLAG_METER = 16u;
+const uint FLAG_METER_CENTER = 32u;
+
+// One small histogram per workgroup (8x8 = 64 pixels, one bin per invocation): pixels add
+// into fast shared memory, then each invocation adds its one bin to the global histogram
+// if anything landed there. A global atomic per pixel would make thousands of pixels of
+// the same wall fight over the same bin.
+shared uint s_histogram[EXPOSURE_BINS];
+
+// The pixel's color (tone mapped, linear 0..1) and, for the final image, its HDR
+// luminance before exposure (what auto exposure meters; -1 = do not meter).
+vec3 composite_pixel(ivec2 p, float exposure, out float metered) {
+    metered = -1.0;
     uint cur = pc.cur;
     uvec2 dn = imageLoad(gb_depth_normal[cur], p).xy;
     float z = decode_depth(dn);
@@ -180,11 +193,11 @@ void main() {
     vec3 color;
     switch (pc.debug_view) {
     case VIEW_NOISY:
-        color = tonemap_aces((raw_diffuse * albedo.rgb + raw_specular + base) * pc.exposure);
+        color = tonemap_aces((raw_diffuse * albedo.rgb + raw_specular + base) * exposure);
         break;
     case VIEW_LIGHTING:
         // Lighting alone, no textures: what the denoiser actually works on.
-        color = tonemap_aces((diffuse + specular) * pc.exposure);
+        color = tonemap_aces((diffuse + specular) * exposure);
         break;
     case VIEW_MOTION: {
         // Mid grey = still; red/green right/down, dark = left/up; saturates at 16 px.
@@ -225,7 +238,7 @@ void main() {
     case VIEW_REFLECTIONS:
         // The specular signal alone: direct highlights + ray traced reflections
         // (docs/learn/19), accumulated when denoising, raw otherwise. Sky: black.
-        color = z > 0.0 ? tonemap_aces(specular * pc.exposure) : vec3(0.0);
+        color = z > 0.0 ? tonemap_aces(specular * exposure) : vec3(0.0);
         break;
     case VIEW_REFLECTION_HISTORY:
         // How many frames the *specular* history averages (written by the temporal
@@ -236,10 +249,52 @@ void main() {
                                  / max(1.0 / pc.temporal_alpha - 1.0, 1.0)))
                     : display(vec3(0.15));
         break;
-    default:  // VIEW_FINAL
-        color = tonemap_aces((diffuse * albedo.rgb + specular + base) * pc.exposure);
+    default: {  // VIEW_FINAL
+        vec3 hdr = diffuse * albedo.rgb + specular + base;
+        metered = luminance(hdr);
+        color = tonemap_aces(hdr * exposure);
         break;
     }
-    // Linear color in [0, 1]; the blit to the sRGB swapchain encodes it.
-    imageStore(final_output, p, vec4(color, 1.0));
+    }
+    return color;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    // The same for every invocation of the dispatch (push constants), so the barriers
+    // below are reached by all of them or none: a barrier inside non-uniform control
+    // flow is undefined behavior.
+    bool meter = (pc.flags & FLAG_METER) != 0u;
+    uint lane = gl_LocalInvocationIndex;
+    if (meter) {
+        s_histogram[lane] = 0u;
+        memoryBarrierShared();
+        barrier();
+    }
+    // Auto: last frame's adapted exposure (exposure_adapt.comp ran after last frame's
+    // composite; the frame-start barrier made its write visible). One frame of latency,
+    // invisible at adaptation speeds of a second.
+    float exposure = (pc.flags & FLAG_AUTO_EXPOSURE) != 0u ? exposure_value : pc.exposure;
+    if (inside(p)) {
+        float metered;
+        vec3 color = composite_pixel(p, exposure, metered);
+        // Linear color in [0, 1]; the blit to the sRGB swapchain encodes it.
+        imageStore(final_output, p, vec4(color, 1.0));
+        if (meter && metered >= 0.0) {
+            uint metering = (pc.flags & FLAG_METER_CENTER) != 0u ? METERING_CENTER
+                                                                   : METERING_AVERAGE;
+            vec2 size = vec2(pc.render_size);
+            vec2 uv = (vec2(p) + 0.5) / size;
+            atomicAdd(s_histogram[exposure_bin(metered)],
+                      exposure_weight(metering, uv, size.x / size.y));
+        }
+    }
+    if (meter) {
+        memoryBarrierShared();
+        barrier();
+        uint count = s_histogram[lane];
+        if (count != 0u) {
+            atomicAdd(exposure_histogram[lane], count);
+        }
+    }
 }

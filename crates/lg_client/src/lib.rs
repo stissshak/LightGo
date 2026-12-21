@@ -48,6 +48,10 @@
 //!   `LIGHTGO_DENOISE=0` starts with the denoiser off, `LIGHTGO_TEMPORAL_GRADIENTS=0`
 //!   without A-SVGF's temporal gradients; `LIGHTGO_SHADOW_SAMPLES=1`
 //!   overrides the level's `Environment.shadow_samples` (see `docs/learn/14-denoising.md`).
+//! - Exposure and sky light (docs/learn/30), for this run: `LIGHTGO_EXPOSURE=auto|manual`
+//!   (eye adaptation or the level's fixed exposure), `LIGHTGO_EXPOSURE_EV=-1.5` (Auto
+//!   locked at that EV), `LIGHTGO_SKY_LIGHT=0|1` (the sky lights the level or not). The
+//!   detailed perf overlay (F3) shows the current and target EV.
 //! - Graphics options (`docs/learn/15-anti-aliasing-and-upscaling.md`), for this run only
 //!   (not saved): `LIGHTGO_QUALITY=competitive|balanced|performance` (a preset), then
 //!   `LIGHTGO_AA=off|fxaa|smaa|taa`, `LIGHTGO_RENDER_SCALE=0.67` (0.5..1),
@@ -714,6 +718,12 @@ impl App for Client {
             let passes = renderer.take_gpu_pass_times();
             status.push_str(" | ");
             status.push_str(&graphics.describe());
+            status.push_str(" | ");
+            status.push_str(&renderer.exposure_description());
+            if let Some(r) = renderer.exposure_readout() {
+                // The meter before the clamp: what a level maker needs to pick min/max EV.
+                status.push_str(&format!(" meter {:.2}", r.metered_ev));
+            }
             if let Some((r, o)) = renderer.resolution().filter(|(r, o)| r != o) {
                 status.push_str(&format!(" {}x{}->{}x{}", r.0, r.1, o.0, o.1));
             }
@@ -1120,6 +1130,7 @@ fn init_render_settings(world: &mut World) -> settings::Graphics {
         env.shadow_samples = n.clamp(1, 8);
         world.insert_resource(env);
     }
+    apply_exposure_env(world);
     let graphics = settings::Graphics::of(&settings);
     log::info!(
         "Render settings: {}, denoiser {}, {} a-trous iteration(s), debug view {}, render mode {}",
@@ -1130,6 +1141,46 @@ fn init_render_settings(world: &mut World) -> settings::Graphics {
         settings.render_mode.name()
     );
     graphics
+}
+
+/// `LIGHTGO_EXPOSURE=auto|manual` (the level's exposure mode), `LIGHTGO_EXPOSURE_EV=-1.5`
+/// (Auto, locked at that EV: min = max; handy to compare screenshots at one exposure) and
+/// `LIGHTGO_SKY_LIGHT=0|1`, applied to the level's `Environment` for this run
+/// (docs/learn/30).
+fn apply_exposure_env(world: &mut World) {
+    let var = |k: &str| std::env::var(k).ok();
+    let mut env = world.resource::<Environment>().copied().unwrap_or_default();
+    let before = env;
+    if let Some(name) = var("LIGHTGO_EXPOSURE") {
+        match lg_engine::ExposureMode::from_name(&name) {
+            Some(mode) => env.exposure_mode = mode,
+            None => log::warn!("LIGHTGO_EXPOSURE={name:?} unknown; one of: manual, auto"),
+        }
+    }
+    if let Some(v) = var("LIGHTGO_EXPOSURE_EV") {
+        match v.trim().parse::<f32>() {
+            Ok(ev) if ev.is_finite() => {
+                env.exposure_mode = lg_engine::ExposureMode::Auto;
+                env.exposure_min_ev = ev.clamp(-16.0, 16.0);
+                env.exposure_max_ev = env.exposure_min_ev;
+            }
+            _ => log::warn!("LIGHTGO_EXPOSURE_EV={v:?} is not a number (EV, e.g. -1.5)"),
+        }
+    }
+    if let Some(v) = var("LIGHTGO_SKY_LIGHT") {
+        env.sky_light = !matches!(v.trim(), "0" | "false" | "off" | "no");
+    }
+    if env != before {
+        log::info!(
+            "Exposure: {} (EV {:.2}..{:.2}, compensation {:+.2}), sky light {}",
+            env.exposure_mode.name(),
+            env.exposure_min_ev,
+            env.exposure_max_ev,
+            env.exposure_compensation,
+            if env.sky_light { "on" } else { "off" }
+        );
+        world.insert_resource(env);
+    }
 }
 
 /// The world's [`RenderSettings`] as the renderer's denoiser settings (field by field:
@@ -1479,9 +1530,32 @@ impl LightGather {
                 ambient_intensity: env.ambient_intensity,
                 exposure: env.exposure,
                 shadow_samples: env.shadow_samples,
+                sky_light: env.sky_light,
             },
         );
+        // Exposure (docs/learn/30): Manual, or Auto with the camera's ExposureZones
+        // blended in.
+        renderer
+            .set_auto_exposure(auto_exposure(&lg_engine::world_exposure(world, camera)).as_ref());
     }
+}
+
+/// The renderer's auto exposure settings for `p` (`None`: Manual). Field by field: the
+/// renderer cannot depend on `lg_engine`.
+fn auto_exposure(p: &lg_engine::ExposureParams) -> Option<lg_render::AutoExposure> {
+    (p.mode == lg_engine::ExposureMode::Auto).then_some(lg_render::AutoExposure {
+        compensation: p.compensation,
+        min_ev: p.min_ev,
+        max_ev: p.max_ev,
+        speed_up: p.speed_up,
+        speed_down: p.speed_down,
+        metering: match p.metering {
+            lg_engine::Metering::Average => lg_render::exposure::Metering::Average,
+            lg_engine::Metering::CenterWeighted => lg_render::exposure::Metering::CenterWeighted,
+        },
+        low_percent: p.low_percent,
+        high_percent: p.high_percent,
+    })
 }
 
 /// Play `game`: install it (`lg_game::project::install`: its folder, level, types,
@@ -1536,5 +1610,28 @@ mod ship_tests {
         assert!(!remote_allowed(Some(&pkg)), "shipped: off by default");
         pkg.manifest.allow_remote = true;
         assert!(remote_allowed(Some(&pkg)));
+    }
+}
+
+#[cfg(test)]
+mod exposure_tests {
+    use super::*;
+
+    #[test]
+    fn engine_and_renderer_agree_on_exposure() {
+        // lg_render cannot depend on lg_engine: the constants are copies.
+        assert_eq!(
+            lg_engine::exposure::CALIBRATION_LUMINANCE,
+            lg_render::exposure::math::CALIBRATION_LUMINANCE
+        );
+        // The engine's defaults, mapped, are the renderer's defaults.
+        let mut env = Environment {
+            exposure_mode: lg_engine::ExposureMode::Auto,
+            ..Environment::default()
+        };
+        let auto = auto_exposure(&lg_engine::ExposureParams::of(&env)).unwrap();
+        assert_eq!(auto, lg_render::AutoExposure::default());
+        env.exposure_mode = lg_engine::ExposureMode::Manual;
+        assert_eq!(auto_exposure(&lg_engine::ExposureParams::of(&env)), None);
     }
 }

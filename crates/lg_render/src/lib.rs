@@ -22,6 +22,10 @@
 //! Milestone 7d: dynamic diffuse global illumination ([`gi`], DDGI probes ray traced every
 //! frame; `docs/learn/20-global-illumination.md`), chosen with [`Renderer::set_gi`].
 //!
+//! Auto exposure (eye adaptation): a GPU luminance histogram metered every frame and an
+//! adapted exposure, without CPU round trips ([`exposure`],
+//! `docs/learn/30-exposure-and-sky-light.md`), chosen with [`Renderer::set_auto_exposure`].
+//!
 //! Reference path tracer: a ground-truth render mode at the same camera, for comparing
 //! the real-time image against ([`mod@reference`], `docs/learn/27-reference-path-tracer.md`),
 //! switched with [`Renderer::set_reference_settings`].
@@ -41,6 +45,7 @@ mod dynamic;
 mod egui_pass;
 #[cfg(feature = "egui")]
 mod egui_textures;
+pub mod exposure;
 mod font;
 pub mod gi;
 mod gpu_timer;
@@ -61,6 +66,7 @@ mod vulkan;
 
 pub use denoise::{DEFAULT_REFLECTION_REUSE, DebugView, DenoiseSettings};
 pub use dynamic::{DynamicInstance, MaterialDesc, MeshHandle};
+pub use exposure::{AutoExposure, ExposureReadout};
 pub use gi::{GiSettings, GiVolumeDesc};
 pub use gpu_timer::GpuPassTime;
 pub use lights::{Environment, Light, LightType, MAX_LIGHTS};

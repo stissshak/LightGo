@@ -1213,9 +1213,13 @@ mod tests {
         use lg_math::{Vec3, Vec4};
         let mut w = world();
         // A daytime sky, little flat ambient: the point of the room is that the shadowed
-        // parts are lit by the bounce, not by the ambient constant.
+        // parts are lit by the bounce, not by the ambient constant. A closed room: no sky
+        // light at all (docs/learn/30), only the sun through the hole and its bounces.
+        // Auto exposure, so the dark room is shown adapted (within the default range).
         w.insert_resource(Environment {
             ambient_intensity: 0.35,
+            sky_light: false,
+            exposure_mode: lg_engine::ExposureMode::Auto,
             ..Environment::default()
         });
         let grey = MaterialOverride {
@@ -1365,6 +1369,10 @@ mod tests {
         spawn_level(&mut w, &level).unwrap();
         assert_eq!(w.query_ref::<&GiVolume>().count(), 1);
         assert_eq!(w.query_ref::<&DirectionalLight>().count(), 1);
+        // A closed room: no sky light, auto exposure (docs/learn/30).
+        let env = w.resource::<Environment>().unwrap();
+        assert!(!env.sky_light);
+        assert_eq!(env.exposure_mode, lg_engine::ExposureMode::Auto);
         let source = lg_engine::gi_source(&w, None);
         assert!(matches!(source, GiSource::Volume(..)), "{source:?}");
         let (grid, _) = source.grid().unwrap();

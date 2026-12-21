@@ -52,6 +52,9 @@ pub struct PerfCounts {
     /// Where the CPU *waited* per frame (ms): GPU fence, swapchain acquire, present.
     /// Updated about once per second.
     pub waits: Vec<Timing>,
+    /// Exposure in words (`exposure manual x0.60`, `exposure auto EV -1.20 -> -2.00
+    /// (x1.38)`), empty = not shown. docs/learn/30.
+    pub exposure: String,
 }
 
 /// One frame's view of the stats: everything needed to draw the overlay.
@@ -314,6 +317,9 @@ impl PerfSnapshot {
         if !c.preset.is_empty() {
             lines.push(c.preset.clone());
         }
+        if !c.exposure.is_empty() {
+            lines.push(c.exposure.clone());
+        }
         // The network status is an `a | b | c` list: wrap it into lines of ~44 chars.
         let mut line = String::new();
         for part in c.net.split(" | ").filter(|p| !p.trim().is_empty()) {
@@ -427,6 +433,7 @@ mod tests {
                 preset: "Balanced".to_owned(),
                 net: "offline | tick 133 | server ~131 | rtt 22.9 ms | loss 0.0%".to_owned(),
                 waits: vec![("fence", 3.0)],
+                exposure: "exposure auto EV -1.20 -> -2.00 (x2.40)".to_owned(),
                 ..PerfCounts::default()
             },
             ..PerfSnapshot::default()
@@ -443,7 +450,7 @@ mod tests {
             "trace 2.00",
             "entities 42",
             "TLAS 50",
-            "render 1280x720 -> output 1920x1080\nBalanced",
+            "render 1280x720 -> output 1920x1080\nBalanced\nexposure auto EV -1.20 -> -2.00",
             "offline | tick 133 | server ~131\nrtt 22.9 ms | loss 0.0%",
         ] {
             assert!(text.contains(needle), "{needle:?} missing in:\n{text}");
