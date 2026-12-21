@@ -130,6 +130,27 @@ match flow (warmup, play, end screen, next match, the replicated scoreboard) com
 Rules for hook code: deterministic (no wall clock, no unseeded random, iterate sorted:
 `ctx.players()` is), no client prediction (hooks run only on the server).
 
+## 7. Package it for players
+
+```sh
+lightgo package                         # in the game folder: dist/<Game>/ (release, no editor)
+lightgo package --server --archive zip  # + headless dedicated server, + an archive
+```
+
+(In the engine repository: `cargo run -p lightgo-cli -- package --project <game folder>`.)
+Or the MCP tools: `package_game {server?, archive?, target?, all_assets?, out?}` starts a
+background job and returns `{job}` immediately; then call
+`package_status {job, wait_secs: 30}` until `state` is `done` (folder, files, bytes,
+warnings) or `failed` (error). A build takes 1-10 minutes; one job at a time; `out` must
+be inside the project.
+
+What ships: the scenes in `scenes/`/`assets/`, the prefabs and models they reference
+(followed transitively), the sounds, `weapons.json`, `mode.json`, plus
+`[package.metadata.lightgo] extra_files`. **Read the warnings**: each one names a file a
+scene references that does not exist (fix the reference or add the file). Files a scene
+does not reference (loaded by computed names) need `extra_files` or `all_assets: true`.
+Details: `docs/learn/26-packaging.md`.
+
 ## Limits of the game API (first version)
 
 No HUD/menu hooks (the scoreboard is the engine's), weapon sounds/effects only from the

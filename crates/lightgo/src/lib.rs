@@ -112,7 +112,17 @@ pub enum Launch {
 /// `client|server|editor [args]`; anything else (including nothing, or a first argument
 /// starting with `-` like `--connect`) is the client with all arguments.
 #[must_use]
-pub fn parse_launch(mut args: Vec<String>) -> Launch {
+pub fn parse_launch(args: Vec<String>) -> Launch {
+    parse_launch_or(args, true)
+}
+
+/// [`parse_launch`], with the app used when no subcommand is given: the client if
+/// `client_default`, else the server with all arguments. [`run`] passes whether the
+/// `client` feature is on: a binary built without it (`lightgo package --server` builds
+/// the game's dedicated server that way, docs/learn/26) is a server when started with no
+/// subcommand, `my_game-server --port 27020`.
+#[must_use]
+pub fn parse_launch_or(mut args: Vec<String>, client_default: bool) -> Launch {
     let first = args.first().map(String::as_str);
     let take = |args: &mut Vec<String>| args.drain(1..).collect::<Vec<_>>();
     match first {
@@ -120,7 +130,8 @@ pub fn parse_launch(mut args: Vec<String>) -> Launch {
         Some("server") => Launch::Server(take(&mut args)),
         Some("editor") => Launch::Editor(take(&mut args)),
         Some("help" | "--help" | "-h") => Launch::Help,
-        _ => Launch::Client(args),
+        _ if client_default => Launch::Client(args),
+        _ => Launch::Server(args),
     }
 }
 
@@ -131,7 +142,7 @@ pub fn parse_launch(mut args: Vec<String>) -> Launch {
 /// # Errors
 /// Whatever the chosen launcher returns.
 pub fn run(game: Game) -> anyhow::Result<()> {
-    let launch = parse_launch(std::env::args().skip(1).collect());
+    let launch = parse_launch_or(std::env::args().skip(1).collect(), cfg!(feature = "client"));
     match launch {
         Launch::Server(args) => run_server(game, args),
         Launch::Client(args) => client(game, args),
@@ -199,5 +210,14 @@ mod tests {
             Launch::Client(args(&["--connect", "127.0.0.1"]))
         );
         assert_eq!(parse_launch(args(&["--help"])), Launch::Help);
+        // A server-only build (no `client` feature): no subcommand means the server.
+        assert_eq!(
+            parse_launch_or(args(&["--port", "27020"]), false),
+            Launch::Server(args(&["--port", "27020"]))
+        );
+        assert_eq!(
+            parse_launch_or(args(&["client"]), false),
+            Launch::Client(vec![])
+        );
     }
 }

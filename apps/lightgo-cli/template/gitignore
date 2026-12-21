@@ -1,1 +1,3 @@
 /target
+# `lightgo package` output
+/dist

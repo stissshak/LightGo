@@ -30,6 +30,7 @@
 //! `docs/llm/mcp-guide.md`.
 
 pub mod game_data;
+pub mod package;
 pub mod resources;
 pub mod tools;
 
@@ -181,6 +182,8 @@ pub struct McpServer {
     meshes: Option<MeshLibrary>,
     live: Option<RemoteClient>,
     tools: Vec<Tool>,
+    /// `package_game` jobs (`package.rs`), id = index + 1.
+    package_jobs: Vec<lg_package::Job>,
 }
 
 impl McpServer {
@@ -193,6 +196,7 @@ impl McpServer {
             meshes,
             live: None,
             tools: tools::tools(),
+            package_jobs: Vec::new(),
             config,
         };
         if server.config.auto_connect {
@@ -515,6 +519,14 @@ impl McpServer {
             Action::SetGameData => game_data::set(self.config.scene_paths.root(), args)
                 .map(ToolOutput::Json)
                 .map_err(|e| ToolError::new("game_data", e)),
+            Action::PackageGame => {
+                package::start(self.config.scene_paths.root(), args, &mut self.package_jobs)
+                    .map(ToolOutput::Json)
+                    .map_err(|e| ToolError::new("package", e))
+            }
+            Action::PackageStatus => package::status(args, &self.package_jobs)
+                .map(ToolOutput::Json)
+                .map_err(|e| ToolError::new("package", e)),
         }
     }
 

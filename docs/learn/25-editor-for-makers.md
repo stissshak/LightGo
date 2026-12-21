@@ -185,4 +185,4 @@ the view, and a "Go to exit" button on every `Teleporter`'s inspector.
 New Command API ops: `duplicate`, `transform_entities` (both in the schema, `execute_command`,
 and as MCP tools). New live-editor tools over the remote `editor` method: `get_selection`,
 `select_entities`, `open_prefab`, `close_prefab`. The `status` tool reports `selection` and
-`prefab_open`. Recipe: `docs/llm/mcp-guide.md` section 4.13.
+`prefab_open`. Recipe: `docs/llm/mcp-guide.md` section 4.14.

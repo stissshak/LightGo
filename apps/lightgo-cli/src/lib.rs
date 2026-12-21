@@ -11,7 +11,7 @@
 //!
 //! ```text
 //! my_game/
-//!   Cargo.toml            lightgo (features client, editor) + lg_reflect, by path or git
+//!   Cargo.toml            lightgo + lg_reflect, by path or git; features client, editor
 //!   Cargo.lock            the engine's lock file: the exact versions the engine is tested with
 //!   rust-toolchain.toml   the engine's Rust version
 //!   .gitignore
@@ -211,12 +211,10 @@ pub fn generate(req: &NewProject) -> Result<Vec<PathBuf>> {
         (Some(parent), Some(leaf)) if parent.exists() => parent.canonicalize()?.join(leaf),
         _ => dir.clone(),
     };
-    let lightgo = dependency(
-        "lightgo",
-        ", features = [\"client\", \"editor\"]",
-        &engine,
-        &project_abs,
-    );
+    // No features on the dependency line: the project's own `client`/`editor` features
+    // switch them on, so `lightgo package` can build without the editor (template
+    // Cargo.toml).
+    let lightgo = dependency("lightgo", "", &engine, &project_abs);
     let reflect = dependency("lg_reflect", "", &engine, &project_abs);
     let source = match &engine {
         EngineSource::Path(p) => format!("path: {}", p.display()),
@@ -302,6 +300,52 @@ pub fn parse_new(args: &[String]) -> Result<NewProject> {
     Ok(NewProject { path, name, engine })
 }
 
+/// Parse `package [--release | --debug] [--target linux|windows] [--out DIR] [--server]
+/// [--all-assets] [--archive zip|tar.gz] [--remote] [--project DIR] [--offline]` (the
+/// arguments after `package`). See `lg_package` and docs/learn/26-packaging.md.
+///
+/// # Errors
+/// On a missing value or an unknown option.
+pub fn parse_package(args: &[String]) -> Result<lg_package::PackageOptions> {
+    let mut o = lg_package::PackageOptions::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |what: &str| {
+            it.next()
+                .cloned()
+                .with_context(|| format!("{a} needs {what}"))
+        };
+        match a.as_str() {
+            // Release is the default (players get optimized builds); the flag is accepted
+            // so `lightgo package --release` reads as intended.
+            "--release" => o.release = true,
+            "--debug" => o.release = false,
+            "--server" => o.server = true,
+            "--all-assets" => o.all_assets = true,
+            "--remote" => o.allow_remote = true,
+            "--offline" => o.offline = true,
+            "--out" | "-o" => o.out = Some(PathBuf::from(value("a folder")?)),
+            "--project" | "-p" => o.project = PathBuf::from(value("a folder")?),
+            "--target" => {
+                let v = value("linux or windows")?;
+                o.target = lg_package::TargetOs::from_name(&v)
+                    .with_context(|| format!("--target {v}: use linux, windows or host"))?;
+            }
+            "--archive" => {
+                let v = value("zip or tar.gz")?;
+                o.archive = Some(
+                    lg_package::ArchiveKind::from_name(&v)
+                        .with_context(|| format!("--archive {v}: use zip or tar.gz"))?,
+                );
+            }
+            "--zip" => o.archive = Some(lg_package::ArchiveKind::Zip),
+            "--tar" => o.archive = Some(lg_package::ArchiveKind::TarGz),
+            other => bail!("unknown option {other} (try `lightgo help`)"),
+        }
+    }
+    Ok(o)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,6 +388,32 @@ mod tests {
         assert!(parse_new(&a(&[])).is_err());
         assert!(parse_new(&a(&["x", "--rev", "abc"])).is_err());
         assert!(parse_new(&a(&["x", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn package_options_parse() {
+        let a = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let o = parse_package(&a(&[])).unwrap();
+        assert!(o.release && !o.server && !o.all_assets && o.archive.is_none());
+        let o = parse_package(&a(&[
+            "--debug",
+            "--server",
+            "--target",
+            "windows",
+            "--out",
+            "d",
+            "--archive",
+            "zip",
+            "--all-assets",
+            "--remote",
+        ]))
+        .unwrap();
+        assert!(!o.release && o.server && o.all_assets && o.allow_remote);
+        assert_eq!(o.target, lg_package::TargetOs::Windows);
+        assert_eq!(o.out, Some(PathBuf::from("d")));
+        assert_eq!(o.archive, Some(lg_package::ArchiveKind::Zip));
+        assert!(parse_package(&a(&["--target", "amiga"])).is_err());
+        assert!(parse_package(&a(&["--bogus"])).is_err());
     }
 
     #[test]

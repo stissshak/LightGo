@@ -129,9 +129,11 @@ exactly like a workspace build) shows no path from `lightgo`/`arena`/`server` to
 `lg_client`/`lg_editor`. CI checks the features with `cargo clippy -p lightgo --features
 client,editor`.
 
-A game project is its own workspace, so it enables both features for its one binary.
-(A headless build of a game's server, `--no-default-features`-style, is packaging work:
-section 8.)
+A game project is its own workspace, so it enables both features for its one binary,
+through its *own* features (`default = ["client", "editor"]`, `client =
+["lightgo/client"]`, ...) rather than on the dependency line: that way `lightgo package`
+can build the game without the editor (`--no-default-features --features client`) and a
+headless server (`--no-default-features`). See docs/learn/26-packaging.md.
 
 The `#[derive(Reflect)]` macro writes code that names `::lg_reflect::...`. A path like
 that only resolves to a crate the game lists *itself*, not one re-exported through
@@ -157,9 +159,10 @@ compiled into the renderer, so they need no root.
 
 Why "the source tree the engine was compiled from" as a fallback? `env!("CARGO_MANIFEST_DIR")`
 is baked in when the engine compiles, and for a path or git dependency that folder holds
-the engine's `assets/`. `cargo run` in a game folder then just works. A packaged game will
-ship the data next to the executable and run from there (the CI release artifacts already
-do: they run from the unzipped folder).
+the engine's `assets/`. `cargo run` in a game folder then just works. A packaged game
+(`lightgo package`, docs/learn/26-packaging.md) ships the data next to the executable; a
+`lightgo-package.json` there makes both roots the executable's folder, and the
+compile-time paths are never used.
 
 Tools get the **game root** as the root of their file allowlist
 (`lg_command::ScenePaths`): the editor's File > Open/Save and the scenes'
@@ -197,7 +200,7 @@ writes:
 
 | file | why |
 |---|---|
-| `Cargo.toml` | `lightgo` (client, editor) + `lg_reflect` by path (relative when possible) or git; its own `[workspace]`; dependencies optimized in debug like the engine |
+| `Cargo.toml` | `lightgo` + `lg_reflect` by path (relative when possible) or git; features `client`/`editor` (default on, forwarded to `lightgo`); its own `[workspace]`; dependencies optimized in debug like the engine; `[package.metadata.lightgo]` for `lightgo package` |
 | `Cargo.lock` | a copy of the engine's: the game starts with exactly the dependency versions the engine is built and tested with (a fresh resolve could pick a crate needing a newer Rust); also makes `--offline` builds work |
 | `rust-toolchain.toml` | the engine's Rust version |
 | `src/main.rs` | `game()`, a `Spinner` component and its plugin, `main` = `lightgo::run(game())`, a headless test that the scene loads |
@@ -226,8 +229,9 @@ Everything the engine's apps accept works with the game's subcommands, because t
 `LIGHTGO_LEVEL=scenes/other.json`, `LIGHTGO_SMOKE_TEST_SECS=4`, graphics variables,
 `cargo run -- server --port 27020`, `cargo run -- editor scenes/other.json`.
 
-User settings (graphics, volumes, sensitivity, editor snapping) still live in the
-engine's config folder (`~/.config/lightgo/`), shared by every game for now.
+User settings (graphics, volumes, sensitivity, editor snapping) live in the engine's
+config folder (`~/.config/lightgo/`), shared by every game during development; a
+packaged game uses its own subfolder (`~/.config/lightgo/<id>/`, doc 26).
 
 ## 8. Not there yet (and the plan)
 
@@ -253,6 +257,5 @@ engine's config folder (`~/.config/lightgo/`), shared by every game for now.
   game code only there. A reloadable `dylib` per game was considered and set aside: Rust
   has no stable ABI, so any change to a shared type's layout crashes instead of failing
   to compile.
-- **Packaging** (an executable + data folder / AppImage from the editor): also next.
-  It will set `LIGHTGO_ENGINE_ROOT`-style paths for the copied data and build the server
-  without the windowed features.
+- **Packaging**: done in doc 26 (`lightgo package`, editor File > Package game, MCP
+  `package_game`). Still open: AppImage/installers, signing.

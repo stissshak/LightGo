@@ -1,6 +1,6 @@
 [package]
 name = "lightgo-cli"
-description = "The `lightgo` command line tool: `lightgo new <path>` creates a standalone game project that uses the engine as a library."
+description = "The `lightgo` command line tool: `lightgo new <path>` creates a standalone game project that uses the engine as a library; `lightgo package` builds it for players."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,8 @@ doc = false
 # template files are embedded with `include_str!`, so the binary works from anywhere.)
 [dependencies]
 anyhow.workspace = true
+# `lightgo package` (headless: runs cargo, copies files; links no engine runtime crate).
+lg_package.workspace = true
 
 # The tests load the template's scene with the engine's real loader.
 [dev-dependencies]

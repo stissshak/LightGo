@@ -53,7 +53,8 @@ const SHUTDOWN_LINGER: Duration = Duration::from_millis(200);
 /// # Errors
 /// Bad arguments, a level that cannot be loaded, or a port that cannot be bound.
 pub fn run_server(game: Game, args: Vec<String>) -> Result<()> {
-    lg_core::log_init::init();
+    // Logging; in a packaged game also a log file and crash reports (docs/learn/26).
+    lg_core::ship::init("server");
     // Tracy (only with `--features profile`; a no-op otherwise).
     lg_profile::init("server");
     let game = lg_game::project::install(game);

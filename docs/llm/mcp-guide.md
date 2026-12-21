@@ -195,7 +195,7 @@ override the material too (`null` = keep). Add it the first time, then change it
 
 ### 4.5 Crates, then duplicate a group with `batch`
 
-The short way is the `duplicate` tool (section 4.13): copies with free names, moved by an
+The short way is the `duplicate` tool (section 4.14): copies with free names, moved by an
 offset, one undo step. The long way below spells every copy out: read the originals, then
 spawn copies with new names and shifted translations in one `batch`.
 
@@ -465,7 +465,25 @@ Eight pillars along the south wall (x -9..9, z 9), one recolored, then made tall
 shaft to world y 1.9); the prefab file stores them relative to the root. Prefabs can
 contain instances of other prefabs (a "gate" made of two pillars); a prefab cannot contain itself.
 
-### 4.13 Several entities at once: duplicate, move as a group, show the user
+### 4.13 Package the game for players
+
+Packaging builds the game in release (minutes), so it is a background job: start it, then
+poll. It works offline (no live app needed) on the project folder the server runs in
+(`LIGHTGO_PROJECT_ROOT`).
+
+```json
+{"name": "package_game", "arguments": {"server": true, "archive": "zip"}}
+{"name": "package_status", "arguments": {"job": 1, "wait_secs": 30}}
+```
+
+-> `package_game` answers `{"job": 1, "state": "running"}` at once. Repeat
+`package_status` until `state` is `"done"` (`folder`, `files`, `bytes`, `archive`,
+`warnings`) or `"failed"` (`error`, `log_tail`). Each warning names a scene file and a
+file it references that does not exist: fix it and package again. Only files the scenes
+reference ship; `all_assets: true` ships everything. One job at a time; `out` (default
+`dist`) must be inside the project. Background: `docs/learn/26-packaging.md`.
+
+### 4.14 Several entities at once: duplicate, move as a group, show the user
 
 `duplicate` copies any number of entities in one undo step (names become `crate_1_2`,
 ...; prefab instances stay instances, overrides included) and returns the new ids.

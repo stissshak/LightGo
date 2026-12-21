@@ -147,9 +147,12 @@ impl ContentMemo {
 }
 
 /// `LIGHTGO_HOT_RELOAD`: `1`/`on`/`true` enables, `0`/`off`/`false` disables, unset or
-/// anything else means `default` (editor: on, client and server: off).
+/// anything else means `default` (editor: on, client and server: off). A packaged game
+/// (`lg_core::package`) ignores `default`: off unless the variable turns it on (players do
+/// not edit the game's files while playing, and a watcher costs a thread and file handles).
 #[must_use]
 pub fn enabled(default: bool) -> bool {
+    let default = default && !lg_core::package::is_packaged();
     match std::env::var("LIGHTGO_HOT_RELOAD")
         .unwrap_or_default()
         .trim()

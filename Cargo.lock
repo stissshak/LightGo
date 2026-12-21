@@ -1372,6 +1372,7 @@ dependencies = [
  "lg_game",
  "lg_math",
  "lg_net",
+ "lg_package",
  "lg_platform",
  "lg_profile",
  "lg_remote",
@@ -1398,6 +1399,7 @@ version = "0.1.0"
 dependencies = [
  "env_logger",
  "log",
+ "serde_json",
 ]
 
 [[package]]
@@ -1423,6 +1425,7 @@ dependencies = [
  "lg_engine",
  "lg_game",
  "lg_math",
+ "lg_package",
  "lg_platform",
  "lg_profile",
  "lg_reflect",
@@ -1494,6 +1497,18 @@ dependencies = [
  "lg_math",
  "log",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lg_package"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crc32fast",
+ "flate2",
+ "lg_core",
+ "log",
+ "serde_json",
 ]
 
 [[package]]
@@ -1638,6 +1653,7 @@ dependencies = [
  "lg_engine",
  "lg_game",
  "lg_math",
+ "lg_package",
  "lg_reflect",
 ]
 
@@ -1701,6 +1717,7 @@ dependencies = [
  "lg_engine",
  "lg_game",
  "lg_math",
+ "lg_package",
  "lg_reflect",
  "lg_remote",
  "log",

@@ -160,6 +160,8 @@ pub struct EditorUi {
     pub show_colliders: bool,
     /// The Environment window (sky, ambient light, exposure) is open.
     pub show_environment: bool,
+    /// File > Package game... (`package_dialog.rs`).
+    pub package: crate::package_dialog::PackageDialog,
     /// View > Performance: the perf panel (`perf_panel.rs`).
     pub show_performance: bool,
     /// The fly camera jumped this frame (focus, reset): the renderer's denoiser must drop
@@ -209,6 +211,7 @@ impl Default for EditorUi {
             show_bottom: true,
             show_colliders: false,
             show_environment: false,
+            package: Default::default(),
             show_performance: false,
             camera_cut: false,
             environment_state: InspectorState::default(),
@@ -369,6 +372,7 @@ impl EditorUi {
         self.prefab_bar(ui, doc);
         self.toolbar(ui, doc, &mut req);
         self.status_bar(ui, doc, info);
+        self.package.ui(ui.ctx());
         // Panel sizes come from the saved layout (`settings.rs`); what the user drags
         // them to is measured below and saved when the mouse is released.
         let layout = self.settings.layout.clone();
@@ -936,6 +940,11 @@ impl EditorUi {
                                 .clone()
                                 .unwrap_or_else(|| "scenes/untitled.json".into()),
                         });
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Package game...").clicked() {
+                        self.package.show_window();
                         ui.close();
                     }
                     ui.separator();
