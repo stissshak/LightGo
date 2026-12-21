@@ -237,30 +237,9 @@ pub fn build_overlay(hud: &HudState, size: (u32, u32)) -> Overlay {
     o
 }
 
-/// The top-right label saying which renderer is on screen (docs/learn/27): `REFERENCE
-/// 128 spp` (with the cap, if any) in reference mode, plus `DIFFUSE INDIRECT` in the GI
-/// view; `REAL-TIME DIFFUSE INDIRECT (DDGI)` for the real-time GI view; `None` (no label)
-/// for the normal real-time image. `reference`: the renderer's sample count, `None` when
-/// the reference mode is off.
-#[must_use]
-pub fn render_mode_text(reference: Option<u32>, max_samples: u32, gi_view: bool) -> Option<String> {
-    match (reference, gi_view) {
-        (Some(spp), _) => {
-            let cap = if max_samples > 0 {
-                format!(" / {max_samples}")
-            } else {
-                String::new()
-            };
-            let gi = if gi_view { " | DIFFUSE INDIRECT" } else { "" };
-            Some(format!("REFERENCE {spp}{cap} spp{gi}"))
-        }
-        (None, true) => Some("REAL-TIME | DIFFUSE INDIRECT (DDGI)".to_owned()),
-        (None, false) => None,
-    }
-}
-
-/// Draw [`render_mode_text`] in the top-right corner of a `size` screen, below the perf
-/// overlay's status line (which may run the whole width).
+/// Draw a render mode label (`lg_render::reference::render_mode_label`: "REFERENCE n spp")
+/// in the top-right corner of a `size` screen, below the perf overlay's status line (which
+/// may run the whole width).
 pub fn render_mode_label(o: &mut Overlay, size: (u32, u32), text: &str) {
     let ui = ui_scale(size.1);
     let px = ui as f32;
@@ -496,20 +475,6 @@ mod tests {
     /// All vertex positions of an overlay.
     fn positions(o: &Overlay) -> Vec<Vec2> {
         o.vertices().iter().map(|v| Vec2::from(v.pos)).collect()
-    }
-
-    #[test]
-    fn render_mode_labels() {
-        assert_eq!(render_mode_text(None, 0, false), None);
-        assert_eq!(
-            render_mode_text(Some(37), 0, false).as_deref(),
-            Some("REFERENCE 37 spp")
-        );
-        assert_eq!(
-            render_mode_text(Some(64), 1024, true).as_deref(),
-            Some("REFERENCE 64 / 1024 spp | DIFFUSE INDIRECT")
-        );
-        assert!(render_mode_text(None, 0, true).unwrap().contains("DDGI"));
     }
 
     #[test]

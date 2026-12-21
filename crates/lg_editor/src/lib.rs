@@ -508,7 +508,17 @@ impl App for Editor {
         // it into the game).
         world.insert_resource(MoveConfig::default());
         // Denoiser + debug views (View menu, `set_resource "RenderSettings"`).
-        world.insert_resource(RenderSettings::default());
+        // `LIGHTGO_RENDER_MODE=reference` starts in the reference path tracer (docs/learn/27).
+        let mut render_settings = RenderSettings::default();
+        if let Ok(name) = std::env::var("LIGHTGO_RENDER_MODE") {
+            match lg_engine::RenderMode::from_name(&name) {
+                Some(mode) => render_settings.render_mode = mode,
+                None => {
+                    log::warn!("LIGHTGO_RENDER_MODE={name:?} unknown; one of: realtime, reference")
+                }
+            }
+        }
+        world.insert_resource(render_settings);
         let spawned = lg_game::spawn_level(&mut world, &level)?;
         lg_command::identity::ensure_ids(&mut world);
         log::info!("Loaded {}: {spawned} entit(y/ies)", level_path.display());
@@ -631,10 +641,37 @@ impl App for Editor {
         // the viewport's top-left corner, from the in-process server session.
         let hud = doc.play().map(play::PlaySession::hud_lines);
         let perf_snapshot = ui_state.show_performance.then(|| self.perf.snapshot());
+        // "REFERENCE n spp" (docs/learn/27) in the viewport's top-right corner.
+        let render_label = self.renderer.as_ref().and_then(|r| {
+            lg_render::reference::render_mode_label(
+                r.reference_samples(),
+                r.reference_settings().max_samples,
+                doc.world()
+                    .resource::<RenderSettings>()
+                    .is_some_and(|s| s.debug_view == lg_engine::DebugView::GiIrradiance),
+            )
+        });
         let output = self.egui_ctx.run_ui(raw, |ui| {
             requests = ui_state.show(ui, doc, &info);
             if let Some(snap) = &perf_snapshot {
                 perf_panel::performance_window(ui.ctx(), &mut ui_state.show_performance, snap);
+            }
+            if let Some(label) = &render_label {
+                egui::Area::new(egui::Id::new("render_mode_label"))
+                    .fixed_pos(ui_state.viewport.rect.right_top() + egui::vec2(-8.0, 8.0))
+                    .pivot(egui::Align2::RIGHT_TOP)
+                    .interactable(false)
+                    .show(ui.ctx(), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(label)
+                                    .monospace()
+                                    .color(egui::Color32::from_rgb(255, 217, 77))
+                                    .background_color(egui::Color32::from_black_alpha(160)),
+                            )
+                            .extend(),
+                        );
+                    });
             }
             if let Some(lines) = &hud {
                 let at = ui_state.viewport.rect.left_top() + egui::vec2(8.0, 8.0);
@@ -803,6 +840,7 @@ impl App for Editor {
         renderer.set_denoise_settings(&denoise_settings(doc.world()));
         renderer.set_post_settings(&post_settings(doc.world()));
         renderer.set_gi(&gi_settings(doc.world(), renderer.level_bounds()));
+        renderer.set_reference_settings(&reference_settings(doc.world()));
         let ppp = self.egui_ctx.pixels_per_point();
         // Camera cuts requested *during* this frame (Play/Stop, Focus, Reset camera: UI
         // and remote requests run after `view` was computed above) change what the
@@ -1273,6 +1311,21 @@ fn denoise_settings(world: &World) -> lg_render::DenoiseSettings {
         debug_view: lg_render::DebugView::from_name(s.debug_view.name()).unwrap_or_default(),
         temporal_gradients: s.temporal_gradients,
         reflection_reuse: s.reflection_reuse,
+    }
+}
+
+/// The world's [`RenderSettings`] as the reference path tracer's settings (same mapping as
+/// the client's: the GI irradiance debug view selects "diffuse indirect only").
+fn reference_settings(world: &World) -> lg_render::ReferenceSettings {
+    let s = world
+        .resource::<RenderSettings>()
+        .copied()
+        .unwrap_or_default();
+    lg_render::ReferenceSettings {
+        enabled: s.render_mode == lg_engine::RenderMode::Reference,
+        max_depth: s.reference_max_depth,
+        max_samples: s.reference_max_samples,
+        diffuse_indirect_only: s.debug_view == lg_engine::DebugView::GiIrradiance,
     }
 }
 

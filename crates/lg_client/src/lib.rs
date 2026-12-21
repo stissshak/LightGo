@@ -760,7 +760,7 @@ impl App for Client {
         });
         self.perf.draw(&mut overlay);
         // Which renderer is on screen (reference: how many samples it has averaged).
-        if let Some(label) = hud::render_mode_text(
+        if let Some(label) = lg_render::reference::render_mode_label(
             renderer.reference_samples(),
             renderer.reference_settings().max_samples,
             session

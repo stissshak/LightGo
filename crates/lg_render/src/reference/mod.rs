@@ -71,6 +71,28 @@ impl ReferenceSettings {
     }
 }
 
+/// The on-screen label saying which renderer is shown (the client's top-right corner, the
+/// editor's viewport): `REFERENCE 128 spp` (`/ cap` with a sample cap) in reference mode,
+/// plus `| DIFFUSE INDIRECT` in the GI-only view; `REAL-TIME | DIFFUSE INDIRECT (DDGI)` for
+/// the real-time GI view; `None` (no label) for the normal real-time image. `samples`:
+/// [`crate::Renderer::reference_samples`] (`None` = reference mode off).
+#[must_use]
+pub fn render_mode_label(samples: Option<u32>, max_samples: u32, gi_view: bool) -> Option<String> {
+    match (samples, gi_view) {
+        (Some(spp), _) => {
+            let cap = if max_samples > 0 {
+                format!(" / {max_samples}")
+            } else {
+                String::new()
+            };
+            let gi = if gi_view { " | DIFFUSE INDIRECT" } else { "" };
+            Some(format!("REFERENCE {spp}{cap} spp{gi}"))
+        }
+        (None, true) => Some("REAL-TIME | DIFFUSE INDIRECT (DDGI)".to_owned()),
+        (None, false) => None,
+    }
+}
+
 /// Everything the accumulated image depends on. A frame whose key differs from the
 /// previous one starts the average over (sample 0).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -357,6 +379,20 @@ mod tests {
         let mut sky = header;
         sky.horizon[0] = 0.9;
         assert_ne!(digest(&sky, &light), base);
+    }
+
+    #[test]
+    fn render_mode_labels() {
+        assert_eq!(render_mode_label(None, 0, false), None);
+        assert_eq!(
+            render_mode_label(Some(37), 0, false).as_deref(),
+            Some("REFERENCE 37 spp")
+        );
+        assert_eq!(
+            render_mode_label(Some(64), 1024, true).as_deref(),
+            Some("REFERENCE 64 / 1024 spp | DIFFUSE INDIRECT")
+        );
+        assert!(render_mode_label(None, 0, true).unwrap().contains("DDGI"));
     }
 
     #[test]
