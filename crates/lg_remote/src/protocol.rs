@@ -47,6 +47,7 @@ pub const METHODS: &[&str] = &[
     "pause",
     "step",
     "stop",
+    "editor",
 ];
 
 /// A failed request: machine-readable `kind` plus a message for humans and LLMs.

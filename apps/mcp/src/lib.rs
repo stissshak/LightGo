@@ -500,6 +500,15 @@ impl McpServer {
             Action::Stop => self
                 .app_call("stop", json!({}), CALL_TIMEOUT)
                 .map(ToolOutput::Json),
+            Action::Editor(action) => {
+                let mut params = args.clone();
+                if !params.is_object() {
+                    params = json!({});
+                }
+                params["action"] = json!(action);
+                self.app_call("editor", params, CALL_TIMEOUT)
+                    .map(ToolOutput::Json)
+            }
             Action::GetGameData => game_data::get(self.config.scene_paths.root(), args)
                 .map(ToolOutput::Json)
                 .map_err(|e| ToolError::new("game_data", e)),

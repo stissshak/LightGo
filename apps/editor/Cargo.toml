@@ -17,6 +17,12 @@ path = "launcher.rs"
 lg_editor.workspace = true
 arena.workspace = true
 anyhow.workspace = true
+# The example editor plugin (`spawn_points.rs`) reads the scene and builds commands.
+lg_command.workspace = true
+lg_ecs.workspace = true
+lg_engine.workspace = true
+lg_math.workspace = true
+lg_reflect.workspace = true
 
 [features]
 # `cargo run -p editor --features profile`: CPU and GPU zones in the Tracy profiler (see

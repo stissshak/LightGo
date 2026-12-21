@@ -665,7 +665,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arena",
+ "lg_command",
+ "lg_ecs",
  "lg_editor",
+ "lg_engine",
+ "lg_math",
+ "lg_reflect",
 ]
 
 [[package]]

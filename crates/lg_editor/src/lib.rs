@@ -96,6 +96,9 @@ use lg_remote::{RemoteConfig, RemoteEndpoint, RemoteError};
 use lg_render::{FrameParams, LevelInstance, Renderer, RendererOptions, Viewport};
 
 pub use crate::plugin::{EditorPlugin, GameEditorExt, PluginCx};
+/// The egui version the editor uses: plugins draw with it (`lg_editor::egui`), so they
+/// never pick a different, incompatible egui.
+pub use egui;
 
 use crate::camera::{FlyInput, ViewCamera};
 use crate::doc::Doc;
@@ -398,6 +401,7 @@ impl Editor {
         hooks.source = doc.source.clone();
         hooks.dirty = doc.dirty;
         hooks.selection = self.ui.selection.ids().to_vec();
+        hooks.prefab = doc.prefab_path().map(str::to_owned);
         hooks.selected = self.ui.active().and_then(|id| {
             lg_command::identity::find_by_id(doc.world(), id)
                 .and_then(|e| lg_command::identity::name_of(doc.world(), e))
@@ -405,6 +409,23 @@ impl Editor {
         });
         let (world, history, _) = doc.split();
         endpoint.pump_with_history(world, history, hooks);
+    }
+
+    /// Selection / prefab-document requests from remote tools (after the pump).
+    fn apply_ui_requests(&mut self) {
+        let Some(doc) = self.doc.as_mut() else { return };
+        for req in std::mem::take(&mut self.hooks.ui_requests) {
+            match req {
+                remote::UiRequest::Select(ids) => self.ui.select_many(ids),
+                remote::UiRequest::OpenPrefab(path) => self.ui.open_prefab(doc, &path),
+                remote::UiRequest::ClosePrefab { save } => {
+                    if save && doc.dirty && !self.ui.save_prefab(doc) {
+                        continue; // the error is in the status bar; the prefab stays open
+                    }
+                    self.ui.close_prefab(doc, true);
+                }
+            }
+        }
     }
 
     fn apply_sim_requests(&mut self, window: &Window) {
@@ -704,6 +725,7 @@ impl App for Editor {
         self.perf.phase("tools");
         self.pump_remote();
         self.apply_sim_requests(window);
+        self.apply_ui_requests();
         let screenshot_requests = std::mem::take(&mut self.hooks.screenshots);
         let events = self.doc.as_mut().map(Doc::drain_events).unwrap_or_default();
         self.handle_events(&events);
