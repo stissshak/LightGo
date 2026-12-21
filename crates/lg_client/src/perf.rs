@@ -171,6 +171,7 @@ impl ClientPerf {
             preset: frame.preset.clone(),
             net: self.status.clone(),
             waits: self.waits.clone(),
+            exposure: renderer.exposure_description(),
         });
         let Some(bench) = &mut self.bench else {
             return false;

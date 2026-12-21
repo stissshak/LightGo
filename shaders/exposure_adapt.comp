@@ -1,0 +1,109 @@
+// Auto exposure, step 2 of 2 (docs/learn/30; step 1 is the metering in
+// denoise_composite.comp): turn this frame's luminance histogram into the exposure the
+// *next* frame's composite applies, entirely on the GPU (the CPU never waits for it).
+//
+//   1. mean log2 luminance between the low and high percentiles of the (weighted) pixels:
+//      the darkest part (shadows, black corners) and the brightest (the sun, lamps) do
+//      not drag the exposure around;
+//   2. metered EV = mean - log2(calibration); target EV = clamp(metered, min_ev, max_ev);
+//   3. eye adaptation: EV += (target - EV) * (1 - exp(-dt * speed)), speed_up toward a
+//      brighter scene, speed_down toward a darker one (frame-rate independent);
+//   4. exposure = manual exposure * 2^(compensation - EV); clear the histogram.
+//
+// One workgroup of 64 invocations, one per bin. The percentile walk is serial (64 steps,
+// a few microseconds): simpler to read than a parallel prefix sum and exactly the CPU
+// copy's loop (exposure/math.rs `histogram_mean_log2`, `adapt`, `exposure_multiplier`).
+#version 460
+
+#define DENOISE_SET 0
+#include "gbuffer.glsl"
+#include "exposure_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Must match ExposurePush in exposure/pass.rs (48 bytes).
+layout(push_constant) uniform ExposurePush {
+    float dt;            // seconds since the last frame (render time: wall clock is fine)
+    float exposure;      // manual exposure = the multiplier at EV 0
+    float compensation;  // EV
+    float min_ev;
+    float max_ev;
+    float speed_up;      // 1/s toward a brighter scene
+    float speed_down;    // 1/s toward a darker scene
+    float low_percent;   // 0..100
+    float high_percent;  // 0..100
+    uint flags;          // EXPOSURE_FLAG_*
+    uint pad0;
+    uint pad1;
+} pc;
+
+// Jump straight to the target (first Auto frame, new level): no fade in from a stale EV.
+const uint EXPOSURE_FLAG_RESET = 1u;
+// Keep the EV (reference mode, docs/learn/27: the reference image must be shown with the
+// same exposure as the real-time one at that spot); still apply the manual exposure and
+// compensation, which may change.
+const uint EXPOSURE_FLAG_FROZEN = 2u;
+
+shared uint s_bins[EXPOSURE_BINS];
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    s_bins[lane] = exposure_histogram[lane];
+    // Clear for the next frame's metering (our copy is in shared memory now).
+    exposure_histogram[lane] = 0u;
+    memoryBarrierShared();
+    barrier();
+    if (lane != 0u) {
+        return;
+    }
+    float total = 0.0;
+    for (uint b = 0u; b < EXPOSURE_BINS; ++b) {
+        total += float(s_bins[b]);
+    }
+    float current = exposure_ev;
+    bool reset = (pc.flags & EXPOSURE_FLAG_RESET) != 0u;
+    bool frozen = (pc.flags & EXPOSURE_FLAG_FROZEN) != 0u;
+    float ev = current;
+    if (!frozen && total > 0.0) {
+        // Percentile window [lo, hi] of the total weight; a bin straddling a cut counts
+        // with the part inside.
+        float low = clamp(pc.low_percent, 0.0, 100.0);
+        float lo = total * low / 100.0;
+        float hi = total * max(clamp(pc.high_percent, 0.0, 100.0), low) / 100.0;
+        float below = 0.0;
+        float sum = 0.0;
+        float count = 0.0;
+        int at_lo = -1;
+        for (uint b = 0u; b < EXPOSURE_BINS; ++b) {
+            float c = float(s_bins[b]);
+            float inside = clamp(below + c, lo, hi) - clamp(below, lo, hi);
+            sum += inside * exposure_bin_center(b);
+            count += inside;
+            if (at_lo < 0 && c > 0.0 && below + c >= lo) {
+                at_lo = int(b);
+            }
+            below += c;
+        }
+        float mean = count > 0.0 ? sum / count : exposure_bin_center(uint(max(at_lo, 0)));
+        float metered = mean - log2(EXPOSURE_CALIBRATION);
+        float target = clamp(metered, pc.min_ev, pc.max_ev);
+        exposure_metered_ev = metered;
+        exposure_target_ev = target;
+        if (reset) {
+            ev = target;
+        } else {
+            float speed = target > current ? pc.speed_up : pc.speed_down;
+            float dt = clamp(pc.dt, 0.0, EXPOSURE_MAX_DT);
+            ev = current + (target - current) * (1.0 - exp(-dt * max(speed, 0.0)));
+        }
+    } else if (reset) {
+        // Nothing metered on the first frame (a debug view): start at EV 0, in range.
+        ev = clamp(0.0, pc.min_ev, pc.max_ev);
+        exposure_target_ev = ev;
+        exposure_metered_ev = ev;
+    }
+    // No clamp of `ev` itself: when the range changes (walking into an ExposureZone, the
+    // inspector) the target moves and the EV adapts to it smoothly, like any change.
+    exposure_ev = ev;
+    exposure_value = max(pc.exposure, 0.0) * exp2(pc.compensation - ev);
+}

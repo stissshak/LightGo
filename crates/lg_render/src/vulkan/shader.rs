@@ -46,6 +46,9 @@ pub const DENOISE_REFLECT_COMP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/denoise_reflect.comp.spv"));
 pub const DENOISE_COMPOSITE_COMP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/denoise_composite.comp.spv"));
+/// Auto exposure: the histogram -> exposure step (docs/learn/30, `exposure/pass.rs`).
+pub const EXPOSURE_ADAPT_COMP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/exposure_adapt.comp.spv"));
 /// SPIR-V of the anti-aliasing / upscaling / sharpening passes (`shaders/post_*.comp`,
 /// see `post/pass.rs`).
 pub const POST_TAA_COMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/post_taa.comp.spv"));

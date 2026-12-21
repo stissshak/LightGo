@@ -69,6 +69,10 @@ const BINDINGS: [(u32, u32); 14] = [
     (13, 1), // refl_weight
 ];
 
+/// Binding of the auto exposure state buffer (`ExposureState` in `gbuffer.glsl`; not an
+/// image, so not in [`BINDINGS`]).
+pub const EXPOSURE_BINDING: u32 = 14;
+
 /// `filter_img` indices of the two scratch images.
 pub const PING: u32 = 2;
 pub const PONG: u32 = 3;
@@ -115,6 +119,13 @@ pub const FLAG_GRADIENT: u32 = 2;
 /// `flags` bit (temporal pass): the reflection resolve pass wrote the specular (with the
 /// reused neighbor rays) and the smoothed hit distance into `filter_img[PONG]`.
 pub const FLAG_RESOLVED: u32 = 4;
+/// `flags` bit (composite): apply the GPU's adapted exposure (auto exposure,
+/// docs/learn/30) instead of [`DenoisePush::exposure`].
+pub const FLAG_AUTO_EXPOSURE: u32 = 8;
+/// `flags` bit (composite): add every pixel's luminance to the exposure histogram.
+pub const FLAG_METER: u32 = 16;
+/// `flags` bit (composite): meter center-weighted (else every pixel the same).
+pub const FLAG_METER_CENTER: u32 = 32;
 
 impl DenoisePush {
     pub const SIZE: u32 = 64 + 64 + 64 + 16 + 16;
@@ -383,6 +394,13 @@ impl Denoiser {
                     .descriptor_count(count)
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
+            // The auto exposure state: a storage *buffer* (docs/learn/30), written once by
+            // `write_exposure_buffer` (it never changes size, unlike the images).
+            .chain([vk::DescriptorSetLayoutBinding::default()
+                .binding(EXPOSURE_BINDING)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)])
             .collect();
         let total: u32 = BINDINGS.iter().map(|&(_, c)| c).sum();
         // SAFETY: valid device and create infos. Every handle is stored in `this` right
@@ -403,9 +421,14 @@ impl Denoiser {
                     .push_constant_ranges(&push),
                 None,
             )?;
-            let sizes = [vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(total)];
+            let sizes = [
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_IMAGE)
+                    .descriptor_count(total),
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1),
+            ];
             this.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .max_sets(1)
@@ -481,6 +504,24 @@ impl Denoiser {
         // and live until the next `write_set` (the renderer replaces images only while
         // the device is idle, then rewrites the set).
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    /// Point binding 14 at the auto exposure state buffer (`exposure/pass.rs`). Once,
+    /// right after creation, before any frame uses the set.
+    pub fn write_exposure_buffer(&self, buffer: vk::Buffer) {
+        let info = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let write = [vk::WriteDescriptorSet::default()
+            .dst_set(self.set)
+            .dst_binding(EXPOSURE_BINDING)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&info)];
+        // SAFETY: the set is not in use by the GPU yet (called during renderer creation)
+        // and the buffer is valid. The Renderer keeps the buffer alive as long as frames
+        // may use the set, and drops both only once the device is idle.
+        unsafe { self.device.update_descriptor_sets(&write, &[]) };
     }
 
     /// Record one pass over `extent` pixels.
@@ -611,6 +652,31 @@ mod tests {
         assert_eq!((f(192), f(196), f(200)), (7.0, 8.0, 9.0));
         // vec4 reflect_params at 208.
         assert_eq!((f(208), f(212), f(216)), (0.001, 8.0, 42.0));
+    }
+
+    #[test]
+    fn composite_exposure_flags_match_glsl() {
+        let glsl = include_str!("../../../../shaders/denoise_composite.comp");
+        for (name, value) in [
+            ("FLAG_AUTO_EXPOSURE", FLAG_AUTO_EXPOSURE),
+            ("FLAG_METER", FLAG_METER),
+            ("FLAG_METER_CENTER", FLAG_METER_CENTER),
+        ] {
+            assert!(
+                glsl.contains(&format!("const uint {name} = {value}u;")),
+                "{name}"
+            );
+        }
+        // Distinct from the other passes' bits.
+        let all = [
+            FLAG_RESET,
+            FLAG_GRADIENT,
+            FLAG_RESOLVED,
+            FLAG_AUTO_EXPOSURE,
+            FLAG_METER,
+            FLAG_METER_CENTER,
+        ];
+        assert_eq!(all.iter().fold(0, |a, b| a | b).count_ones(), 6);
     }
 
     #[test]

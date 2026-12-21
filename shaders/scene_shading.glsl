@@ -87,7 +87,9 @@ layout(set = 0, binding = 13, std430) readonly buffer BlueNoise { uint stbn[]; }
 
 layout(set = 0, binding = 5, std430) readonly buffer Lighting {
     vec4 env_zenith;          // rgb: sky straight up; w: exposure
-    vec4 env_horizon;         // rgb: sky at the horizon; w: ambient intensity
+    vec4 env_horizon;         // rgb: sky at the horizon; w: sky light strength (the ambient
+                              // intensity; 0 with Environment.sky_light off, docs/learn/30):
+                              // scales every term where the sky *lights* something
     vec4 env_ground;          // rgb: background below the horizon
     vec4 env_ambient_sky;     // rgb: ambient light from above
     vec4 env_ambient_ground;  // rgb: ambient light from below
@@ -225,7 +227,10 @@ vec3 sky(vec3 dir) {
 // Light arriving from the sky dome onto a surface with world normal n, approximated as a
 // blend between "sky color" (normal points up) and "bounce from the ground" (points down).
 // This is the classic hemisphere light: two colors and a lerp, no rays. With GI on it is
-// only the fallback outside the probe volume (see diffuse_indirect).
+// only the fallback *outside* the probe volume (indirect_light below; inside, the probes
+// already see the real sky through their rays, so adding this too would count the sky
+// twice), and where no probe is usable yet (right after a reset). Zero for levels without
+// sky light (Environment.sky_light, docs/learn/30).
 vec3 hemisphere_ambient(vec3 n) {
     return mix(env_ambient_ground.rgb, env_ambient_sky.rgb, n.y * 0.5 + 0.5) * env_horizon.w;
 }

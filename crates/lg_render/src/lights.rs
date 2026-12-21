@@ -111,6 +111,10 @@ pub struct Environment {
     /// Shadow rays per light per pixel (1..=8) for soft shadows. Lights without a size,
     /// and lights that barely reach a pixel, always use one.
     pub shadow_samples: u32,
+    /// The sky lights the scene (docs/learn/30). Off: no hemisphere ambient, and every
+    /// secondary ray that leaves the level (GI probe rays, reflection rays, the reference
+    /// path tracer's bounces) sees black instead of the sky. Camera rays still show it.
+    pub sky_light: bool,
 }
 
 /// Default of [`Environment::shadow_samples`] (2 since the denoiser: see
@@ -130,6 +134,7 @@ impl Default for Environment {
             ambient_intensity: 1.0,
             exposure: 0.6,
             shadow_samples: DEFAULT_SHADOW_SAMPLES,
+            sky_light: true,
         }
     }
 }
@@ -248,9 +253,13 @@ impl LightingState {
             .map_or(u32::MAX, |i| i as u32);
         GpuLightingHeader {
             zenith: env.zenith_color.extend(env.exposure.max(0.0)).to_array(),
+            // w: the sky light's strength. Every shader term in which the sky *lights*
+            // something reads it (hemisphere ambient, the sky seen by probe, reflection
+            // and reference rays, rough reflections of the sky); camera rays drawing the
+            // sky do not. So `sky_light: false` is one zero here.
             horizon: env
                 .horizon_color
-                .extend(env.ambient_intensity.max(0.0))
+                .extend(sky_light_strength(env))
                 .to_array(),
             ground: env.ground_color.extend(0.0).to_array(),
             ambient_sky: env.ambient_sky_color.extend(0.0).to_array(),
@@ -262,6 +271,16 @@ impl LightingState {
                 env.shadow_samples.clamp(1, MAX_SHADOW_SAMPLES),
             ],
         }
+    }
+}
+
+/// The `env_horizon.w` the shaders get: the ambient intensity, or 0 without sky light.
+#[must_use]
+pub fn sky_light_strength(env: &Environment) -> f32 {
+    if env.sky_light {
+        env.ambient_intensity.max(0.0)
+    } else {
+        0.0
     }
 }
 
@@ -328,6 +347,32 @@ mod tests {
         assert_eq!(sun.position[3], 0.0);
         assert!(sun.direction[3].is_finite());
         assert_eq!(&sun.params[..2], &[-1.0, 1.0]);
+    }
+
+    #[test]
+    fn sky_light_off_zeroes_the_sky_light_strength_only() {
+        let mut state = LightingState::new();
+        let mut out = Vec::new();
+        let env = Environment {
+            ambient_intensity: 0.35,
+            ..Environment::default()
+        };
+        state.set(&[], &env);
+        let lit = state.encode(0, &mut out);
+        assert_eq!(lit.horizon[3], 0.35, "ambient intensity in horizon.w");
+        state.set(
+            &[],
+            &Environment {
+                sky_light: false,
+                ..env
+            },
+        );
+        let dark = state.encode(0, &mut out);
+        assert_eq!(dark.horizon[3], 0.0, "no sky light at all");
+        // The sky's colors (what camera rays show) and the exposure are untouched.
+        assert_eq!(dark.horizon[..3], lit.horizon[..3]);
+        assert_eq!(dark.zenith, lit.zenith);
+        assert_eq!(dark.ground, lit.ground);
     }
 
     #[test]

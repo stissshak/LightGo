@@ -45,6 +45,8 @@
 use lg_ecs::{Entity, World};
 use lg_math::{Quat, Transform, Vec3};
 
+use crate::exposure::{self, ExposureMode, Metering};
+
 /// The old hard-coded sun's direction *toward* the sun (about 45 degrees up, from the
 /// +X/+Z quadrant). The default "Sun" entity points its -Z axis the opposite way.
 pub const DEFAULT_SUN_TOWARD: Vec3 = Vec3::new(0.55, 0.70, 0.45);
@@ -184,11 +186,14 @@ pub struct Environment {
     pub ambient_sky_color: Vec3,
     /// Ambient light from below (surfaces facing down: light bounced off the ground).
     pub ambient_ground_color: Vec3,
-    /// Multiplies both ambient colors (0 = only direct light: pitch-black shadows).
+    /// Multiplies both ambient colors and the sky seen by bounce and reflection rays
+    /// (0 = only direct light: pitch-black shadows).
     #[reflect(range(0.0, 100.0))]
     pub ambient_intensity: f32,
     /// Brightness multiplier before tonemapping, like a camera's exposure (x2 = one
-    /// stop, +1 EV, brighter; 0 = black).
+    /// stop, +1 EV, brighter; 0 = black). The exposure in Manual mode; in Auto mode the
+    /// exposure of a scene that meters EV 0 (the baseline the compensation and the
+    /// metering adjust).
     #[reflect(range(0.0, 1000.0))]
     pub exposure: f32,
     /// Shadow rays per light per pixel for soft shadows (1..8): more = smoother
@@ -196,6 +201,40 @@ pub struct Environment {
     /// reach a pixel always use 1. Rendering only (a quality/speed trade-off of the look).
     #[reflect(range(1, 8))]
     pub shadow_samples: u32,
+    /// The sky lights the level: the flat ambient outside the GI volume (or with GI off),
+    /// and the sky color that GI probe rays, reflection rays and the reference path
+    /// tracer's bounces see when they leave the level. Off for closed indoor levels
+    /// (Godot's "Read Sky Light" off): only lights and emissive surfaces light the level,
+    /// so no sky light can leak in. Camera rays still show the sky.
+    pub sky_light: bool,
+    /// Manual: `exposure` always. Auto: eye adaptation, the renderer meters the image
+    /// and adapts toward it within exposure_min_ev..exposure_max_ev (docs/learn/30).
+    pub exposure_mode: ExposureMode,
+    /// Auto: exposure compensation in EV (+1 = twice as bright, -1 = half).
+    #[reflect(range(-10.0, 10.0))]
+    pub exposure_compensation: f32,
+    /// Auto: the darkest scene brightness, in EV (0 = the default daylight level, -2 =
+    /// four times darker), that is still corrected. Darker scenes stay darker. Equal to
+    /// exposure_max_ev = locked exposure.
+    #[reflect(range(-16.0, 16.0))]
+    pub exposure_min_ev: f32,
+    /// Auto: the brightest scene brightness, in EV, that is still corrected.
+    #[reflect(range(-16.0, 16.0))]
+    pub exposure_max_ev: f32,
+    /// Auto: adaptation speed (1/s) toward a brighter scene (higher = faster).
+    #[reflect(range(0.01, 100.0))]
+    pub exposure_speed_up: f32,
+    /// Auto: adaptation speed (1/s) toward a darker scene.
+    #[reflect(range(0.01, 100.0))]
+    pub exposure_speed_down: f32,
+    /// Auto: which pixels count (Average, or CenterWeighted: the screen center more).
+    pub exposure_metering: Metering,
+    /// Auto: ignore this percentage of the darkest pixels (0..100).
+    #[reflect(range(0.0, 100.0))]
+    pub exposure_low_percent: f32,
+    /// Auto: ignore the pixels above this percentile, the brightest (0..100).
+    #[reflect(range(0.0, 100.0))]
+    pub exposure_high_percent: f32,
 }
 
 impl Default for Environment {
@@ -213,6 +252,16 @@ impl Default for Environment {
             // raw ones; the second ray halves how much it leans on history (less lag when
             // lights or shadow casters move) for ~0.1 ms at 720p in lights_demo.
             shadow_samples: 2,
+            sky_light: true,
+            exposure_mode: ExposureMode::Manual,
+            exposure_compensation: 0.0,
+            exposure_min_ev: exposure::DEFAULT_MIN_EV,
+            exposure_max_ev: exposure::DEFAULT_MAX_EV,
+            exposure_speed_up: exposure::DEFAULT_SPEED_UP,
+            exposure_speed_down: exposure::DEFAULT_SPEED_DOWN,
+            exposure_metering: Metering::CenterWeighted,
+            exposure_low_percent: exposure::DEFAULT_LOW_PERCENT,
+            exposure_high_percent: exposure::DEFAULT_HIGH_PERCENT,
         }
     }
 }

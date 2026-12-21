@@ -47,14 +47,16 @@ use crate::denoise::history::{
     FrameState, History, KeySpace, MotionTracker, ResetReason, affine_rows,
 };
 use crate::denoise::pass::{
-    DEPTH_NORMAL_FORMAT, DenoiseImages, DenoisePush, Denoiser, FLAG_GRADIENT, FLAG_RESET,
-    FLAG_RESOLVED, MOTION_FORMAT, PING, PONG, Pass, record_compute_barrier,
+    DEPTH_NORMAL_FORMAT, DenoiseImages, DenoisePush, Denoiser, FLAG_AUTO_EXPOSURE, FLAG_GRADIENT,
+    FLAG_METER, FLAG_METER_CENTER, FLAG_RESET, FLAG_RESOLVED, MOTION_FORMAT, PING, PONG, Pass, record_compute_barrier,
 };
 use crate::denoise::{DenoiseSettings, MAX_HISTORY, MOMENTS_ALPHA, math as dmath};
 use crate::dynamic::{
     DynamicInstance, DynamicMeshes, FrameInstances, GpuInstanceData, MaterialDesc, MeshHandle,
     grown_capacity,
 };
+use crate::exposure::pass::{ExposurePass, ExposurePush};
+use crate::exposure::{AutoExposure, ExposureReadout, Metering};
 use crate::gi::GiSettings;
 use crate::gi::pass::{GiResources, GiState};
 use crate::gpu_timer::{GpuPassTime, GpuTimer, PassAccumulator};
@@ -230,6 +232,10 @@ pub struct Renderer {
     /// Anti-aliasing / upscaling / sharpening pipelines, set and lookup textures (before
     /// `denoiser`: its pipeline layout uses the denoiser's set layout too).
     post: PostProcessor,
+    /// Auto exposure: state buffer, adapt pipeline, readbacks (docs/learn/30). Before
+    /// `denoiser`: its pipeline layout uses the denoiser's set layout, whose binding 14
+    /// points at its buffer.
+    exposure: ExposurePass,
     /// The denoiser's pipelines and descriptor set (after `trace_pass`, whose pipeline
     /// layout uses its set layout).
     denoiser: Denoiser,
@@ -270,6 +276,17 @@ pub struct Renderer {
     reference_settings: ReferenceSettings,
     /// What the reference accumulation image holds (and when to restart it).
     accumulator: Accumulator,
+    /// Auto exposure settings ([`Renderer::set_auto_exposure`]); `None` = Manual.
+    auto_exposure: Option<AutoExposure>,
+    /// The next adapt pass jumps to its target (first Auto frame, new level).
+    exposure_reset: bool,
+    /// The GPU's exposure state has been computed from a metered frame at least once:
+    /// the composite may apply it (until then it applies the manual exposure).
+    exposure_valid: bool,
+    /// When the last adapt pass was recorded (its `dt`; render time, wall clock).
+    exposure_last: Option<Instant>,
+    /// The newest state the GPU copied out ([`Renderer::exposure_readout`]).
+    exposure_readout: Option<ExposureReadout>,
     /// Bumped whenever meshes, materials or textures change (`load_scene`,
     /// `append_library`, `add_mesh`): part of the reference image's key.
     scene_generation: u64,
@@ -375,6 +392,8 @@ impl Renderer {
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         let denoiser = Denoiser::new(&device)?;
+        let exposure = ExposurePass::new(&device, &allocator, denoiser.set_layout, FRAMES_IN_FLIGHT)?;
+        denoiser.write_exposure_buffer(exposure.state.buffer);
         let post = PostProcessor::new(&device, &allocator, denoiser.set_layout)?;
         let trace_pass = TracePass::new(
             &device,
@@ -411,6 +430,7 @@ impl Renderer {
             trace_pass,
             raster_pass,
             post,
+            exposure,
             denoiser,
             gpu_timer,
             pass_times: PassAccumulator::default(),
@@ -428,6 +448,11 @@ impl Renderer {
             motion: MotionTracker::default(),
             reference_settings: ReferenceSettings::default(),
             accumulator: Accumulator::default(),
+            auto_exposure: None,
+            exposure_reset: true,
+            exposure_valid: false,
+            exposure_last: None,
+            exposure_readout: None,
             scene_generation: 0,
             level_keys: Vec::new(),
             frame_instances,
@@ -581,6 +606,41 @@ impl Renderer {
     /// if more are given).
     pub fn set_lighting(&mut self, lights: &[Light], environment: &Environment) {
         self.lighting.set(lights, environment);
+    }
+
+    /// Manual exposure (`None`: `Environment::exposure`, as always) or automatic exposure
+    /// ("eye adaptation", docs/learn/30) with these settings, from the next frame on.
+    /// Cheap: call it every frame. Auto meters every frame on the GPU and adapts over time;
+    /// switching it on starts at the metered value (no fade-in). In reference mode
+    /// (docs/learn/27) the EV is frozen at the real-time value, so both images of a spot
+    /// use the same exposure.
+    pub fn set_auto_exposure(&mut self, settings: Option<&AutoExposure>) {
+        if settings.is_some() && self.auto_exposure.is_none() {
+            self.exposure_reset = true;
+            self.exposure_valid = false;
+            self.exposure_last = None;
+        }
+        if settings.is_none() {
+            self.exposure_readout = None;
+        }
+        self.auto_exposure = settings.copied();
+    }
+
+    /// What the auto exposure did a couple of frames ago (multiplier, EV, target), `None`
+    /// in manual mode or before the first readback.
+    #[must_use]
+    pub fn exposure_readout(&self) -> Option<ExposureReadout> {
+        self.auto_exposure.and(self.exposure_readout)
+    }
+
+    /// [`Renderer::exposure_readout`] in words, for overlays (manual: the multiplier).
+    #[must_use]
+    pub fn exposure_description(&self) -> String {
+        crate::exposure::describe(
+            self.auto_exposure.is_some(),
+            self.lighting.exposure(),
+            self.exposure_readout().as_ref(),
+        )
     }
 
     /// Set the global illumination (DDGI probes, docs/learn/20) drawn from now on. Cheap:
@@ -769,6 +829,8 @@ impl Renderer {
         self.motion.clear();
         self.history.invalidate();
         self.gi.invalidate();
+        // ...and a new level is a new scene to adapt to: jump, do not fade.
+        self.exposure_reset = true;
         self.scene_generation += 1;
         Ok(())
     }
@@ -921,6 +983,10 @@ impl Renderer {
                     _ => self.wait_stats.post_gpu += t,
                 }
             }
+        }
+        // ...and the auto exposure state this slot's last frame copied out.
+        if let Some(readout) = self.exposure.read(self.frame_index) {
+            self.exposure_readout = Some(readout);
         }
         // Same moment for the lights: this slot's lighting buffer is free to overwrite.
         let header = self
@@ -1318,6 +1384,25 @@ impl Renderer {
         }
         record_compute_barrier(device, cmd);
         let exposure = self.lighting.exposure();
+        // Auto exposure (docs/learn/30): apply the GPU's adapted value once it exists;
+        // meter only the real-time image (the reference's noisy first samples must not
+        // move the exposure: it is frozen there, see below).
+        let exposure_flags = match self.auto_exposure {
+            Some(auto) => {
+                (if self.exposure_valid { FLAG_AUTO_EXPOSURE } else { 0 })
+                    | if reference {
+                        0
+                    } else {
+                        FLAG_METER
+                            | if auto.metering == Metering::CenterWeighted {
+                                FLAG_METER_CENTER
+                            } else {
+                                0
+                            }
+                    }
+            }
+            None => 0,
+        };
         record_denoise(
             &self.denoiser,
             device,
@@ -1330,7 +1415,8 @@ impl Renderer {
                 // FLAG_GRADIENT: record_denoise reconstructs the gradient image the
                 // gradient pass wrote, and the temporal pass uses it.
                 flags: if reset.is_some() { FLAG_RESET } else { 0 }
-                    | if gradients { FLAG_GRADIENT } else { 0 },
+                    | if gradients { FLAG_GRADIENT } else { 0 }
+                    | exposure_flags,
                 temporal_alpha: settings.temporal_alpha,
                 moments_alpha: MOMENTS_ALPHA.max(settings.temporal_alpha),
                 exposure,
@@ -1361,8 +1447,52 @@ impl Renderer {
             },
             traced,
         );
-        // The composite wrote the scene image; the post passes sample it.
+        // The composite wrote the scene image; the post passes sample it. (And the
+        // exposure histogram, which the adapt pass reads.)
         record_compute_barrier(device, cmd);
+        if let Some(auto) = self.auto_exposure {
+            // Eye adaptation for the next frame: the histogram this composite filled ->
+            // the exposure the next composite applies. Render code: wall-clock dt is fine.
+            let now = Instant::now();
+            let dt = self
+                .exposure_last
+                .map_or(0.0, |last| (now - last).as_secs_f32());
+            self.exposure_last = Some(now);
+            // Reference mode: frozen (the EV the real-time image had at this spot). A
+            // pending reset waits for the next real-time frame, which meters.
+            let frozen = reference;
+            let flags = if frozen {
+                crate::exposure::pass::FLAG_FROZEN
+            } else if self.exposure_reset {
+                crate::exposure::pass::FLAG_RESET
+            } else {
+                0
+            };
+            self.exposure.record(
+                cmd,
+                self.denoiser.set,
+                &ExposurePush {
+                    dt,
+                    exposure,
+                    compensation: auto.compensation,
+                    min_ev: auto.min_ev,
+                    max_ev: auto.max_ev,
+                    speed_up: auto.speed_up,
+                    speed_down: auto.speed_down,
+                    low_percent: auto.low_percent,
+                    high_percent: auto.high_percent,
+                    flags,
+                },
+                self.frame_index,
+            );
+            if !frozen {
+                self.exposure_reset = false;
+                self.exposure_valid = true;
+            }
+            if let Some(timer) = &mut self.gpu_timer {
+                timer.mark(cmd, self.frame_index, "exposure");
+            }
+        }
 
         // 3b'. Anti-aliasing, upscaling to the output size, sharpening.
         let gbuffer_image = |image: &Image, format| UpscaleImage {

@@ -61,6 +61,18 @@ layout(set = DENOISE_SET, binding = 11, rg32ui) uniform uimage2D gb_visibility;
 // its length is lit_specular.a (the hit distance).
 layout(set = DENOISE_SET, binding = 12, rgba16f) uniform image2D refl_sample;
 layout(set = DENOISE_SET, binding = 13, rgba16f) uniform image2D refl_weight;
+// Auto exposure (docs/learn/30, exposure/pass.rs): a buffer, not an image. The composite
+// meters each pixel into `exposure_histogram` (when metering) and, in Auto mode, applies
+// `exposure_value` instead of the push constant; exposure_adapt.comp turns the histogram
+// into the next exposure and clears it. Lives on the GPU only: no CPU round trip, no
+// stall (the CPU gets a copy two frames later, for the overlay).
+layout(set = DENOISE_SET, binding = 14, std430) buffer ExposureState {
+    float exposure_value;       // multiplier before tone mapping (Auto)
+    float exposure_ev;          // adapted EV
+    float exposure_target_ev;   // this frame's target EV (clamped meter reading)
+    float exposure_metered_ev;  // the meter's reading before the clamp
+    uint exposure_histogram[64];
+};
 
 // Octahedral normal encoding (CPU copy and tests: denoise/math.rs `oct_encode`). A unit
 // vector has two degrees of freedom; this stores it as two numbers in [-1, 1] with even
