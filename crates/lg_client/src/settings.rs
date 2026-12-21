@@ -37,7 +37,7 @@
 
 use std::path::{Path, PathBuf};
 
-use lg_engine::{AntiAliasing, QualityPreset, RenderSettings};
+use lg_engine::{AntiAliasing, DebugView, QualityPreset, RenderSettings};
 use serde_json::{Value, json};
 
 /// The settings file's name inside the config folder.
@@ -404,6 +404,23 @@ pub fn cycle_aa(settings: &mut RenderSettings) {
 /// F6: the next render scale step (a custom scale goes to native first).
 pub fn cycle_scale(settings: &mut RenderSettings) {
     settings.render_scale = next_of(&SCALE_STEPS, settings.render_scale);
+}
+
+/// F7: real-time <-> reference path tracer (docs/learn/27), same camera. Not saved: a
+/// comparison tool, not a graphics option.
+pub fn toggle_render_mode(settings: &mut RenderSettings) {
+    settings.render_mode = settings.render_mode.toggled();
+}
+
+/// F8: the "diffuse indirect only" view on and off (the `GiIrradiance` debug view: the
+/// DDGI probes' light in real-time mode, the path traced diffuse indirect light in
+/// reference mode), to compare global illumination alone. Not saved.
+pub fn toggle_gi_view(settings: &mut RenderSettings) {
+    settings.debug_view = if settings.debug_view == DebugView::GiIrradiance {
+        DebugView::Final
+    } else {
+        DebugView::GiIrradiance
+    };
 }
 
 /// The perf overlay mode in the settings file's `hud` section,

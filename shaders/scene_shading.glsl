@@ -136,6 +136,21 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Ind
 const float KIND_DIRECTIONAL = 0.0;
 const float KIND_SPOT = 2.0;
 
+#ifdef REFERENCE_PUSH
+// --- Push constants of the reference path tracer (reference_pt.comp; must match
+// ReferencePush in reference/pass.rs). The shared code below only reads `lod_bias`. ---
+layout(push_constant) uniform PushConstants {
+    mat4 inv_view;        // camera space -> world space
+    mat4 inv_proj;        // clip space -> camera space (unjittered)
+    uvec2 render_size;    // pixels to trace, from the image's top-left
+    float pixel_spread;   // radians one pixel spans (ray cone texture LOD)
+    float lod_bias;       // added to every texture LOD (0 in reference mode)
+    uint sample_index;    // samples already accumulated (0 = start over)
+    uint max_depth;       // bounces
+    uint flags;           // REF_FLAG_* (reference_pt.comp)
+    uint parity;          // which copy of the double-buffered G-buffer images to write
+} pc;
+#else
 // --- Push constants (must match TracePushConstants in trace_pass.rs) ---
 layout(push_constant) uniform PushConstants {
     mat4 inv_view;        // camera space -> world space (the camera's own transform)
@@ -162,6 +177,7 @@ layout(push_constant) uniform PushConstants {
     float reflection_bias;
     float pad0;
 } pc;
+#endif  // REFERENCE_PUSH
 
 const float PI = 3.14159265358979;
 
@@ -669,6 +685,7 @@ void store_gradient(ivec2 stratum, vec4 value) {
     imageStore(filter_img[GRADIENT_OUT], stratum, value);
 }
 
+#ifndef REFERENCE_PUSH
 // The gradient sample of this frame's surface at `pixel` (see above).
 void gradient_pass(ivec2 stratum, ivec2 pixel, vec3 hit, vec3 g, vec3 v, Surface s,
                    float cone_width, InstanceData idata, int mesh) {
@@ -700,6 +717,7 @@ void gradient_pass(ivec2 stratum, ivec2 pixel, vec3 hit, vec3 g, vec3 v, Surface
     float new_l = luminance(diffuse);
     store_gradient(stratum, vec4(abs(new_l - old_l), max(new_l, old_l), 1.0, 0.0));
 }
+#endif  // !REFERENCE_PUSH
 
 #ifdef RASTER_PRIMARY
 // --- Raster primary visibility (docs/learn/18) ---

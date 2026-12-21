@@ -80,6 +80,77 @@ pub struct RenderSettings {
     /// Draw the GI probes as small spheres showing the light each one stores (a debug
     /// view on top of the image; dark red = a probe disabled because it is inside a wall).
     pub gi_probes: bool,
+    /// RealTime (the game's renderer) or Reference: a progressive path tracer at the same
+    /// camera, the ground truth to compare the real-time image with (noise vanishes as
+    /// samples accumulate; any change restarts it). With `debug_view` = GiIrradiance both
+    /// show the diffuse indirect light alone. Client: F7 (F8 toggles that view), or
+    /// `LIGHTGO_RENDER_MODE=reference`; editor: View menu. docs/learn/27.
+    pub render_mode: RenderMode,
+    /// Reference mode: most bounces of a path, 1..64 (1 = direct light only). Russian
+    /// roulette ends most paths much earlier.
+    #[reflect(range(1, 64))]
+    pub reference_max_depth: u32,
+    /// Reference mode: stop after this many samples per pixel (0 = never stop).
+    #[reflect(range(0, 1_000_000))]
+    pub reference_max_samples: u32,
+}
+
+/// The default [`RenderSettings::reference_max_depth`] (same as
+/// `lg_render::reference::DEFAULT_MAX_DEPTH`).
+pub const DEFAULT_REFERENCE_MAX_DEPTH: u32 = 8;
+
+/// Which renderer draws the image (same meaning as `lg_render::ReferenceSettings::enabled`).
+/// See `docs/learn/27-reference-path-tracer.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, lg_reflect::Reflect)]
+pub enum RenderMode {
+    /// The real-time renderer (what the game uses).
+    #[default]
+    RealTime,
+    /// The reference path tracer: progressive, converges to the ground truth.
+    Reference,
+}
+
+impl RenderMode {
+    /// Every mode, in menu order.
+    pub const ALL: [Self; 2] = [Self::RealTime, Self::Reference];
+
+    /// Menu label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RealTime => "Real-time",
+            Self::Reference => "Reference (path traced)",
+        }
+    }
+
+    /// Short lower-case name (the client's `LIGHTGO_RENDER_MODE` values).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RealTime => "realtime",
+            Self::Reference => "reference",
+        }
+    }
+
+    /// Inverse of [`RenderMode::name`] (case-insensitive; also `rt`, `real-time`, `ref`,
+    /// `pt`, `pathtracer`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "realtime" | "real-time" | "real_time" | "rt" => Some(Self::RealTime),
+            "reference" | "ref" | "pt" | "pathtracer" | "path_tracer" => Some(Self::Reference),
+            _ => None,
+        }
+    }
+
+    /// The other mode (the client's F7).
+    #[must_use]
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::RealTime => Self::Reference,
+            Self::Reference => Self::RealTime,
+        }
+    }
 }
 
 /// The default [`RenderSettings::gi_rays_per_probe`].
@@ -223,6 +294,9 @@ impl RenderSettings {
             gi: preset.gi(),
             gi_rays_per_probe: preset.gi_rays_per_probe(),
             gi_probes: false,
+            render_mode: RenderMode::RealTime,
+            reference_max_depth: DEFAULT_REFERENCE_MAX_DEPTH,
+            reference_max_samples: 0,
         }
     }
 
@@ -744,6 +818,68 @@ mod tests {
         assert_eq!(GiMode::from_name(" ON "), Some(GiMode::Ddgi));
         assert_eq!(GiMode::from_name("ssgi"), None);
         assert_eq!(DebugView::from_name("gi"), Some(DebugView::GiIrradiance));
+    }
+
+    #[test]
+    fn reference_settings_are_reflected_and_validated() {
+        let mut world = World::new();
+        crate::reflect::register_world_types(&mut world);
+        world.insert_resource(RenderSettings::default());
+        let registry = world.registry().unwrap().clone();
+        let r = registry.resource("RenderSettings").unwrap();
+        let d = RenderSettings::default();
+        assert_eq!(
+            (
+                d.render_mode,
+                d.reference_max_depth,
+                d.reference_max_samples
+            ),
+            (RenderMode::RealTime, DEFAULT_REFERENCE_MAX_DEPTH, 0)
+        );
+        r.set_path(&mut world, "render_mode", Value::from("Reference"))
+            .unwrap();
+        r.set_path(&mut world, "reference_max_depth", Value::Int(3))
+            .unwrap();
+        r.set_path(&mut world, "reference_max_samples", Value::Int(1024))
+            .unwrap();
+        let s = *world.resource::<RenderSettings>().unwrap();
+        assert_eq!(
+            (
+                s.render_mode,
+                s.reference_max_depth,
+                s.reference_max_samples
+            ),
+            (RenderMode::Reference, 3, 1024)
+        );
+        assert!(
+            r.set_path(&mut world, "render_mode", Value::from("Lumen"))
+                .is_err()
+        );
+        for bad in [0, 65] {
+            assert!(
+                r.set_path(&mut world, "reference_max_depth", Value::Int(bad))
+                    .is_err()
+            );
+        }
+        // JSON (tools, `set_resource`): missing fields keep their defaults.
+        let built: RenderSettings =
+            lg_reflect::from_json(r#"{"render_mode": "Reference"}"#).unwrap();
+        assert_eq!(built.render_mode, RenderMode::Reference);
+        assert_eq!(built.reference_max_depth, DEFAULT_REFERENCE_MAX_DEPTH);
+        // Presets never touch the render mode.
+        let mut s = RenderSettings {
+            render_mode: RenderMode::Reference,
+            ..RenderSettings::default()
+        };
+        s.apply_preset(QualityPreset::Performance);
+        assert_eq!(s.render_mode, RenderMode::Reference);
+        for m in RenderMode::ALL {
+            assert_eq!(RenderMode::from_name(m.name()), Some(m));
+            assert_eq!(m.toggled().toggled(), m);
+            assert!(!m.label().is_empty());
+        }
+        assert_eq!(RenderMode::from_name(" PT "), Some(RenderMode::Reference));
+        assert_eq!(RenderMode::from_name("raster"), None);
     }
 
     #[test]

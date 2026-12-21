@@ -237,6 +237,18 @@ pub fn build_overlay(hud: &HudState, size: (u32, u32)) -> Overlay {
     o
 }
 
+/// Draw a render mode label (`lg_render::reference::render_mode_label`: "REFERENCE n spp")
+/// in the top-right corner of a `size` screen, below the perf overlay's status line (which
+/// may run the whole width).
+pub fn render_mode_label(o: &mut Overlay, size: (u32, u32), text: &str) {
+    let ui = ui_scale(size.1);
+    let px = ui as f32;
+    let text_px = text_size(text, ui);
+    let pos = o.anchored(Anchor::TopRight, text_px, Vec2::new(8.0 * px, 40.0 * px));
+    panel(o, pos, text_px, px);
+    o.text_shadowed(pos, text, ui, Color::rgb(1.0, 0.85, 0.3));
+}
+
 /// Translucent dark box behind `size` at `pos`, padded by 4 UI pixels, so text reads over
 /// any background.
 fn panel(o: &mut Overlay, pos: Vec2, size: Vec2, px: f32) {

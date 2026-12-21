@@ -62,7 +62,11 @@ use crate::lights::{Environment, FrameLights, GpuLight, Light, LightingState};
 use crate::overlay::Overlay;
 use crate::overlay_pass::OverlayPass;
 use crate::post::pass::{Jitter, PostFrame, PostImages, PostProcessor, record_post};
-use crate::post::{PostSettings, PrimaryVisibility, UpscaleImage, math as pmath};
+use crate::post::{AntiAliasing, PostSettings, PrimaryVisibility, UpscaleImage, math as pmath};
+use crate::reference::pass::{
+    FLAG_DIFFUSE_INDIRECT_ONLY, FLAG_RESOLVE_ONLY, ReferencePass, ReferencePush,
+};
+use crate::reference::{AccumulationKey, Accumulator, ReferenceSettings, SceneHasher};
 use crate::scene::{GpuMesh, GpuScene, ShadingTables};
 use crate::screenshot;
 use crate::textures::{FIRST_FREE_SLOT, TextureArray};
@@ -217,6 +221,9 @@ pub struct Renderer {
     // for the GPU to go idle). Children must go before their parents: everything holding
     // GPU memory -> allocator -> device -> surface -> instance. TLASes reference the
     // scene's BLASes by address, so they go first.
+    /// The reference path tracer (docs/learn/27): pipeline and accumulation image. Its
+    /// pipeline layout uses the trace pass's and denoiser's set layouts: dropped first.
+    reference: ReferencePass,
     trace_pass: TracePass,
     /// The hybrid renderer's raster visibility pass (`PrimaryVisibility::Raster`).
     raster_pass: crate::raster_pass::RasterPass,
@@ -259,6 +266,13 @@ pub struct Renderer {
     history: History,
     /// Previous transforms of keyed instances (per-object motion vectors).
     motion: MotionTracker,
+    /// Reference mode on/off and its knobs ([`Renderer::set_reference_settings`]).
+    reference_settings: ReferenceSettings,
+    /// What the reference accumulation image holds (and when to restart it).
+    accumulator: Accumulator,
+    /// Bumped whenever meshes, materials or textures change (`load_scene`,
+    /// `append_library`, `add_mesh`): part of the reference image's key.
+    scene_generation: u64,
     /// Stable keys of the level instances ([`LevelInstance::key`]), same order as
     /// `scene.instances` (empty = all unkeyed, e.g. right after `load_scene`).
     level_keys: Vec<(u64, Mat4)>,
@@ -369,6 +383,12 @@ impl Renderer {
             denoiser.set_layout,
         )?;
         let raster_pass = crate::raster_pass::RasterPass::new(&device, textures.set_layout)?;
+        let reference = ReferencePass::new(
+            &device,
+            trace_pass.set_layout(),
+            textures.set_layout,
+            denoiser.set_layout,
+        )?;
         let gpu_timer = GpuTimer::new(&device, &instance.instance, FRAMES_IN_FLIGHT)?;
         // Built for the usual swapchain format; `recreate_swapchain` rebuilds its pipeline
         // if the surface gives us another one.
@@ -387,6 +407,7 @@ impl Renderer {
         )?;
 
         let mut renderer = Self {
+            reference,
             trace_pass,
             raster_pass,
             post,
@@ -405,6 +426,9 @@ impl Renderer {
             denoise_settings: DenoiseSettings::default(),
             history: History::default(),
             motion: MotionTracker::default(),
+            reference_settings: ReferenceSettings::default(),
+            accumulator: Accumulator::default(),
+            scene_generation: 0,
             level_keys: Vec::new(),
             frame_instances,
             frame_lights,
@@ -680,6 +704,32 @@ impl Renderer {
         self.post_settings
     }
 
+    /// Switch the reference path tracer (docs/learn/27) on or off and set its knobs, from
+    /// the next frame on (cheap: call it every frame). While it is on, the image is the
+    /// running mean of one path per pixel per frame, restarted whenever the camera, the
+    /// scene (instances, overrides, lights, sky) or these settings change; anti-aliasing,
+    /// upscaling, sharpening and the denoiser are bypassed (the denoise and post settings
+    /// are kept for when it is switched off). Exposure and tone mapping are the real-time
+    /// path's.
+    pub fn set_reference_settings(&mut self, settings: &ReferenceSettings) {
+        self.reference_settings = settings.sanitized();
+    }
+
+    /// The reference path tracer's settings in use.
+    #[must_use]
+    pub fn reference_settings(&self) -> ReferenceSettings {
+        self.reference_settings
+    }
+
+    /// Samples per pixel in the reference image after the last rendered frame (`None`
+    /// while the reference mode is off): what the "REFERENCE n spp" counters show.
+    #[must_use]
+    pub fn reference_samples(&self) -> Option<u32> {
+        self.reference_settings
+            .enabled
+            .then(|| self.accumulator.samples())
+    }
+
     /// Render resolution (traced and denoised) and output resolution (shown) of the last
     /// rendered frame, `None` before the first one.
     #[must_use]
@@ -719,6 +769,7 @@ impl Renderer {
         self.motion.clear();
         self.history.invalidate();
         self.gi.invalidate();
+        self.scene_generation += 1;
         Ok(())
     }
 
@@ -746,6 +797,7 @@ impl Renderer {
             "mesh library",
         );
         // Rebuild the tables even on failure: some meshes may have been added.
+        self.scene_generation += 1;
         self.tables =
             ShadingTables::new(&self.device, &self.allocator, &self.scene, &self.dynamic)?;
         self.write_descriptor_sets();
@@ -778,6 +830,7 @@ impl Renderer {
         let handle = self
             .dynamic
             .push(&self.device, &self.allocator, gpu, material)?;
+        self.scene_generation += 1;
         self.tables =
             ShadingTables::new(&self.device, &self.allocator, &self.scene, &self.dynamic)?;
         self.write_descriptor_sets();
@@ -832,6 +885,16 @@ impl Renderer {
         // they can hold. Only this slot: the other one may still be in flight, and grows
         // when its own turn comes. No GPU-wide stall needed.
         self.ensure_instance_capacity()?;
+        // The reference path tracer's accumulation image, on its first frame (its set has
+        // never been bound since the image was last dropped, so writing it is safe).
+        let reference = self.reference_settings.enabled;
+        if reference && let Some(extent) = self.swapchain.as_ref().map(|s| s.extent) {
+            if !self.reference.has_image() {
+                self.accumulator.invalidate();
+            }
+            self.reference
+                .ensure_image(&self.device, &self.allocator, extent)?;
+        }
         // ...and to read the GPU times this slot measured last time.
         if let Some((recorded_at, times)) = self
             .gpu_timer
@@ -847,7 +910,9 @@ impl Renderer {
             for (label, t) in times {
                 self.pass_times.add(label, t);
                 match label {
-                    "trace" | "raster" | "shade" => self.wait_stats.trace_gpu += t,
+                    "trace" | "raster" | "shade" | "reference" => {
+                        self.wait_stats.trace_gpu += t;
+                    }
                     "gi_trace" | "gi_update" | "gi_probes" => self.wait_stats.gi_gpu += t,
                     "gradient" | "grad_filter" | "temporal" | "variance" | "atrous"
                     | "composite" => {
@@ -862,6 +927,8 @@ impl Renderer {
             .lighting
             .encode(self.frame_counter, &mut self.gpu_lights);
         self.frame_lights[self.frame_index].write(&header, &self.gpu_lights)?;
+        // What the reference image shows besides the camera (only needed in that mode).
+        let scene_digest = reference.then(|| self.scene_digest(&header));
         // ...and the GI parameters (decided now: which probes, reset or not).
         let gi_frame = self.gi.frame(
             self.denoise_settings.debug_view == crate::DebugView::GiIrradiance,
@@ -1019,13 +1086,34 @@ impl Renderer {
             width: view_rect.width,
             height: view_rect.height,
         };
-        let post_settings = self.post_settings;
+        // Reference mode (docs/learn/27): no anti-aliasing, upscaling or sharpening (the
+        // accumulated sub-pixel samples anti-alias by themselves, and the comparison wants
+        // the native image) and no denoiser (nothing noisy is left after accumulation); the
+        // composite then only applies the exposure and tone mapping.
+        let post_settings = if reference {
+            PostSettings {
+                aa: AntiAliasing::Off,
+                render_scale: 1.0,
+                sharpen: 0.0,
+                ..self.post_settings
+            }
+        } else {
+            self.post_settings
+        };
         let traced = crate::post::pass::render_size(output, &post_settings);
         // The camera's aspect ratio is the *shown* rectangle's: rounding the render size
         // may change its ratio by a hair, which must not stretch the picture (see
         // `post::math::render_extent`).
         let aspect = output.width as f32 / output.height.max(1) as f32;
-        let settings = self.denoise_settings;
+        let settings = if reference {
+            DenoiseSettings {
+                enabled: false,
+                debug_view: crate::DebugView::Final,
+                ..self.denoise_settings
+            }
+        } else {
+            self.denoise_settings
+        };
         let temporal = post_settings.aa.is_temporal();
         // TAA: shift the primary rays by a sub-pixel offset, a different one every frame
         // (Halton 2,3), by shifting the projection the rays are built from. Everything
@@ -1074,7 +1162,25 @@ impl Renderer {
         push.lod_bias = pmath::texture_lod_bias(temporal, traced.height, output.height);
         push.reflection_cutoff = post_settings.reflection_cutoff();
         push.reflection_bias = post_settings.reflection_bias;
-        let raster_primary = post_settings.primary == PrimaryVisibility::Raster;
+        let raster_primary = post_settings.primary == PrimaryVisibility::Raster && !reference;
+        // Reference mode: restart or continue the accumulation, or stop at the cap.
+        let reference_frame = scene_digest.map(|scene| {
+            let frame = self.accumulator.begin(
+                AccumulationKey {
+                    inv_view: push.inv_view,
+                    proj: unjittered,
+                    size: [traced.width, traced.height],
+                    max_depth: self.reference_settings.max_depth,
+                    diffuse_indirect_only: self.reference_settings.diffuse_indirect_only,
+                    scene,
+                },
+                self.reference_settings.max_samples,
+            );
+            if frame.reset {
+                log::debug!("Reference accumulation restarted");
+            }
+            frame
+        });
         if let Some(timer) = &mut self.gpu_timer {
             timer.record_start(cmd, self.frame_index);
         }
@@ -1163,19 +1269,52 @@ impl Renderer {
             // write-after-read hazard), and wrote the gradient image.
             record_compute_barrier(device, cmd);
         }
-        self.trace_pass.record(
-            cmd,
-            self.frame_index,
-            self.textures.set,
-            self.denoiser.set,
-            &push,
-            traced,
-            raster_primary,
-        );
-        if let Some(timer) = &mut self.gpu_timer {
-            // Raster path: this pass shades the visibility buffer (no primary rays).
-            let label = if raster_primary { "shade" } else { "trace" };
-            timer.mark(cmd, self.frame_index, label);
+        if let Some(frame) = reference_frame {
+            // The reference path tracer instead of the real-time shading: same sets 0-2
+            // (scene, textures, G-buffer), the mean of all samples into lit_base.
+            let flags = if self.reference_settings.diffuse_indirect_only {
+                FLAG_DIFFUSE_INDIRECT_ONLY
+            } else {
+                0
+            } | if frame.trace { 0 } else { FLAG_RESOLVE_ONLY };
+            self.reference.record(
+                cmd,
+                [
+                    self.trace_pass.set(self.frame_index),
+                    self.textures.set,
+                    self.denoiser.set,
+                ],
+                &ReferencePush {
+                    inv_view: push.inv_view,
+                    inv_proj: unjittered.inverse(),
+                    render_size: [traced.width, traced.height],
+                    pixel_spread: push.pixel_spread,
+                    lod_bias: 0.0,
+                    sample_index: frame.sample_index,
+                    max_depth: self.reference_settings.max_depth,
+                    flags,
+                    parity,
+                },
+                traced,
+            );
+            if let Some(timer) = &mut self.gpu_timer {
+                timer.mark(cmd, self.frame_index, "reference");
+            }
+        } else {
+            self.trace_pass.record(
+                cmd,
+                self.frame_index,
+                self.textures.set,
+                self.denoiser.set,
+                &push,
+                traced,
+                raster_primary,
+            );
+            if let Some(timer) = &mut self.gpu_timer {
+                // Raster path: this pass shades the visibility buffer (no primary rays).
+                let label = if raster_primary { "shade" } else { "trace" };
+                timer.mark(cmd, self.frame_index, label);
+            }
         }
         record_compute_barrier(device, cmd);
         let exposure = self.lighting.exposure();
@@ -1334,6 +1473,9 @@ impl Renderer {
         lg_profile::end(submit_zone);
         // Submitted: this frame is now "the previous frame" of the next one.
         self.history.commit(frame_state, view_proj);
+        if let Some(frame) = &reference_frame {
+            self.accumulator.commit(frame);
+        }
         self.motion.commit();
         self.jitter.commit();
         self.resolution = Some(((traced.width, traced.height), (output.width, output.height)));
@@ -1425,6 +1567,10 @@ impl Renderer {
             self.post_images = Some(post);
             // New, cleared images: no history.
             self.history.invalidate();
+            // The reference accumulation image has the swapchain's size too: created
+            // again on the next reference frame (the device is idle, its set is free).
+            self.reference.drop_image();
+            self.accumulator.invalidate();
             // The overlay pipeline is built for one attachment format (normally unchanged).
             self.overlay_pass.set_color_format(swapchain.format)?;
             #[cfg(feature = "egui")]
@@ -1504,6 +1650,28 @@ impl Renderer {
             }
         }
         Ok(())
+    }
+
+    /// Digest of everything the reference image depends on besides the camera and its
+    /// settings (`reference::SceneHasher`): the scene generation, this frame's TLAS
+    /// instances and their material overrides, the lights and sky.
+    fn scene_digest(&self, header: &crate::lights::GpuLightingHeader) -> u64 {
+        let mut h = SceneHasher::new();
+        h.u32s(&[
+            self.scene_generation as u32,
+            (self.scene_generation >> 32) as u32,
+        ]);
+        for inst in &self.instance_list {
+            h.instance(
+                inst.instance_custom_index_and_mask.low_24(),
+                &inst.transform.matrix,
+            );
+        }
+        for data in &self.instance_data {
+            h.instance_data(data);
+        }
+        h.lighting(header, &self.gpu_lights);
+        h.finish()
     }
 
     /// Grow the current frame slot's TLAS + instance data if this frame's instance list

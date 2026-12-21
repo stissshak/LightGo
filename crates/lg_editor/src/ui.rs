@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Pos2, Stroke};
 use lg_command::{Command, EntityRef};
 use lg_engine::{
-    AntiAliasing, DebugView, GiMode, PrimaryVisibility, QualityPreset, RenderSettings,
+    AntiAliasing, DebugView, GiMode, PrimaryVisibility, QualityPreset, RenderMode, RenderSettings,
 };
 use lg_math::{Transform, Vec2, Vec3};
 use lg_reflect::ReflectWorldExt;
@@ -2573,6 +2573,23 @@ fn render_settings_menu(ui: &mut egui::Ui, doc: &mut Doc) {
         .copied()
         .unwrap_or_default();
     let mut s = current;
+    let mut reference = s.render_mode == RenderMode::Reference;
+    if ui
+        .checkbox(&mut reference, "Reference path tracer")
+        .on_hover_text(
+            "Ground truth at this camera: a progressive path tracer (same scene, \
+             materials, lights, exposure). Converges while nothing moves; any change \
+             restarts it. Compare with the real-time image (docs/learn/27)",
+        )
+        .changed()
+    {
+        s.render_mode = if reference {
+            RenderMode::Reference
+        } else {
+            RenderMode::RealTime
+        };
+    }
+    ui.menu_button("Reference settings", |ui| reference_menu(ui, &mut s));
     ui.checkbox(&mut s.denoiser, "Denoiser")
         .on_hover_text("Filter the ray traced lighting (soft shadows) over time and space");
     ui.menu_button("Debug view", |ui| {
@@ -2586,6 +2603,34 @@ fn render_settings_menu(ui: &mut egui::Ui, doc: &mut Doc) {
         doc.edit_world_mut().insert_resource(s);
         let (world, _, _) = doc.split();
         world.insert_resource(s);
+    }
+}
+
+/// View > Reference settings (docs/learn/27): bounces, sample cap, and the "diffuse
+/// indirect only" view shared with the real-time GI irradiance debug view.
+fn reference_menu(ui: &mut egui::Ui, s: &mut RenderSettings) {
+    ui.add(egui::Slider::new(&mut s.reference_max_depth, 1..=64).text("Max bounces"))
+        .on_hover_text("1 = direct light only; Russian roulette ends most paths earlier");
+    ui.add(
+        egui::Slider::new(&mut s.reference_max_samples, 0..=65536)
+            .logarithmic(true)
+            .text("Sample cap (0 = none)"),
+    )
+    .on_hover_text("Stop path tracing after this many samples per pixel");
+    let mut gi_only = s.debug_view == DebugView::GiIrradiance;
+    if ui
+        .checkbox(&mut gi_only, "Diffuse indirect only")
+        .on_hover_text(
+            "GI alone, as white surfaces: the path traced diffuse indirect light in \
+             reference mode, the DDGI probes (Debug view > GI irradiance) in real time",
+        )
+        .changed()
+    {
+        s.debug_view = if gi_only {
+            DebugView::GiIrradiance
+        } else {
+            DebugView::Final
+        };
     }
 }
 
