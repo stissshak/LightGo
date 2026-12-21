@@ -353,10 +353,7 @@ pub fn package(
         "Reading the project in {}",
         opts.project.display()
     )));
-    let project_dir = opts
-        .project
-        .canonicalize()
-        .with_context(|| format!("project folder {} not found", opts.project.display()))?;
+    let project_dir = project::canonical(&opts.project)?;
     let meta = project::cargo_metadata_for(&project_dir, opts.offline, opts.target.cross_triple())?;
     let info = project::inspect_metadata(&project_dir, &meta)?;
     for n in &info.notes {
@@ -422,7 +419,7 @@ pub fn package(
     events(Event::Step("Collecting the game's data files".into()));
     let mut roots = vec![info.root.clone()];
     if let Some(e) = &info.engine_root
-        && e.canonicalize().ok() != info.root.canonicalize().ok()
+        && project::canonical(e).ok() != project::canonical(&info.root).ok()
     {
         roots.push(e.clone());
     }

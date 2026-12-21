@@ -128,6 +128,29 @@ pub fn cargo_metadata_for(dir: &Path, offline: bool, triple: Option<&str>) -> Re
     serde_json::from_slice(&out.stdout).context("cargo metadata printed invalid JSON")
 }
 
+/// `path` made absolute with symlinks resolved, in the form Cargo prints. On Windows
+/// `canonicalize` returns "verbatim" paths (`\\?\C:\game`), which never compare equal to
+/// the `C:\game\Cargo.toml` that `cargo metadata` reports; the prefix is dropped for
+/// ordinary drive paths.
+///
+/// # Errors
+/// The folder does not exist.
+pub fn canonical(path: &Path) -> Result<PathBuf> {
+    let p = path
+        .canonicalize()
+        .with_context(|| format!("project folder {} not found", path.display()))?;
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => Ok(PathBuf::from(rest)),
+        _ => Ok(p),
+    }
+}
+
+/// Two paths name the same file (compared canonically when they exist).
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((canonical(a), canonical(b)), (Ok(x), Ok(y)) if x == y)
+}
+
 /// This machine's target triple (`rustc -vV`'s `host:` line).
 #[must_use]
 pub fn host_triple() -> Option<String> {
@@ -171,9 +194,7 @@ fn build_spec(v: &Value, default_exe: &str) -> Option<BuildSpec> {
 /// # Errors
 /// No Cargo project there, or one that is neither kind of project.
 pub fn inspect(dir: &Path, offline: bool) -> Result<ProjectInfo> {
-    let dir = dir
-        .canonicalize()
-        .with_context(|| format!("project folder {} not found", dir.display()))?;
+    let dir = canonical(dir)?;
     let meta = cargo_metadata(&dir, offline)?;
     inspect_metadata(&dir, &meta)
 }
@@ -194,7 +215,7 @@ pub fn inspect_metadata(dir: &Path, meta: &Value) -> Result<ProjectInfo> {
     let root_package = packages.iter().find(|p| {
         p["manifest_path"]
             .as_str()
-            .is_some_and(|m| Path::new(m) == manifest)
+            .is_some_and(|m| same_file(Path::new(m), &manifest))
     });
     let ws_conf = &meta["metadata"]["lightgo"]["package"];
 
@@ -406,6 +427,13 @@ mod tests {
             info.root.canonicalize().unwrap(),
             root.canonicalize().unwrap()
         );
+    }
+
+    #[test]
+    fn verbatim_windows_prefixes_are_dropped() {
+        // Only meaningful on Windows; elsewhere canonical == canonicalize.
+        let here = canonical(Path::new(".")).unwrap();
+        assert!(!here.to_string_lossy().starts_with(r"\\?\"));
     }
 
     #[test]
