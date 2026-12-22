@@ -52,6 +52,9 @@ use super::messages::{MAX_NET_COMPONENT_TYPES, MSG_HELLO, MSG_WELCOME};
 pub const WELCOME_PART_BYTES: usize = 1000;
 /// A welcome has at most this many parts (bounds what a client buffers).
 pub const MAX_WELCOME_PARTS: usize = 16;
+/// Longest [`Hello::Reject`] reason on the wire (bytes). The encoder cuts longer ones,
+/// and the decoder rejects longer ones, so both agree on what a valid message is.
+pub const MAX_REJECT_REASON: usize = 200;
 
 /// One replicated component type, as the server registered it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -97,6 +100,10 @@ pub enum WelcomeError {
     HashMismatch { stated: u64, actual: u64 },
     #[error("invalid weapon table: {0}")]
     BadWeapons(String),
+    /// A movement config `movement::step` cannot run with (it would panic the client on
+    /// its first predicted tick, see `MoveConfig::validate`).
+    #[error("invalid movement config: {0}")]
+    BadMovement(String),
     #[error("welcome parts out of order (got {got}, expected {expected})")]
     PartOrder { got: u8, expected: u8 },
 }
@@ -167,6 +174,7 @@ impl Welcome {
         }
         let weapons = WeaponTable::new(weapons).map_err(WelcomeError::BadWeapons)?;
         let movement = decode_move(&mut r)?;
+        movement.validate().map_err(WelcomeError::BadMovement)?;
         let loadout = Loadout { owned: r.u8()? };
         let nc = r.count(MAX_NET_COMPONENT_TYPES, "component types")?;
         let mut components = Vec::with_capacity(nc);
@@ -259,7 +267,8 @@ impl WelcomeAssembler {
 }
 
 impl Hello {
-    /// `[MSG_HELLO, 0, hash u64]` or `[MSG_HELLO, 1, reason bytes (<= 200)]`.
+    /// `[MSG_HELLO, 0, hash u64]` or `[MSG_HELLO, 1, reason]`, the reason a string of at
+    /// most [`MAX_REJECT_REASON`] bytes (cut at a character boundary).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::with_capacity(16);
@@ -271,7 +280,7 @@ impl Hello {
             }
             Self::Reject { reason } => {
                 w.u8(1);
-                let mut end = reason.len().min(200);
+                let mut end = reason.len().min(MAX_REJECT_REASON);
                 while !reason.is_char_boundary(end) {
                     end -= 1;
                 }
@@ -299,7 +308,7 @@ impl Hello {
                 }
             }
             1 => Self::Reject {
-                reason: read_string(&mut r)?,
+                reason: read_string_max(&mut r, MAX_REJECT_REASON)?,
             },
             _ => return Err(DecodeError::BadValue),
         };
@@ -316,7 +325,11 @@ fn string(w: &mut Writer, s: &str) {
 }
 
 fn read_string(r: &mut Reader<'_>) -> Result<String, DecodeError> {
-    let n = r.count(256, "string bytes")?;
+    read_string_max(r, 256)
+}
+
+fn read_string_max(r: &mut Reader<'_>, max: usize) -> Result<String, DecodeError> {
+    let n = r.count(max, "string bytes")?;
     String::from_utf8(r.take(n)?.to_vec()).map_err(|_| DecodeError::BadValue)
 }
 
@@ -643,6 +656,62 @@ mod tests {
             let _ = WelcomeAssembler::default().push(&junk);
             let _ = Hello::decode(&junk);
         }
+    }
+
+    /// Found by `fuzz/fuzz_targets/welcome.rs`: a welcome whose movement config makes
+    /// `movement::step` panic. `step` clamps the pitch to `[-max_pitch, max_pitch]` and the
+    /// eye height change to `[-eye_height_speed * dt, eye_height_speed * dt]`, and
+    /// `f32::clamp` panics when min > max, so a negative value in either field crashes the
+    /// client on its first predicted tick. The weapon table is validated on decode; the
+    /// movement config must be too.
+    #[test]
+    fn movement_config_that_would_panic_the_client_is_rejected() {
+        let world = lg_engine::AabbWorld::with_ground(0.0);
+        for bad in [
+            MoveConfig {
+                max_pitch: -1.0,
+                ..MoveConfig::default()
+            },
+            MoveConfig {
+                eye_height_speed: -1.0,
+                ..MoveConfig::default()
+            },
+        ] {
+            let mut w = sample();
+            w.movement = bad;
+            let result = assemble(&w.to_messages());
+            assert!(
+                matches!(result, Err(WelcomeError::BadMovement(_))),
+                "accepted a movement config that panics movement::step: {bad:?}"
+            );
+            // What the client would do with it next (kept so the test shows the crash).
+            if let Ok(Some((w, _))) = result {
+                let s = lg_engine::MoveState::new(lg_math::Vec3::ZERO, &w.movement);
+                let input = lg_engine::PlayerInput::default();
+                let _ = lg_engine::step(&s, &input, &w.movement, &world, 1.0 / 64.0);
+            }
+        }
+    }
+
+    /// Found by `fuzz/fuzz_targets/hello.rs` (round-trip check, not a panic): the encoder
+    /// cuts a reject reason to 200 bytes, but the decoder accepts up to 256, so a message
+    /// our own encoder can never produce decodes fine and re-encodes differently.
+    #[test]
+    fn hello_reject_reason_longer_than_the_encoder_writes_is_rejected() {
+        let mut bytes = vec![MSG_HELLO, 1, 201, 1]; // varint 201 = [0xC9, 0x01]
+        bytes[2] = 0xC9;
+        bytes.extend(std::iter::repeat_n(b'a', 201));
+        let decoded = Hello::decode(&bytes);
+        assert!(
+            matches!(decoded, Err(DecodeError::TooMany { .. })),
+            "a 201-byte reason decoded: {:?}",
+            decoded.map(|h| h.encode().len())
+        );
+        // Exactly the limit still round-trips.
+        let h = Hello::Reject {
+            reason: "a".repeat(MAX_REJECT_REASON),
+        };
+        assert_eq!(Hello::decode(&h.encode()), Ok(h));
     }
 
     #[test]
