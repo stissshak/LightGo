@@ -63,6 +63,8 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
 - `apps/mcp`: `lightgo-mcp`, the MCP (LLM) server over stdio; live via `lg_remote` or offline.
 - `apps/levelgen`: writes `assets/levels/test_level.glb` (box-only test level).
 - `shaders/`: GLSL, compiled to SPIR-V with `glslc` (from shaderc).
+- `fuzz/`: cargo-fuzz targets for `lg_net`'s decoders of network input; its own workspace
+  (never built by `cargo build`/CI). `scripts/fuzz.sh <target> <seconds>`. docs/learn/31.
 
 ## Rules
 - Simulation crates (`lg_ecs`, `lg_physics`, `lg_net`) never depend on `lg_render`/`lg_platform`.
