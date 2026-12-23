@@ -18,6 +18,7 @@ cargo +nightly miri test -p lg_ecs             # when lg_ecs (or any storage `un
 cargo run -p client --features profile         # Tracy zones (viewer 0.15.0), docs/learn/22
 LIGHTGO_BENCH=20 cargo run --release -p client # benchmark report in target/bench/
 cargo test -p <crate> <name> -- --nocapture    # one test with output
+cargo deny check                               # dependency licenses, advisories, duplicates, sources (deny.toml)
 scripts/fuzz.sh <target> <seconds>             # fuzz an lg_net decoder (nightly + cargo-fuzz), docs/learn/31
 ```
 
@@ -42,6 +43,10 @@ or any crate whose `unsafe` code changed.
 - `package` (pushes to `main` after `check`, or *Run workflow* on any branch):
   `lightgo package --server` of the arena and of a fresh `lightgo new` project on Linux and
   Windows, each packaged server started from a temp folder; folders uploaded as artifacts.
+
+`.github/workflows/deny.yml` (every PR, push to `main`, and weekly): `cargo deny check` for
+the main and the `fuzz/` workspace, policy in `deny.toml`. Never add an `ignore`, `exceptions`,
+`clarify` or `skip` entry there, or a license to `allow`, without asking the owner.
 
 The toolchain comes from `rust-toolchain.toml` (1.93 + clippy, rustfmt); bump it there,
 deliberately (new clippy lints, egui's MSRV). CI runners have **no GPU and no display**:

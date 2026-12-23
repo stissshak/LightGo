@@ -46,7 +46,17 @@ arena = { path = "games/arena" }
 ash = "0.38"
 ash-window = "0.13"
 raw-window-handle = "0.6"
-winit = "0.30"
+# winit's default features, except the Wayland title bar: `wayland-csd-adwaita-notitle` instead
+# of `wayland-csd-adwaita`. On Wayland desktops that leave the title bar to the program (GNOME),
+# winit draws one itself; the default draws the title text with `ttf-parser`, which is
+# unmaintained (RUSTSEC-2026-0192). This variant draws the same bar without the text.
+winit = { version = "0.30", default-features = false, features = [
+    "rwh_06",
+    "x11",
+    "wayland",
+    "wayland-dlopen",
+    "wayland-csd-adwaita-notitle",
+] }
 glam = "0.34"
 # Pure-Rust port of musl libm: sin/cos/atan2/... give the same bits on every OS/CPU, unlike the
 # platform math library std calls. Used by simulation code (see lg_engine::sim_math).
