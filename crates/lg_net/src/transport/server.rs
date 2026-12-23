@@ -42,6 +42,15 @@ pub enum ServerEvent {
     Message(ClientId, Channel, Vec<u8>),
 }
 
+impl ServerEvent {
+    /// The client it is about.
+    pub fn client(&self) -> ClientId {
+        match self {
+            Self::Connected(id) | Self::Disconnected(id, _) | Self::Message(id, ..) => *id,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Slot {
     addr: SocketAddr,
@@ -383,7 +392,20 @@ impl Server {
             return;
         }
         let client_salt = p.client_salt;
-        let Some(index) = self.slots.iter().position(Option::is_none) else {
+        // The game knows clients by slot number, and it handles events *after* this batch of
+        // packets. While the queue still holds events of a slot's previous owner, giving the
+        // slot away would make the game act on the new client for something the old one did
+        // (say, disconnect it for the old one's refused welcome). So such a slot is not free
+        // yet.
+        let events = &self.events;
+        let settled = |i: usize| !events.iter().any(|e| usize::from(e.client().0) == i);
+        let mut free = (0..self.slots.len()).filter(|&i| self.slots[i].is_none());
+        let Some(index) = free.clone().find(|&i| settled(i)) else {
+            if free.next().is_some() {
+                // Next tick it will be. No answer needed: the client repeats its response
+                // until it is accepted, like after a lost packet.
+                return;
+            }
             self.pending.remove(&from);
             self.send_raw(
                 now,
