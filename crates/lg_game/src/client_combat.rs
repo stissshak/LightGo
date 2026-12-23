@@ -461,7 +461,9 @@ impl ClientCombat {
                 .projectiles
                 .iter()
                 .any(|s| Some(s.owner) == me && s.spawn_tick == p.spawn_tick);
-            let stale = snap.tick.0 > p.spawn_tick.0 + PREDICTED_ROCKET_GRACE;
+            // Subtract, don't add: the server chooses the ticks, and near `u32::MAX` a sum
+            // would overflow.
+            let stale = snap.tick.0.saturating_sub(p.spawn_tick.0) > PREDICTED_ROCKET_GRACE;
             !confirmed && !stale
         });
         self.stats.rockets_confirmed += (before - self.predicted_rockets.len()) as u64;
@@ -475,6 +477,11 @@ impl ClientCombat {
                     .push_back((snap.tick, p.id, p.weapon));
             }
         }
+        // Forget players who left. Otherwise a server that keeps inventing ids grows this map
+        // forever, and a new player who gets a leaver's id "fires" a phantom shot on arrival
+        // (their counter starts at 0, the remembered one did not).
+        self.remote_fire
+            .retain(|id, _| snap.players.iter().any(|p| p.id == *id));
         while self.pending_remote_shots.len() > 64 {
             self.pending_remote_shots.pop_front();
         }
@@ -801,4 +808,67 @@ fn extrapolate(p: &ProjectileState, secs: f32, world: &AabbWorld) -> Vec3 {
     let dir = delta / len;
     let stop = raycast_world(world, from, dir, len).unwrap_or(len);
     from + dir * stop
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lg_engine::combat::LAUNCHER;
+    use lg_net::replication::RemotePlayer;
+
+    fn combat() -> ClientCombat {
+        ClientCombat::new(MoveConfig::default(), 64)
+    }
+
+    /// Found by fuzzing (`client_dispatch`): "is this rocket's grace period over?" added to
+    /// a tick the server chose, which overflowed for ticks near `u32::MAX`.
+    #[test]
+    fn rockets_at_the_end_of_time_do_not_overflow() {
+        let mut c = combat();
+        let spawn = Tick(u32::MAX - 2);
+        let table = WeaponTable::builtin();
+        let rocket = Projectile::launch(&table, 0, LAUNCHER, 1, spawn, Vec3::Y, Vec3::X).unwrap();
+        c.predicted_rockets.push(rocket);
+        let at = |tick: u32| Snapshot {
+            tick: Tick(tick),
+            ..Snapshot::default()
+        };
+        c.on_snapshot(&at(u32::MAX - 1), Instant::now());
+        assert_eq!(
+            c.predicted_rockets.len(),
+            1,
+            "still within its grace period"
+        );
+        // The rule itself is unchanged: kept 8 ticks past its spawn tick, not 9.
+        c.predicted_rockets[0].spawn_tick = Tick(100);
+        c.on_snapshot(&at(108), Instant::now());
+        assert_eq!(c.predicted_rockets.len(), 1);
+        c.on_snapshot(&at(109), Instant::now());
+        assert!(c.predicted_rockets.is_empty());
+    }
+
+    /// The fire counters of players who left were kept forever.
+    #[test]
+    fn players_who_left_are_forgotten() {
+        let mut c = combat();
+        let snap = |tick: u32, id: u32, fire_seq: u8| Snapshot {
+            tick: Tick(tick),
+            players: vec![RemotePlayer {
+                fire_seq,
+                alive: true,
+                ..RemotePlayer::from_state(id, &MoveState::default())
+            }],
+            ..Snapshot::default()
+        };
+        for t in 1..500 {
+            c.on_snapshot(&snap(t, 1000 + t, 9), Instant::now());
+            assert_eq!(c.remote_fire.len(), 1);
+        }
+        assert!(c.pending_remote_shots.is_empty());
+        // Somebody new with an old id has not fired yet; their next shot counts.
+        c.on_snapshot(&snap(500, 1001, 0), Instant::now());
+        assert!(c.pending_remote_shots.is_empty(), "phantom shot");
+        c.on_snapshot(&snap(501, 1001, 1), Instant::now());
+        assert_eq!(c.pending_remote_shots.len(), 1);
+    }
 }

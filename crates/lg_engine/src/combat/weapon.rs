@@ -603,6 +603,8 @@ impl WeaponState {
         let n = table.len().min(MAX_WEAPONS);
         usize::from(self.slot) < n
             && self.owned & !table.all_bits() == 0
+            // A reload starts at `reload_ticks` and counts down, and switching cancels it.
+            && self.reload_left <= self.def(table).reload_ticks
             && (0..MAX_WEAPONS).all(|i| match table.weapons.get(i) {
                 Some(d) => self.ammo[i] <= d.magazine && self.reserve[i] <= d.max_reserve,
                 None => self.ammo[i] == 0 && self.reserve[i] == 0,
@@ -1026,5 +1028,11 @@ mod tests {
         let two = WeaponState::spawn_with(&table(), &Loadout::all());
         assert!(!two.is_valid(&one));
         assert!(!{ s }.grant_weapon(&one, 1), "no weapon 1 in this table");
+        // Found by fuzzing (`client_dispatch`): a reload with more ticks left than a reload
+        // takes was accepted, and the HUD showed a negative reload progress.
+        let reload_left = one.def(0).reload_ticks;
+        assert!(WeaponState { reload_left, ..s }.is_valid(&one));
+        let reload_left = reload_left + 1;
+        assert!(!WeaponState { reload_left, ..s }.is_valid(&one));
     }
 }

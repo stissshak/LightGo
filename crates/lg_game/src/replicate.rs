@@ -137,7 +137,7 @@ impl ClientReplicator {
     ///
     /// # Errors
     /// A message naming the first unknown component (the client then rejects the
-    /// welcome: it could not show that state).
+    /// welcome: it could not show that state), or one that is listed twice.
     pub fn from_welcome(
         registry: ReplicaRegistry,
         components: &[ComponentInfo],
@@ -145,6 +145,16 @@ impl ClientReplicator {
         let mut table = Vec::with_capacity(components.len());
         for c in components {
             match registry.get(c.id) {
+                // Two indices for one type: an entity can hold it only once, so when a
+                // snapshot dropped one index, `apply` would remove the component the other
+                // index still describes. Our server never does this (its table comes from
+                // a map).
+                Some(r) if table.contains(&c.id) => {
+                    return Err(format!(
+                        "the server lists replicated component {:?} twice",
+                        r.name()
+                    ));
+                }
                 Some(r) if r.name() == c.name => table.push(c.id),
                 Some(r) => {
                     return Err(format!(
@@ -174,9 +184,21 @@ impl ClientReplicator {
         })
     }
 
-    /// Mirror `entities` (a snapshot's full, id-sorted list): spawn new ones, update
-    /// changed components, remove dropped components and entities.
+    /// Mirror `entities` (a snapshot's full list): spawn new ones, update changed
+    /// components, remove dropped components and entities.
+    ///
+    /// The list must be sorted by id with no id twice, and so must each entity's components
+    /// by index: lookups here are binary searches. `Snapshot::decode` guarantees it for any
+    /// bytes (it rejects ids that don't ascend, and merges them into a baseline that was
+    /// decoded the same way), so nothing is re-checked in release builds.
     pub fn apply(&mut self, entities: &[NetEntity]) {
+        debug_assert!(
+            entities.windows(2).all(|w| w[0].id < w[1].id)
+                && entities
+                    .iter()
+                    .all(|e| e.components.windows(2).all(|w| w[0].0 < w[1].0)),
+            "the snapshot decoder let an unsorted list through"
+        );
         let find = |list: &[NetEntity], id: u32| list.binary_search_by_key(&id, |e| e.id).ok();
         // Gone entities.
         let gone: Vec<u32> = self
@@ -357,11 +379,18 @@ mod tests {
         let err = ClientReplicator::from_welcome(only_flag, &server.components()).unwrap_err();
         assert!(err.contains("Spinner"), "{err}");
 
+        // Found by fuzzing (`replicator`): with a type listed twice, dropping one of its
+        // two indices removed the component that the other one still described.
+        let mut twice = server.components();
+        twice.push(twice[0].clone());
+        let err = ClientReplicator::from_welcome(registry(), &twice).unwrap_err();
+        assert!(err.contains("twice"), "{err}");
+
         // An index past the table in a snapshot is skipped and counted, never a panic.
         let mut client = ClientReplicator::from_welcome(registry(), &server.components()).unwrap();
         client.apply(&[NetEntity {
             id: 9,
-            components: vec![(7, vec![1]), (0, vec![0xff, 0xff])],
+            components: vec![(0, vec![0xff, 0xff]), (7, vec![1])],
         }]);
         assert_eq!(client.unknown_components(), 1);
         assert_eq!(client.bad_components(), 1);
