@@ -1,0 +1,61 @@
+# Dependency policy check: licenses, security advisories, duplicate versions, sources.
+# The rules and the reasons for them are in `deny.toml`; run the same thing locally with
+# `cargo deny check`.
+#
+# Why its own file and not a job in ci.yml: this one also runs on a schedule. A security
+# advisory can be published against a crate we already use, so the answer can change on a
+# day when nobody pushes. A schedule in ci.yml would rebuild the whole engine every week too.
+name: Dependencies
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Mondays at 06:00 UTC (minute hour day-of-month month day-of-week). GitHub only runs
+  # schedules from the default branch.
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: deny-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  deny:
+    name: cargo deny
+    # cargo-deny only reads Cargo.lock and the crates' manifests and license files; it
+    # compiles nothing. So no glslc or ALSA is needed, and one OS is enough: `deny.toml`
+    # lists the Linux and Windows targets and both are checked from here.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      # cargo-deny calls `cargo metadata`, so it needs the pinned toolchain.
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup toolchain install
+
+      # Downloads the released binary instead of compiling it. The version is pinned so a new
+      # cargo-deny cannot break CI by itself; the advisory database is still fetched fresh on
+      # every run. (0.22 needs Rust 1.95 to install from source; we are on 1.93.)
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.21.0
+
+      - name: Engine and games
+        run: cargo deny --locked check
+
+      # The fuzz targets are a separate workspace with their own Cargo.lock. `!cancelled()`:
+      # run even if the step above failed, so one run shows every problem.
+      - name: Fuzz targets
+        if: ${{ !cancelled() }}
+        run: cargo deny --locked --manifest-path fuzz/Cargo.toml --config deny.toml check

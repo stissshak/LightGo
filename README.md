@@ -181,4 +181,5 @@ automatically; the core crates' minimum is 1.87, the editor's egui needs 1.92+),
 CI (`.github/workflows/ci.yml`) runs the merge gate on Linux and Windows for every pull
 request and push to `main`, plus Miri for `lg_ecs`, and uploads release builds of every
 `main` commit as run artifacts. CI machines have no GPU, so the renderer itself is only
-checked by running the client locally.
+checked by running the client locally. A second workflow (`deny.yml`) checks dependency
+licenses and security advisories with `cargo deny` (policy: `deny.toml`), also weekly.
