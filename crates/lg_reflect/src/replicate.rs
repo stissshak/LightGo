@@ -112,11 +112,17 @@ impl<'a> NetReader<'a> {
     /// An LEB128 varint (at most 10 bytes, canonical).
     ///
     /// # Errors
-    /// Truncated or malformed (too long, non-canonical).
+    /// Truncated or malformed (too long, over 64 bits, non-canonical).
     pub fn varint(&mut self) -> Result<u64, NetError> {
         let mut v = 0u64;
         for i in 0..10 {
             let b = self.u8()?;
+            // Nine groups of 7 bits are 63 bits, so the tenth byte has room for one more.
+            // Anything else in it would be shifted out of the u64 and silently lost: two
+            // different byte strings would then mean the same number.
+            if i == 9 && b > 1 {
+                return Err(NetError::BadValue);
+            }
             v |= u64::from(b & 0x7f) << (7 * i);
             if b & 0x80 == 0 {
                 // One canonical encoding per value: no trailing zero groups.
@@ -457,7 +463,9 @@ fn collect_impl<T: Replicate>(world: &World, out: &mut Vec<(Entity, Vec<u8>)>) {
 fn apply_impl<T: Replicate>(world: &mut World, e: Entity, bytes: &[u8]) -> Result<(), NetError> {
     let value: T = from_bytes(bytes)?;
     // Only write when it changed: cheaper, and change detection later can rely on it.
-    if world.get::<T>(e) != Some(&value) {
+    // "Changed" means other *bytes*, not `!=`: `-0.0 == 0.0`, so comparing values would
+    // keep the old sign, and the client's copy would no longer be what the server sent.
+    if world.get::<T>(e).is_none_or(|old| to_bytes(old) != bytes) {
         world.insert(e, value);
     }
     Ok(())
@@ -620,6 +628,20 @@ mod tests {
         assert_eq!(from_bytes::<u32>(&[0x80, 0x00]), Err(NetError::BadValue));
     }
 
+    /// Found by fuzzing (`replicate_component`): bits beyond the 64th were dropped, so
+    /// these bytes decoded to `u64::MAX` just like its real encoding does.
+    #[test]
+    fn varints_over_64_bits_are_rejected() {
+        let mut bytes = to_bytes(&u64::MAX);
+        assert_eq!(bytes.len(), 10);
+        assert_eq!(from_bytes::<u64>(&bytes), Ok(u64::MAX));
+        for last in [0x02, 0x03, 0x7f, 0x81] {
+            bytes[9] = last;
+            assert_eq!(from_bytes::<u64>(&bytes), Err(NetError::BadValue));
+            assert_eq!(from_bytes::<i64>(&bytes), Err(NetError::BadValue));
+        }
+    }
+
     #[test]
     fn derived_types_round_trip_and_skip_fields() {
         let m = MatchInfo {
@@ -673,6 +695,25 @@ mod tests {
         assert!(r.apply(&mut client, c, &[1]).is_err());
         r.remove(&mut client, c);
         assert!(client.get::<Pair>(c).is_none());
+    }
+
+    /// Found by fuzzing (`replicator`): the old value was compared with `==`, and
+    /// `-0.0 == 0.0`, so this change never reached the component.
+    #[test]
+    fn a_change_of_only_the_sign_of_zero_is_applied() {
+        let mut reg = ReplicaRegistry::new();
+        reg.register::<Pair>();
+        let r = reg.get(Pair::net_id()).unwrap();
+        let mut world = World::new();
+        let e = world.spawn(());
+        let quat = |x: f32| to_bytes(&Pair(0, Some(Quat::from_xyzw(x, 0.0, 0.0, 1.0))));
+        for x in [0.0, -0.0, f32::NAN, 0.0] {
+            r.apply(&mut world, e, &quat(x)).unwrap();
+            assert_eq!(to_bytes(world.get::<Pair>(e).unwrap()), quat(x), "{x}");
+        }
+        // Bytes that don't decode leave it alone.
+        assert!(r.apply(&mut world, e, &[0, 1, 0, 0]).is_err());
+        assert_eq!(to_bytes(world.get::<Pair>(e).unwrap()), quat(0.0));
     }
 
     #[test]

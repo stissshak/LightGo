@@ -1,4 +1,5 @@
-# Coverage-guided fuzz targets for lg_net's decoders (cargo-fuzz + libFuzzer).
+# Coverage-guided fuzz targets for everything that reads network input: lg_net's decoders,
+# replicated components (lg_reflect) and lg_game's client and server (cargo-fuzz + libFuzzer).
 #
 # This is its OWN workspace (the `[workspace]` table below), deliberately outside the main
 # one: the root workspace only lists crates/*, apps/* and games/*, so `cargo build`,
@@ -20,6 +21,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 lg_core = { path = "../crates/lg_core" }
 lg_engine = { path = "../crates/lg_engine" }
+lg_game = { path = "../crates/lg_game" }
 lg_math = { path = "../crates/lg_math" }
 lg_net = { path = "../crates/lg_net" }
 lg_net_fuzz_support = { path = "support" }
@@ -82,6 +84,34 @@ bench = false
 [[bin]]
 name = "welcome"
 path = "fuzz_targets/welcome.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replicate_component"
+path = "fuzz_targets/replicate_component.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replicator"
+path = "fuzz_targets/replicator.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_dispatch"
+path = "fuzz_targets/client_dispatch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server_dispatch"
+path = "fuzz_targets/server_dispatch.rs"
 test = false
 doc = false
 bench = false

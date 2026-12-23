@@ -291,6 +291,40 @@ fn explicit_disconnect_and_slot_reuse() {
     );
 }
 
+/// Found by fuzzing (`server_dispatch`): events are handled after a whole batch of packets,
+/// so a slot freed and taken again within one batch had two owners in the event queue, and
+/// the game answered the old owner's messages by acting on the new one.
+#[test]
+fn a_slot_is_not_reused_while_its_events_are_unread() {
+    let mut w = World::new(
+        ServerConfig {
+            max_clients: 1,
+            ..ServerConfig::default()
+        },
+        None,
+    );
+    w.add_client(ClientConfig::default(), None);
+    w.connect_all();
+    // The second client is one packet away from being accepted...
+    w.add_client(ClientConfig::default(), None);
+    let now = w.now;
+    w.clients[0].send(Channel::Reliable, b"bye").unwrap();
+    w.clients[0].flush(now);
+    w.clients[0].disconnect(now);
+    w.clients[1].update(now); // request
+    w.server.update(now); // reads "bye", the disconnect and the request: challenge
+    w.clients[1].update(now); // response
+    // ...when the server reads its response with the first one's events still unread.
+    w.server.update(now);
+    assert_eq!(w.server.num_clients(), 0, "the slot still has a history");
+    let events: Vec<_> = std::iter::from_fn(|| w.server.receive()).collect();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events.iter().all(|e| e.client() == ClientId(0)));
+    // The client just repeats its response and gets in: a delay, not a refusal.
+    assert!(w.step_until(Duration::from_secs(1), |w| w.clients[1].is_connected()));
+    assert_eq!(w.clients[1].client_id(), Some(ClientId(0)));
+}
+
 #[test]
 fn messages_both_ways_and_send_to_all() {
     let mut w = World::new(ServerConfig::default(), None);

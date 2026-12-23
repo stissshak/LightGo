@@ -1,4 +1,4 @@
-//! Shared pieces of the lg_net fuzz targets.
+//! Shared pieces of the fuzz targets.
 //!
 //! The fuzz targets (`fuzz/fuzz_targets/*.rs`) and the seed generator (`gen_seeds`) must
 //! agree on two things, so both live here:
@@ -14,6 +14,17 @@
 //! bookkeeping, the snapshot history, the welcome assembler) only misbehaves after the
 //! *right series* of inputs. libFuzzer mutates bytes, and with this framing a byte
 //! mutation can change one message, the boundary between two, or how many there are.
+//!
+//! The harnesses of the game-level targets are modules here too ([`components`],
+//! [`replicator`], [`client_dispatch`], [`server_dispatch`]) instead of living in the target
+//! files. That way `gen_seeds` can run every seed through the same code and check that it
+//! gets where it should (past the welcome, into the game): a seed that silently stopped
+//! working would only show up as a fuzzer that finds nothing.
+
+pub mod client_dispatch;
+pub mod components;
+pub mod replicator;
+pub mod server_dispatch;
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
