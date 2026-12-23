@@ -85,5 +85,8 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
   `cargo fmt --check`, `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace`, no
   validation-layer errors in debug runs, and for `lg_ecs` (or any crate with storage
   `unsafe`): `cargo +nightly miri test -p <crate>`.
+  `scripts/gate.sh` runs all of it: one line per step, the relevant errors of failing ones,
+  logs in `target/gate/`, non-zero exit on failure; Miri only when `lg_ecs` or other storage
+  `unsafe` changed against `main`.
 - Commit only on a branch; the owner merges into `main` after review.
 - Dev machine has an NVIDIA RTX 4060 Laptop plus an Intel iGPU: always prefer the discrete GPU.
