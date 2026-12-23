@@ -54,8 +54,9 @@ use lg_math::Vec3;
 
 use super::DecodeError;
 use super::messages::{
-    GameEvent, InputMessage, ItemStates, MAX_NET_ENTITIES, MAX_SNAPSHOT_EVENTS, NetEntity,
-    OwnCombat, ProjectileState, PublicCombat, RemotePlayer, Snapshot,
+    GameEvent, InputMessage, ItemStates, MAX_NET_COMPONENT_BYTES, MAX_NET_COMPONENTS_PER_ENTITY,
+    MAX_NET_ENTITIES, MAX_SNAPSHOT_EVENTS, NetEntity, OwnCombat, ProjectileState, PublicCombat,
+    RemotePlayer, Snapshot,
 };
 use crate::transport::MAX_MESSAGE_SIZE;
 
@@ -158,6 +159,9 @@ pub struct ServerReplication {
     items: ItemStates,
     /// The game's replicated entities, sorted by id (see [`NetEntity`]).
     replicated: Vec<NetEntity>,
+    /// The warning in [`ServerReplication::set_replicated`] was logged (it would repeat
+    /// every tick).
+    warned_left_out: bool,
 }
 
 const MISSED_LOG: usize = 64;
@@ -184,12 +188,33 @@ impl ServerReplication {
             volumes: GameplayVolumes::default(),
             items: ItemStates::default(),
             replicated: Vec::new(),
+            warned_left_out: false,
         }
     }
 
     /// The game's replicated entities as of this tick (any order; sorted here, duplicate
     /// ids dropped, at most [`MAX_NET_ENTITIES`]).
+    ///
+    /// Clients reject a snapshot with a component over [`MAX_NET_COMPONENT_BYTES`] or an
+    /// entity with more than [`MAX_NET_COMPONENTS_PER_ENTITY`]. The *whole* snapshot, so one
+    /// long string in one component would freeze the game for everybody. Such components are
+    /// left out instead (with a warning, once): the game's bug costs that component only.
     pub fn set_replicated(&mut self, mut entities: Vec<NetEntity>) {
+        let mut left_out = 0;
+        for e in &mut entities {
+            let before = e.components.len();
+            e.components
+                .retain(|(_, bytes)| bytes.len() <= MAX_NET_COMPONENT_BYTES);
+            e.components.truncate(MAX_NET_COMPONENTS_PER_ENTITY);
+            left_out += before - e.components.len();
+        }
+        if left_out > 0 && !self.warned_left_out {
+            self.warned_left_out = true;
+            log::warn!(
+                "{left_out} replicated component(s) not sent: over {MAX_NET_COMPONENT_BYTES} \
+                 bytes encoded, or more than {MAX_NET_COMPONENTS_PER_ENTITY} on one entity"
+            );
+        }
         entities.sort_by_key(|e| e.id);
         entities.dedup_by_key(|e| e.id);
         entities.truncate(MAX_NET_ENTITIES);
@@ -748,6 +773,38 @@ mod tests {
             vec![ev(t2.0)],
             "the acked snapshot carried the first"
         );
+    }
+
+    /// Found by fuzzing (`replicator`): the encoder wrote components of any size, the
+    /// decoder rejects the snapshot above 512 bytes.
+    #[test]
+    fn components_over_the_protocol_limits_are_left_out() {
+        let mut s = ServerReplication::new(ServerConfig::default(), MoveConfig::default());
+        s.connect(1, Vec3::ZERO);
+        let big = |n: usize| vec![7u8; n];
+        s.set_replicated(vec![
+            NetEntity {
+                id: 1,
+                components: vec![
+                    (0, big(MAX_NET_COMPONENT_BYTES)),
+                    (1, big(MAX_NET_COMPONENT_BYTES + 1)),
+                    (2, big(1)),
+                ],
+            },
+            NetEntity {
+                id: 2,
+                components: (0..40).map(|i| (i, vec![i])).collect(),
+            },
+        ]);
+        s.tick(&AabbWorld::with_ground(0.0));
+        let (_, bytes) = s.build_snapshot(1).unwrap();
+        let snap = Snapshot::decode(&bytes, None).expect("clients can read it");
+        let sent = |i: usize| -> Vec<u8> {
+            let e: &NetEntity = &snap.replicated[i];
+            e.components.iter().map(|(index, _)| *index).collect()
+        };
+        assert_eq!(sent(0), [0, 2]);
+        assert_eq!(sent(1).len(), MAX_NET_COMPONENTS_PER_ENTITY);
     }
 
     #[test]
