@@ -131,6 +131,89 @@ impl Default for MoveConfig {
 }
 
 impl MoveConfig {
+    /// Check the config can be simulated: [`step`] must never panic, whatever the values.
+    ///
+    /// Needed because a config can come from outside the program: the server sends its
+    /// own in the welcome (`lg_net::replication::Welcome`), and a client predicts with it.
+    /// Checked:
+    /// - every number is finite (NaN/infinity would spread into every position);
+    /// - `max_pitch` in `0..=pi/2` and `eye_height_speed >= 0`: `step` clamps with
+    ///   `x.clamp(-limit, limit)`, and `f32::clamp` *panics* when its min is above its max,
+    ///   so a negative limit would crash on the first tick (found by fuzzing, see
+    ///   `docs/learn/31-fuzzing.md`);
+    /// - the player box has a size: `half_width > 0`, `0 < crouch_height <= stand_height`
+    ///   (a negative extent turns collision inside out).
+    ///
+    /// Gameplay choices stay free: zero or negative gravity, zero friction, odd speeds.
+    ///
+    /// # Errors
+    /// A message naming the first bad field.
+    pub fn validate(&self) -> Result<(), String> {
+        let Self {
+            max_speed,
+            ground_accel,
+            friction,
+            stop_speed,
+            air_accel,
+            air_wish_speed_cap,
+            gravity,
+            jump_height,
+            auto_bunnyhop: _,
+            crouch_speed_factor,
+            half_width,
+            stand_height,
+            crouch_height,
+            stand_eye_height,
+            crouch_eye_height,
+            eye_height_speed,
+            step_height,
+            min_ground_normal_y,
+            max_pitch,
+        } = *self;
+        let numbers = [
+            ("max_speed", max_speed),
+            ("ground_accel", ground_accel),
+            ("friction", friction),
+            ("stop_speed", stop_speed),
+            ("air_accel", air_accel),
+            ("air_wish_speed_cap", air_wish_speed_cap),
+            ("gravity", gravity),
+            ("jump_height", jump_height),
+            ("crouch_speed_factor", crouch_speed_factor),
+            ("half_width", half_width),
+            ("stand_height", stand_height),
+            ("crouch_height", crouch_height),
+            ("stand_eye_height", stand_eye_height),
+            ("crouch_eye_height", crouch_eye_height),
+            ("eye_height_speed", eye_height_speed),
+            ("step_height", step_height),
+            ("min_ground_normal_y", min_ground_normal_y),
+            ("max_pitch", max_pitch),
+        ];
+        if let Some((name, v)) = numbers.iter().find(|(_, v)| !v.is_finite()) {
+            return Err(format!("{name} must be finite, is {v}"));
+        }
+        if !(0.0..=std::f32::consts::FRAC_PI_2).contains(&max_pitch) {
+            return Err(format!(
+                "max_pitch must be in 0..=pi/2 radians, is {max_pitch}"
+            ));
+        }
+        if eye_height_speed < 0.0 {
+            return Err(format!(
+                "eye_height_speed must be >= 0, is {eye_height_speed}"
+            ));
+        }
+        if half_width <= 0.0 {
+            return Err(format!("half_width must be > 0, is {half_width}"));
+        }
+        if !(crouch_height > 0.0 && crouch_height <= stand_height) {
+            return Err(format!(
+                "need 0 < crouch_height <= stand_height, have {crouch_height} and {stand_height}"
+            ));
+        }
+        Ok(())
+    }
+
     /// Initial upward speed of a jump: from `v^2 = 2 g h` (energy conservation).
     #[must_use]
     pub fn jump_speed(&self) -> f32 {

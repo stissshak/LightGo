@@ -1,0 +1,87 @@
+# Coverage-guided fuzz targets for lg_net's decoders (cargo-fuzz + libFuzzer).
+#
+# This is its OWN workspace (the `[workspace]` table below), deliberately outside the main
+# one: the root workspace only lists crates/*, apps/* and games/*, so `cargo build`,
+# `cargo test` and CI never see these crates and never need nightly or libFuzzer.
+#
+# Run with `scripts/fuzz.sh <target> <seconds>`; see docs/learn/31-fuzzing.md.
+
+[package]
+name = "lg_net_fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lg_core = { path = "../crates/lg_core" }
+lg_engine = { path = "../crates/lg_engine" }
+lg_math = { path = "../crates/lg_math" }
+lg_net = { path = "../crates/lg_net" }
+lg_net_fuzz_support = { path = "support" }
+
+[workspace]
+members = [".", "support"]
+
+# One [[bin]] per fuzz target. `test = false` etc.: these are libFuzzer entry points, not
+# programs with a `main`, so `cargo test` / `cargo doc` must not try to build them as such.
+
+[[bin]]
+name = "transport_packet"
+path = "fuzz_targets/transport_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transport_endpoints"
+path = "fuzz_targets/transport_endpoints.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "input_message"
+path = "fuzz_targets/input_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hello"
+path = "fuzz_targets/hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reliable_message"
+path = "fuzz_targets/reliable_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot"
+path = "fuzz_targets/snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_snapshots"
+path = "fuzz_targets/client_snapshots.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "welcome"
+path = "fuzz_targets/welcome.rs"
+test = false
+doc = false
+bench = false

@@ -435,3 +435,63 @@ fn holding_jump_does_not_rejump_on_landing() {
     }
     assert!(takeoffs >= 2, "auto-bhop re-jumps, got {takeoffs}");
 }
+
+#[test]
+fn validate_accepts_defaults_and_odd_gameplay_choices() {
+    cfg().validate().unwrap();
+    for c in [
+        MoveConfig {
+            gravity: 0.0, // space level
+            friction: 0.0,
+            ..cfg()
+        },
+        MoveConfig {
+            gravity: -5.0,
+            max_pitch: 0.0,
+            eye_height_speed: 0.0,
+            crouch_height: 1.8, // crouching does nothing
+            ..cfg()
+        },
+    ] {
+        c.validate().unwrap();
+    }
+}
+
+/// Every config `validate` accepts must step without panicking: the limits of the clamps
+/// in `step` are the reason `validate` exists.
+#[test]
+fn validate_rejects_what_step_cannot_handle() {
+    let bad = [
+        MoveConfig {
+            max_pitch: -0.1,
+            ..cfg()
+        },
+        MoveConfig {
+            max_pitch: 2.0,
+            ..cfg()
+        },
+        MoveConfig {
+            eye_height_speed: -1.0,
+            ..cfg()
+        },
+        MoveConfig {
+            half_width: 0.0,
+            ..cfg()
+        },
+        MoveConfig {
+            crouch_height: 2.0,
+            ..cfg()
+        },
+        MoveConfig {
+            gravity: f32::NAN,
+            ..cfg()
+        },
+        MoveConfig {
+            step_height: f32::INFINITY,
+            ..cfg()
+        },
+    ];
+    for c in bad {
+        assert!(c.validate().is_err(), "{c:?}");
+    }
+}

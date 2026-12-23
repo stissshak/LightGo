@@ -18,6 +18,8 @@ cargo +nightly miri test -p lg_ecs             # when lg_ecs (or any storage `un
 cargo run -p client --features profile         # Tracy zones (viewer 0.15.0), docs/learn/22
 LIGHTGO_BENCH=20 cargo run --release -p client # benchmark report in target/bench/
 cargo test -p <crate> <name> -- --nocapture    # one test with output
+cargo deny check                               # dependency licenses, advisories, duplicates, sources (deny.toml)
+scripts/fuzz.sh <target> <seconds>             # fuzz an lg_net decoder (nightly + cargo-fuzz), docs/learn/31
 ```
 
 **Merge gate** (all must pass): build, test, clippy `-D warnings`, `fmt --check`, doc
@@ -41,6 +43,10 @@ or any crate whose `unsafe` code changed.
 - `package` (pushes to `main` after `check`, or *Run workflow* on any branch):
   `lightgo package --server` of the arena and of a fresh `lightgo new` project on Linux and
   Windows, each packaged server started from a temp folder; folders uploaded as artifacts.
+
+`.github/workflows/deny.yml` (every PR, push to `main`, and weekly): `cargo deny check` for
+the main and the `fuzz/` workspace, policy in `deny.toml`. Never add an `ignore`, `exceptions`,
+`clarify` or `skip` entry there, or a license to `allow`, without asking the owner.
 
 The toolchain comes from `rust-toolchain.toml` (1.93 + clippy, rustfmt); bump it there,
 deliberately (new clippy lints, egui's MSRV). CI runners have **no GPU and no display**:
@@ -78,7 +84,8 @@ merge gate. Keep `Cargo.lock` committed and current (`--locked`).
 | `apps/server` | dedicated server launcher; `examples/bot_client.rs`; `tests/headless_deps.rs` | no |
 | `apps/mcp` | `lightgo-mcp`, MCP server for LLMs (tools, resources, prompts) | no |
 | `apps/levelgen` | writes `assets/levels/test_level.glb` (with procedural PBR textures; `committed_level_is_up_to_date` checks it) | no |
-| `scripts/` | `fetch_sample_assets.{sh,ps1}`: Khronos sample models into git-ignored `assets/external/` (licenses in `assets/external/LICENSES.md`) | |
+| `scripts/` | `fetch_sample_assets.{sh,ps1}`: Khronos sample models into git-ignored `assets/external/` (licenses in `assets/external/LICENSES.md`); `fuzz.sh <target> <seconds>` | |
+| `fuzz/` | cargo-fuzz targets for every `lg_net` decoder of network input (own workspace: not in `cargo build`/CI); `support/` = fixtures + `gen_seeds` (docs/learn/31) | |
 | `shaders/` | GLSL compiled to SPIR-V by `crates/lg_render/build.rs` | |
 | `docs/learn/` | explainer per milestone; `docs/llm/`: docs for LLMs operating the engine | |
 
