@@ -279,6 +279,15 @@ reference mode. Constants are duplicated in `lg_engine::exposure`, `exposure/mat
 `shaders/exposure_common.glsl` (tests compare them). Client `LIGHTGO_EXPOSURE`,
 `LIGHTGO_EXPOSURE_EV`, `LIGHTGO_SKY_LIGHT`.
 
+**GI quality check** (`scripts/gi_check.sh`, `docs/testing-reference.md` "Automated GI
+check"): scores real-time GI against the reference path tracer on gi_demo with NVIDIA FLIP
+(needs the RTX GPU and a visible window; not in CI). Before a GI or shading change run
+`--save-baseline`, after it `--baseline main` (exit 0 ok, 1 worse, 2 the check failed). Two
+methods in one build: `--set LIGHTGO_GI=... --save-baseline a`, then `--set ... --baseline a`.
+Measured noise 0.0056, threshold 0.01. FLIP favours dark images: read RT/Ref lum and the `gi`
+rows too. After changing shared shading, lights or the path tracer: `--regen-reference`.
+Still camera only: check motion by eye.
+
 **Arena volumes** (`docs/learn/16-arena-gameplay-volumes.md`, `crates/lg_engine/src/gameplay.rs`,
 `crates/lg_game/src/gameplay.rs`): `TriggerVolume` + `JumpPad` / `Teleporter` (destination
 by entity `Name`, exit faces its -Z). Applied right after `step` by `step_with_volumes` on
