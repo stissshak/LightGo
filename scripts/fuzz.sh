@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Fuzz one of lg_net's decoders for a while: scripts/fuzz.sh <target> <seconds>
+# Fuzz the code that reads network input for a while: scripts/fuzz.sh <target> <seconds>
 #
 #   scripts/fuzz.sh                       # list the targets
 #   scripts/fuzz.sh snapshot 300          # fuzz snapshot decoding for 5 minutes
+#   scripts/fuzz.sh server_dispatch 300   # fuzz the whole game server with hostile clients
 #   scripts/fuzz.sh welcome 300 -fork=4 -ignore_crashes=1
 #                                         # extra arguments go to libFuzzer; these two keep
 #                                         # going after a crash, to collect every distinct one
@@ -22,7 +23,8 @@
 #
 # What counts as a crash: a panic (including integer overflow and failed assertions),
 # a memory error, one input taking longer than TIMEOUT seconds (an endless loop), or a
-# single allocation over MALLOC_LIMIT_MB (a size taken from the wire). Override with
+# single allocation over MALLOC_LIMIT_MB (a size taken from the wire; the default depends on
+# the target). Override with
 # environment variables, e.g. TIMEOUT=2 scripts/fuzz.sh welcome 60.
 set -euo pipefail
 
@@ -52,7 +54,13 @@ if ! cargo fuzz --version >/dev/null 2>&1; then
 fi
 
 TIMEOUT=${TIMEOUT:-5}
-MALLOC_LIMIT_MB=${MALLOC_LIMIT_MB:-64}
+# One replicated component is at most 512 bytes on the wire, so decoding one has no business
+# allocating megabytes: a much lower limit there catches a count that is trusted too early.
+case $target in
+    replicate_component) default_malloc_mb=2 ;;
+    *) default_malloc_mb=64 ;;
+esac
+MALLOC_LIMIT_MB=${MALLOC_LIMIT_MB:-$default_malloc_mb}
 
 echo "== generating seeds"
 cargo run -q --release --manifest-path "$fuzz_dir/Cargo.toml" -p lg_net_fuzz_support \

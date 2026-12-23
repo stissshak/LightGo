@@ -11,6 +11,9 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 lg_core = { path = "../../crates/lg_core" }
+lg_ecs = { path = "../../crates/lg_ecs" }
 lg_engine = { path = "../../crates/lg_engine" }
+lg_game = { path = "../../crates/lg_game" }
 lg_math = { path = "../../crates/lg_math" }
 lg_net = { path = "../../crates/lg_net" }
+lg_reflect = { path = "../../crates/lg_reflect" }

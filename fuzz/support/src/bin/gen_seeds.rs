@@ -14,15 +14,28 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use lg_core::Tick;
+use lg_ecs::World;
 use lg_engine::demo::scripted_input;
-use lg_net::replication::{Hello, InputMessage, ReliableMessage, Snapshot, WelcomeAssembler};
+use lg_game::replicate::ServerReplicator;
+use lg_game::rules::{MatchPhase, MatchState, PlayerInfo, PlayerScore};
+use lg_math::Vec3;
+use lg_net::replication::{
+    GameEvent, GameEventKind, Hello, InputMessage, NetEntity, ReliableMessage, Snapshot,
+    WelcomeAssembler,
+};
 use lg_net::transport::codec::ByteWriter;
 use lg_net::transport::packet::{self, DenyReason, Packet, PayloadHeader};
 use lg_net::transport::{Channel, MAX_PACKET_SIZE};
+use lg_net_fuzz_support::components::{
+    Kitchen, Spin, Tree, check_component, registry, sample_kitchen, sample_tree,
+};
 use lg_net_fuzz_support::endpoint_ops::*;
+use lg_net_fuzz_support::replicator::sample_values;
 use lg_net_fuzz_support::{
     Endpoints, TICK, baselines, push_frame, replication_run, sample_welcome,
 };
+use lg_net_fuzz_support::{client_dispatch, replicator, server_dispatch};
+use lg_reflect::replicate::to_bytes;
 
 struct Out {
     root: PathBuf,
@@ -306,6 +319,327 @@ fn welcome() -> Vec<Vec<u8>> {
     seeds
 }
 
+fn frame(out: &mut Vec<u8>, head: &[u8], rest: &[u8]) {
+    push_frame(out, &[head, rest].concat());
+}
+
+/// `[type]` + the same component twice / two different ones.
+fn replicate_component() -> Vec<Vec<u8>> {
+    let mut seeds = Vec::new();
+    let mut seed = |kind: u8, a: &[u8], b: &[u8]| {
+        let mut s = vec![kind];
+        push_frame(&mut s, a);
+        push_frame(&mut s, b);
+        seeds.push(s);
+    };
+    seed(
+        0,
+        &to_bytes(&sample_kitchen(1)),
+        &to_bytes(&sample_kitchen(2)),
+    );
+    seed(0, &to_bytes(&Kitchen::default()), &[]);
+    seed(1, &to_bytes(&sample_tree(2)), &to_bytes(&sample_tree(9)));
+    let spin = |speed: f32| {
+        to_bytes(&Spin {
+            speed,
+            axis: Vec3::Y,
+        })
+    };
+    seed(2, &spin(1.0), &spin(f32::NAN));
+    let score = PlayerScore {
+        score: -3,
+        kills: 300,
+        deaths: 0,
+        team: 2,
+    };
+    seed(3, &to_bytes(&match_state()), &[]);
+    seed(4, &to_bytes(&score), &to_bytes(&PlayerScore::default()));
+    seeds
+}
+
+fn match_state() -> MatchState {
+    MatchState {
+        mode: "Team Deathmatch".to_owned(),
+        phase: MatchPhase::Ended,
+        phase_end_tick: 9000,
+        score_limit: 50,
+        team_scores: vec![12, -1],
+        winner_player: None,
+        winner_team: Some(1),
+        match_number: 3,
+    }
+}
+
+/// The part of an encoded snapshot after its header (type, tick, age), which the harness
+/// writes itself.
+fn body(snapshot: &[u8]) -> &[u8] {
+    &snapshot[6..]
+}
+
+/// Just the replicated section of a snapshot with these entities: the bytes between
+/// "0 ticks back, flags" and the four empty lists at the end.
+fn replicated_section(list: Vec<NetEntity>) -> Vec<u8> {
+    let snap = Snapshot {
+        tick: Tick(1),
+        last_processed_input: Tick(1),
+        replicated: list,
+        ..Snapshot::default()
+    };
+    let bytes = snap.encode(None);
+    bytes[8..bytes.len() - 4].to_vec()
+}
+
+fn replicator() -> Vec<Vec<u8>> {
+    // Hostile server, honest table: full lists that add, change and drop things.
+    let mut world = World::new();
+    let mut server = ServerReplicator::new(registry());
+    let a = world.spawn((sample_kitchen(1), Spin::default()));
+    let mut hostile = vec![0, 0];
+    let mut send = |s: &mut Vec<u8>, world: &mut World| {
+        let list = server.collect(world).into_iter().map(|(_, n)| n).collect();
+        frame(s, &[0], &replicated_section(list));
+    };
+    send(&mut hostile, &mut world);
+    let b = world.spawn((sample_tree(3), match_state()));
+    send(&mut hostile, &mut world);
+    world.remove::<Kitchen>(a);
+    world.insert(b, PlayerScore::default());
+    send(&mut hostile, &mut world);
+    world.despawn(a);
+    send(&mut hostile, &mut world);
+    // The same messages with a table in another order.
+    let mut reordered = vec![0, 4, 3, 1, 0, 2];
+    reordered.extend(&hostile[2..]);
+
+    // Honest server: every kind of component on two entities, one removed, one despawned.
+    let mut honest = vec![1];
+    for (i, (op, bytes)) in sample_values().into_iter().enumerate() {
+        frame(&mut honest, &[op, i as u8 % 2], &bytes);
+    }
+    for op in [7u8, 5, 6, 7] {
+        frame(&mut honest, &[op, 0], &[]);
+    }
+    vec![hostile, reordered, honest]
+}
+
+fn client_dispatch() -> Vec<Vec<u8>> {
+    use client_dispatch::{keys, op};
+    let frames_op = |s: &mut Vec<u8>, count: u8, held: u8| {
+        frame(s, &[op::FRAMES, count - 1, held], &[]);
+    };
+    // Snapshots of a real server run (own state, combat, projectiles, events, items).
+    // `replication_run`'s entity bytes are made up, so give them real components.
+    let (server, _) = replication_run(12);
+    let mut snap = server.snapshot_for(1).unwrap();
+    let mut world = World::new();
+    world.spawn((PlayerInfo { id: 1 }, PlayerScore::default()));
+    world.spawn((PlayerInfo { id: 2 }, sample_kitchen(3)));
+    world.spawn((match_state(), sample_tree(2)));
+    snap.replicated = ServerReplicator::new(registry())
+        .collect(&mut world)
+        .into_iter()
+        .map(|(_, n)| n)
+        .collect();
+    let full = snap.encode(None);
+    let kill = &reliable_message()[0];
+
+    // A normal game: welcome, snapshots, shooting with both weapons, a kill.
+    let mut game = Vec::new();
+    frame(&mut game, &[op::RELIABLE], kill); // before the welcome: harmless
+    frame(&mut game, &[op::WELCOME], &[]);
+    frames_op(&mut game, 2, 0);
+    frame(&mut game, &[op::SNAPSHOT, 1, 0], body(&full));
+    frames_op(&mut game, 3, keys::FIRE | keys::FORWARD);
+    let mut prev = snap.clone();
+    for i in 1..8u8 {
+        let mut next = prev.clone();
+        next.tick = prev.tick.next();
+        next.last_processed_input = next.tick;
+        next.players[0].pos[0] += 20;
+        next.players[0].fire_seq += 1;
+        if let Some(c) = &mut next.own_combat {
+            // Rifle first, then the launcher, ready to fire (switching takes 24 ticks).
+            c.weapon.owned = 3;
+            c.weapon.slot = u8::from(i >= 4);
+            c.weapon.cooldown = 0;
+            c.weapon.ammo = [30, 4, 0, 0, 0, 0, 0];
+            c.weapon.reserve = [60, 8, 0, 0, 0, 0, 0];
+            c.respawn_tick = (i > 6).then_some(Tick(next.tick.0 + 2));
+        }
+        // Every kind of event: the client looks items up by an index from the wire.
+        let kind = match i {
+            1 => GameEventKind::Pickup { item: 1, player: 1 }, // ours: ammo
+            2 => GameEventKind::Pickup { item: 0, player: 1 }, // ours: a weapon
+            3 => GameEventKind::Pickup { item: 2, player: 2 }, // somebody else's
+            4 => GameEventKind::Hit {
+                victim: 2,
+                damage: 25,
+                headshot: true,
+                killed: true,
+            },
+            5 => GameEventKind::Hurt {
+                attacker: 3,
+                damage: 40,
+            },
+            _ => GameEventKind::Explosion {
+                pos: [1, -2, 300],
+                weapon: 1,
+            },
+        };
+        next.events = vec![GameEvent {
+            tick: next.tick,
+            kind,
+        }];
+        frame(
+            &mut game,
+            &[op::SNAPSHOT, 1, 1],
+            body(&next.encode(Some(&prev))),
+        );
+        frames_op(&mut game, 2, keys::FIRE);
+        prev = next;
+    }
+    frame(&mut game, &[op::RELIABLE], kill);
+    frame(&mut game, &[op::RELIABLE], &reliable_message()[2]);
+
+    // The same start at the end of time: ticks just below u32::MAX.
+    let mut late = Vec::new();
+    frame(&mut late, &[op::WELCOME], &[]);
+    frames_op(&mut late, 1, 0); // a snapshot in the same packet would overtake the welcome
+    let mut far = prev.clone();
+    far.tick = Tick(u32::MAX - 7);
+    far.last_processed_input = far.tick;
+    far.own_combat.as_mut().unwrap().respawn_tick = None; // holding the launcher
+    frame(&mut late, &[op::UNRELIABLE], &far.encode(None));
+    frames_op(&mut late, 4, keys::FIRE);
+    frame(&mut late, &[op::SNAPSHOT, 2, 0], body(&full));
+    frames_op(&mut late, 4, keys::RELOAD | keys::JUMP);
+
+    // Damaged welcomes: one that names a component we don't know (its last byte is the last
+    // letter of a name), and one torn in the middle.
+    let welcome_body = client_dispatch::welcome().encode_body();
+    let last = (welcome_body.len() as u16 - 1).to_le_bytes();
+    let mut damaged = Vec::new();
+    frame(&mut damaged, &[op::WELCOME], &[last[0], last[1], 1]);
+    frames_op(&mut damaged, 2, 0);
+    let parts = client_dispatch::welcome_messages(&welcome_body);
+    let mut torn = Vec::new();
+    frame(&mut torn, &[op::RELIABLE], &parts[0][..60]);
+    frame(&mut torn, &[op::RELIABLE], &parts[0]);
+    frames_op(&mut torn, 2, 0);
+    frame(&mut torn, &[op::SNAPSHOT, 1, 0], body(&full));
+    vec![game, late, damaged, torn]
+}
+
+fn server_dispatch() -> Vec<Vec<u8>> {
+    use server_dispatch::op;
+    let ticks = |s: &mut Vec<u8>, n: u8| frame(s, &[op::TICKS, n - 1], &[]);
+    // `n` inputs without their ticks: walk, turn, shoot.
+    let raw_inputs = |n: u32| -> Vec<u8> {
+        (0..n)
+            .flat_map(|t| {
+                let mut i = scripted_input(Tick(t * 9));
+                i.buttons = lg_engine::Buttons::FIRE;
+                i.view_age = 12;
+                i.to_bytes()[4..].to_vec()
+            })
+            .collect()
+    };
+    // Two attackers join and play normally while an honest player joins.
+    let mut play = Vec::new();
+    frame(&mut play, &[op::READY], &[]);
+    frame(&mut play, &[op::READY | op::SECOND_ATTACKER], &[]);
+    frame(&mut play, &[op::HONEST_JOIN], &[]);
+    for _ in 0..6 {
+        ticks(&mut play, 4);
+        frame(&mut play, &[op::INPUT, 6, 1], &raw_inputs(8));
+        frame(
+            &mut play,
+            &[op::INPUT | op::SECOND_ATTACKER, 3, 0],
+            &raw_inputs(4),
+        );
+    }
+    frame(&mut play, &[op::RECONNECT], &[]);
+    ticks(&mut play, 8);
+
+    // Never joins: garbage, inputs before the hello, a refusal, another honest player.
+    let mut refuse = Vec::new();
+    frame(&mut refuse, &[op::UNRELIABLE], b"garbage");
+    frame(&mut refuse, &[op::RELIABLE], b"chat?");
+    frame(&mut refuse, &[op::INPUT, 2, 0], &raw_inputs(3));
+    ticks(&mut refuse, 2);
+    frame(&mut refuse, &[op::HONEST_JOIN], &[]);
+    ticks(&mut refuse, 1);
+    frame(&mut refuse, &[op::RELIABLE], &hello()[1]);
+    ticks(&mut refuse, 3);
+    // The other one says no and leaves in the same breath, like our own client does.
+    frame(
+        &mut refuse,
+        &[op::RECONNECT | op::SECOND_ATTACKER],
+        &hello()[1],
+    );
+    ticks(&mut refuse, 5);
+    frame(
+        &mut refuse,
+        &[op::RELIABLE | op::SECOND_ATTACKER],
+        &hello()[0],
+    );
+    ticks(&mut refuse, 2);
+    vec![play, refuse]
+}
+
+/// The game-level seeds must get where the interesting code is.
+fn verify_game(targets: &[(&str, Vec<Vec<u8>>)]) {
+    for (what, seeds) in targets {
+        for (i, s) in seeds.iter().enumerate() {
+            match *what {
+                "replicator" => {
+                    let r = replicator::run(s);
+                    assert!(r.applied >= 4 && r.entities >= 2, "{what} {i}: {r:?}");
+                }
+                "client_dispatch" => {
+                    let r = client_dispatch::run(s);
+                    println!("  {what} {i}: {r:?}");
+                    match i {
+                        0 => assert!(
+                            r.playing
+                                && r.snapshots == 8
+                                && r.shots >= 4
+                                && r.entities == 3
+                                && r.pickups == 3
+                                && r.hits >= 1
+                                && r.explosions >= 2
+                        ),
+                        1 => assert!(r.playing && r.snapshots == 2 && r.shots > 0),
+                        _ => assert!(r.rejected && r.snapshots == 0),
+                    }
+                }
+                "server_dispatch" => {
+                    let r = server_dispatch::run(s);
+                    println!("  {what} {i}: {r:?}");
+                    match i {
+                        0 => assert!(r.players == 4 && r.shots > 0),
+                        _ => assert!(r.players == 2 && r.bad_inputs == 0 && r.honest == 2),
+                    }
+                }
+                _ => {
+                    let mut parts = lg_net_fuzz_support::frames(&s[1..]);
+                    let first = parts.next().unwrap();
+                    let second = parts.next().unwrap();
+                    let n = match s[0] {
+                        0 => check_component::<Kitchen>(first, second),
+                        1 => check_component::<Tree>(first, second),
+                        2 => check_component::<Spin>(first, second),
+                        3 => check_component::<MatchState>(first, second),
+                        _ => check_component::<PlayerScore>(first, second),
+                    };
+                    let expected = if second.is_empty() { 1 } else { 2 };
+                    assert_eq!(n, expected, "{what} {i}");
+                }
+            }
+        }
+    }
+}
+
 /// Each seed must be *accepted* by its decoder (the same way the target calls it), or it
 /// teaches the fuzzer nothing. Catches a fixture drifting from the targets.
 fn verify(snapshot: &[Vec<u8>], welcome: &[Vec<u8>], small: &[(&str, Vec<Vec<u8>>)]) {
@@ -366,4 +700,16 @@ fn main() {
     out.write("snapshot", &snap);
     out.write("client_snapshots", &client_snapshots());
     out.write("welcome", &wel);
+
+    // Write before verifying: a seed that finds a bug should be on disk to replay.
+    let game = [
+        ("replicate_component", replicate_component()),
+        ("replicator", replicator()),
+        ("client_dispatch", client_dispatch()),
+        ("server_dispatch", server_dispatch()),
+    ];
+    for (target, seeds) in &game {
+        out.write(target, seeds);
+    }
+    verify_game(&game);
 }
