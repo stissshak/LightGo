@@ -1,0 +1,105 @@
+# cargo-deny: checks the dependency tree (Cargo.lock) against the policy in this file.
+# Run it with `cargo deny check`; CI runs it too (.github/workflows/deny.yml).
+#
+# Why: every crate we depend on ends up inside a program other people run. Four things can
+# go wrong without any compiler error, and each has a section below:
+#   [licenses]   a dependency's license asks for something we do not do
+#   [advisories] a dependency has a published security hole, or is abandoned
+#   [bans]       the same crate is compiled several times in different versions
+#   [sources]    a dependency comes from somewhere other than crates.io
+#
+# Policy: do not add an `ignore`, `exceptions`, `clarify` or `skip` entry just to make a
+# failure go away. Each one is the owner's decision, and needs a comment with the reason.
+#
+# `fuzz/` is a separate workspace with its own Cargo.lock:
+#   cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml check
+
+[graph]
+# The platforms we build and ship for. Crates only used elsewhere (macOS, Android, web) are
+# in Cargo.lock but never compiled by us, so they are left out of every check.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    # `lightgo package` cross-compiles to Windows from Linux with this one.
+    "x86_64-pc-windows-gnu",
+]
+# Turn every feature on, so optional parts (Tracy with `profile`, the `lightgo` facade's
+# `client` / `editor`) are checked too.
+all-features = true
+
+# -------------------------------------------------------------------------------------------
+# Security advisories: the RustSec database (https://rustsec.org), downloaded on each run.
+# Known vulnerabilities always fail; that is not configurable, only ignorable one by one.
+[advisories]
+version = 2
+# Crates whose authors stopped maintaining them: nobody will fix the next bug. "all" reports
+# them anywhere in the tree, not only our direct dependencies.
+unmaintained = "all"
+# Crates with a safe API that can cause undefined behavior.
+unsound = "all"
+# Versions withdrawn from crates.io by their author, usually because they are broken.
+yanked = "deny"
+ignore = []
+
+# -------------------------------------------------------------------------------------------
+# Licenses. LightGo is MIT OR Apache-2.0 and games made with it may be closed source, so a
+# dependency may ask for its notice to be shipped (lg_package writes
+# THIRD_PARTY_LICENSES.txt), but not for anything about our source code or a game's.
+#
+# Anything not in this list fails. For `A OR B` one allowed license is enough; for `A AND B`
+# all of them must be allowed.
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    # Boost: like MIT, and binaries do not even need the notice.
+    "BSL-1.0",
+    # The Unicode data tables in `unicode-ident`.
+    "Unicode-3.0",
+]
+# How sure the detector must be when it recognizes a license from its text (0 to 1).
+confidence-threshold = 0.9
+# Licenses accepted for the named crate only (approved by the owner, 2026-12-23). Any other
+# crate with one of these licenses still fails, so it gets looked at.
+exceptions = [
+    # MPL-2.0, "file-level copyleft": fine in a closed game as long as we say where the source
+    # is (THIRD_PARTY_LICENSES.txt lists each repository) and publish any change we make to
+    # these crates' own files (we make none). All come from kira (lg_audio).
+    { crate = "symphonia", allow = ["MPL-2.0"] },
+    { crate = "symphonia-codec-pcm", allow = ["MPL-2.0"] },
+    { crate = "symphonia-core", allow = ["MPL-2.0"] },
+    { crate = "symphonia-format-riff", allow = ["MPL-2.0"] },
+    { crate = "symphonia-metadata", allow = ["MPL-2.0"] },
+    { crate = "triple_buffer", allow = ["MPL-2.0"] },
+    # Public domain, no conditions; it says explicitly that no patent rights are granted.
+    # Hot reload's file watcher (lg_game).
+    { crate = "notify", allow = ["CC0-1.0"] },
+    # egui's built-in fonts: may be bundled with software if their notices go along. Only in
+    # the editor, never in a packaged game.
+    { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+    # Permissive, like MIT/BSD. Only the `fuzz/` workspace uses it; nothing ships it.
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]
+# `fuzz/` uses this file too and needs fewer licenses; do not warn about the unused ones.
+unused-allowed-license = "allow"
+
+# -------------------------------------------------------------------------------------------
+# Duplicate versions. Cargo allows two incompatible versions of one crate side by side. That
+# works, but costs compile time and binary size, and their types do not mix. It is almost
+# always caused by dependencies we do not control, so it is a warning, not a failure.
+[bans]
+multiple-versions = "warn"
+
+# -------------------------------------------------------------------------------------------
+# Sources. crates.io releases are immutable; a git branch can change under us, and an unknown
+# registry can serve a look-alike crate.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

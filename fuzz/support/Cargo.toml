@@ -1,0 +1,16 @@
+# Shared fixtures for the fuzz targets (baseline snapshots, a sample welcome, the framing
+# of multi-message inputs) and `gen_seeds`, which writes valid encoded messages as the
+# starting corpus. A normal crate (no libFuzzer), so `gen_seeds` is a plain program.
+
+[package]
+name = "lg_net_fuzz_support"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+lg_core = { path = "../../crates/lg_core" }
+lg_engine = { path = "../../crates/lg_engine" }
+lg_math = { path = "../../crates/lg_math" }
+lg_net = { path = "../../crates/lg_net" }

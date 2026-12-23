@@ -14,6 +14,7 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
 - `crates/lg_ecs`: our own archetype ECS.
 - `crates/lg_platform`: winit window + input as plain data.
 - `crates/lg_assets`: glTF loading into CPU data (no Vulkan; the server uses it too).
+- `crates/lg_net`: UDP transport, snapshots, client prediction, interpolation.
 - `crates/lg_engine`: `App` + stages/plugins, input mapping, deterministic movement and
   combat building blocks (`combat`: weapons as data, predicted weapon state, hitboxes, ray
   casts, projectiles; libm only: see `clippy.toml` in that crate), player ECS glue. Never
@@ -63,15 +64,29 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
 - `apps/mcp`: `lightgo-mcp`, the MCP (LLM) server over stdio; live via `lg_remote` or offline.
 - `apps/levelgen`: writes `assets/levels/test_level.glb` (box-only test level).
 - `shaders/`: GLSL, compiled to SPIR-V with `glslc` (from shaderc).
+- `fuzz/`: cargo-fuzz targets for `lg_net`'s decoders of network input; its own workspace
+  (never built by `cargo build`/CI). `scripts/fuzz.sh <target> <seconds>`. docs/learn/31.
 
 ## Rules
-- Simulation crates (`lg_ecs`, `lg_physics`, `lg_net`) never depend on `lg_render`/`lg_platform`.
+- Before changing a subsystem, read its section in `AGENTS.md` ("How to", "Pitfalls learned")
+  and the matching `docs/learn/` page.
+- Simulation crates (`lg_ecs`, `lg_engine`, `lg_net`, `lg_game`, `lg_command`, `lg_reflect`,
+  `lg_remote`; `lg_physics` once it exists) never depend on `lg_render`/`lg_platform`.
+- `lg_audio` is presentation only: never a dependency of the server or of simulation crates
+  (`apps/server/tests/headless_deps.rs` checks it).
 - Gameplay never reads wall-clock time; it uses `Tick` and `FixedClock::dt()`.
+- Bit-exact simulation: only `+ - * /`, `sqrt`, `abs/min/max/clamp/floor/round/%` and glam ops
+  built from them; trig/transcendentals via `lg_engine::sim_math` (libm), no `mul_add`, no glam
+  helpers with hidden trig (enforced by `clippy.toml` in `lg_engine` and `lg_game`).
+- The golden test `golden_demo_final_position` pins movement bits: never update `GOLDEN`
+  unless the movement change is intended, and say so in the commit.
 - Every `unsafe` block has a `// SAFETY:` comment.
 - Gate before merge: `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo fmt --check`, no validation-layer errors in debug runs, and for `lg_ecs` (or any crate
-  with storage `unsafe`): `cargo +nightly miri test -p <crate>`.
-  `scripts/gate.sh` runs all of it (+ `cargo doc` without warnings, as CI does): one line
-  per step, the relevant errors of failing ones, logs in `target/gate/`, non-zero exit on
-  failure; Miri only when `lg_ecs` or other storage `unsafe` changed against `main`.
+  `cargo fmt --check`, `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace`, no
+  validation-layer errors in debug runs, and for `lg_ecs` (or any crate with storage
+  `unsafe`): `cargo +nightly miri test -p <crate>`.
+  `scripts/gate.sh` runs all of it: one line per step, the relevant errors of failing ones,
+  logs in `target/gate/`, non-zero exit on failure; Miri only when `lg_ecs` or other storage
+  `unsafe` changed against `main`.
+- Commit only on a branch; the owner merges into `main` after review.
 - Dev machine has an NVIDIA RTX 4060 Laptop plus an Intel iGPU: always prefer the discrete GPU.
