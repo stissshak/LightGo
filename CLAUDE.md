@@ -71,4 +71,7 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
 - Gate before merge: `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`,
   `cargo fmt --check`, no validation-layer errors in debug runs, and for `lg_ecs` (or any crate
   with storage `unsafe`): `cargo +nightly miri test -p <crate>`.
+  `scripts/gate.sh` runs all of it (+ `cargo doc` without warnings, as CI does): one line
+  per step, the relevant errors of failing ones, logs in `target/gate/`, non-zero exit on
+  failure; Miri only when `lg_ecs` or other storage `unsafe` changed against `main`.
 - Dev machine has an NVIDIA RTX 4060 Laptop plus an Intel iGPU: always prefer the discrete GPU.
