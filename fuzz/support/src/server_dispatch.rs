@@ -224,10 +224,12 @@ pub fn run(data: &[u8]) -> Reached {
                 let now = rig.game.current_tick().0;
                 let newest = now.wrapping_add_signed(i32::from(*lead as i8));
                 let inputs: Vec<PlayerInput> = raw
-                    .chunks_exact(PlayerInput::ENCODED_LEN - 4)
+                    .as_chunks::<{ PlayerInput::ENCODED_LEN - 4 }>()
+                    .0
+                    .iter()
                     .take(MAX_INPUTS_PER_MESSAGE)
                     .filter_map(|b| {
-                        let bytes = [&newest.to_le_bytes(), b].concat();
+                        let bytes = [&newest.to_le_bytes(), b.as_slice()].concat();
                         PlayerInput::from_bytes(&bytes).ok()
                     })
                     .collect();

@@ -115,10 +115,10 @@ pub fn items() -> PickupItems {
 pub fn input(tick: Tick, held: u8) -> PlayerInput {
     let mut buttons = Buttons::NONE;
     if held & keys::FIRE != 0 {
-        buttons = buttons | Buttons::FIRE;
+        buttons |= Buttons::FIRE;
     }
     if held & keys::RELOAD != 0 {
-        buttons = buttons | Buttons::RELOAD;
+        buttons |= Buttons::RELOAD;
     }
     PlayerInput {
         tick,
@@ -267,7 +267,7 @@ pub fn run(data: &[u8]) -> Reached {
             op::UNRELIABLE => rig.snapshot(args),
             op::WELCOME => {
                 let mut body = welcome().encode_body();
-                for c in args.chunks_exact(3).take(16) {
+                for c in args.as_chunks::<3>().0.iter().take(16) {
                     let at = usize::from(u16::from_le_bytes([c[0], c[1]])) % body.len();
                     body[at] ^= c[2];
                 }

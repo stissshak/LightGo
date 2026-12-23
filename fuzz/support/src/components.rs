@@ -107,7 +107,7 @@ pub fn sample_kitchen(n: u32) -> Kitchen {
         mood: Mood::Angry,
     };
     Kitchen {
-        flag: n % 2 == 0,
+        flag: n.is_multiple_of(2),
         a: 200,
         b: -7,
         c: 60_000,
