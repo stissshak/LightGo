@@ -20,12 +20,28 @@ LIGHTGO_BENCH=20 cargo run --release -p client # benchmark report in target/benc
 cargo test -p <crate> <name> -- --nocapture    # one test with output
 cargo deny check                               # dependency licenses, advisories, duplicates, sources (deny.toml)
 scripts/fuzz.sh <target> <seconds>             # fuzz an lg_net decoder (nightly + cargo-fuzz), docs/learn/31
+scripts/gate.sh                                # the whole merge gate below, one line per step
 ```
 
 **Merge gate** (all must pass): build, test, clippy `-D warnings`, `fmt --check`, doc
 without warnings, no Vulkan validation-layer errors in a debug run of the client
 (`LIGHTGO_SMOKE_TEST_SECS=4 cargo run -p client`, then read the log), and Miri for `lg_ecs`
 or any crate whose `unsafe` code changed.
+
+`scripts/gate.sh` runs all of it with the cargo commands of CI's `check` job (`--workspace
+--locked`, rustdoc `-D warnings`, plus the two steps for code behind features: `facade` =
+`lightgo` with `client,editor`, `profile` = Tracy); change `ci.yml` and the script together.
+It prints one line per step and, for a failing step, only the lines that matter (compiler
+errors, failed tests, validation messages); full logs go to `target/gate/<step>.log`. Exit
+status: 0 passed, 1 a step failed, 2 wrong options. Inherited `LIGHTGO_*` variables are
+dropped for every step. The smoke run uses a fresh settings file and fails on `ERROR vulkan`
+log lines, a panic on any thread, a non-zero exit, a client that hangs (60 s) or stops early,
+or a log that does not show validation was on; validation *warnings* are only counted. Miri
+runs only when, against `--base` (default `main`; committed, uncommitted and untracked files),
+anything in `crates/lg_ecs` changed or a changed `.rs` file of another crate contains
+`unsafe`; `lg_render`, `lg_platform` and `lg_core` are FFI that Miri cannot run, so they get
+a note instead. `--miri` adds `lg_ecs` to that; `--no-miri` / `--no-smoke` leave a step out
+(the last line then says `WITHOUT:`, so it is not a full gate).
 
 ## CI
 
@@ -84,7 +100,7 @@ merge gate. Keep `Cargo.lock` committed and current (`--locked`).
 | `apps/server` | dedicated server launcher; `examples/bot_client.rs`; `tests/headless_deps.rs` | no |
 | `apps/mcp` | `lightgo-mcp`, MCP server for LLMs (tools, resources, prompts) | no |
 | `apps/levelgen` | writes `assets/levels/test_level.glb` (with procedural PBR textures; `committed_level_is_up_to_date` checks it) | no |
-| `scripts/` | `fetch_sample_assets.{sh,ps1}`: Khronos sample models into git-ignored `assets/external/` (licenses in `assets/external/LICENSES.md`); `fuzz.sh <target> <seconds>` | |
+| `scripts/` | `gate.sh`: the merge gate; `fetch_sample_assets.{sh,ps1}`: Khronos sample models into git-ignored `assets/external/` (licenses in `assets/external/LICENSES.md`); `fuzz.sh <target> <seconds>` | |
 | `fuzz/` | cargo-fuzz targets for every `lg_net` decoder of network input (own workspace: not in `cargo build`/CI); `support/` = fixtures + `gen_seeds` (docs/learn/31) | |
 | `shaders/` | GLSL compiled to SPIR-V by `crates/lg_render/build.rs` | |
 | `docs/learn/` | explainer per milestone; `docs/llm/`: docs for LLMs operating the engine | |
@@ -278,6 +294,15 @@ log2 histogram (`FLAG_METER`), `exposure_adapt.comp` adapts (timer `exposure`), 
 reference mode. Constants are duplicated in `lg_engine::exposure`, `exposure/math.rs` and
 `shaders/exposure_common.glsl` (tests compare them). Client `LIGHTGO_EXPOSURE`,
 `LIGHTGO_EXPOSURE_EV`, `LIGHTGO_SKY_LIGHT`.
+
+**GI quality check** (`scripts/gi_check.sh`, `docs/testing-reference.md` "Automated GI
+check"): scores real-time GI against the reference path tracer on gi_demo with NVIDIA FLIP
+(needs the RTX GPU and a visible window; not in CI). Before a GI or shading change run
+`--save-baseline`, after it `--baseline main` (exit 0 ok, 1 worse, 2 the check failed). Two
+methods in one build: `--set LIGHTGO_GI=... --save-baseline a`, then `--set ... --baseline a`.
+Measured noise 0.0056, threshold 0.01. FLIP favours dark images: read RT/Ref lum and the `gi`
+rows too. After changing shared shading, lights or the path tracer: `--regen-reference`.
+Still camera only: check motion by eye.
 
 **Arena volumes** (`docs/learn/16-arena-gameplay-volumes.md`, `crates/lg_engine/src/gameplay.rs`,
 `crates/lg_game/src/gameplay.rs`): `TriggerVolume` + `JumpPad` / `Teleporter` (destination

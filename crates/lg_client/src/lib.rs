@@ -746,6 +746,11 @@ impl App for Client {
             renderer.request_screenshot(path);
         }
         if let Some(path) = capture_file {
+            // Scripts check this line to know the reference had converged to its sample
+            // cap when the capture was taken (`scripts/gi_check.sh`).
+            if let Some(spp) = renderer.reference_samples() {
+                log::info!("Capture {}: reference {spp} spp", path.display());
+            }
             renderer.request_screenshot(path);
         }
         // Rendering (not gameplay) may use wall-clock time: it only animates visuals.
