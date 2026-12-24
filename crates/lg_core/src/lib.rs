@@ -11,6 +11,7 @@
 //!   recent log lines that remote tools read.
 //! - [`package`]: "is this a packaged game?" (`lightgo-package.json` next to the
 //!   executable); [`ship`]: what changes then (log file, crash reports).
+//! - [`settings_file`]: the game client's settings file (read by the editor, too).
 //!
 //! ```
 //! use std::time::Duration;
@@ -32,6 +33,7 @@ pub mod log_capture;
 pub mod log_init;
 pub mod package;
 pub mod paths;
+pub mod settings_file;
 pub mod ship;
 pub mod time;
 
