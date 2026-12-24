@@ -244,8 +244,9 @@ Plus `was_button_released()` (a click is press + release) and `scroll()` (wheel 
 **Grab and release.** Opening the menu releases the grab and shows the cursor; closing it
 (Resume, Escape) grabs and hides it again. The frame that re-grabs is not gameplay: its
 input, including the raw mouse delta that piled up while you moved the free cursor around
-the menu, is dropped, so the camera does not jump. A left button still held after a menu
-click (or after the click that captures the mouse) does not fire until it is released.
+the menu, is dropped, so the camera does not jump. Keys and buttons still held when the menu
+closes do nothing until they are released (`lg_engine::HeldInputs`, docs/learn/33): Space on
+Resume does not jump, a click does not shoot.
 
 **One layout for drawing and clicking.** `layout(page, screen)` returns a `MenuLayout`:
 the panel, each row's rectangle and, on value rows, the `<` arrow, the `>` arrow and the
@@ -264,8 +265,11 @@ at 4K the targets are twice as large as at 1080p.
 | press on a slider track, then move | sets the value from the x position while held (volumes, sharpen, sensitivity, FOV) |
 | click on a list value | next entry (preset, AA, render scale, perf overlay mode) |
 | wheel over a value row | one step per line (touchpad fractions add up) |
+| wheel on the key bindings page | scrolls the list, if the window is too low for all of it |
+| click on a key binding | waits for the new key or button (docs/learn/33) |
 
-Tests drive this without a window: `mouse_events(MouseFrame)` turns one frame of plain
+`Menu::frame` runs one frame of keys and mouse. Tests drive it without a window:
+`mouse_events(MouseFrame)` turns one frame of plain
 mouse data into the ordered events, and `menu.rs` tests hit-testing at several UI scales,
 hover/click, arrows, dragging and the wheel. For a screenshot with a hovered row,
 `LIGHTGO_MENU_OPEN=settings LIGHTGO_MENU_HOVER=4` puts a pretend cursor on row 4's `>`

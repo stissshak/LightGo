@@ -15,6 +15,8 @@ lg_ecs.workspace = true
 # Reflection: component schemas for the editor / LLM command API (lg_command).
 lg_reflect.workspace = true
 log.workspace = true
+# The `bindings` section of the settings file (`bindings`; lg_reflect already links it).
+serde_json.workspace = true
 libm.workspace = true
 # Profiler zones per stage (compiled out unless an app enables `lg_profile/profile`).
 lg_profile.workspace = true

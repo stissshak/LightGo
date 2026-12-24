@@ -1430,6 +1430,7 @@ dependencies = [
  "lg_reflect",
  "libm",
  "log",
+ "serde_json",
 ]
 
 [[package]]

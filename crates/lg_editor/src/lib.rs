@@ -89,7 +89,7 @@ use lg_command::ChangeEvent;
 use lg_ecs::Entity;
 use lg_ecs::World;
 use lg_engine::{
-    Environment, FrameInput, GatheredLight, LightKind, MaterialOverride, MoveConfig,
+    Bindings, Environment, FrameInput, GatheredLight, LightKind, MaterialOverride, MoveConfig,
     RenderSettings, StaticMesh, gather_lights,
 };
 use lg_math::{Transform, Vec2, Vec3};
@@ -145,6 +145,8 @@ struct Editor {
     play_audio: Option<play_audio::PlayAudio>,
     /// The play session holds the mouse.
     play_captured: bool,
+    /// The player's key bindings, read again at every Play.
+    bindings: Bindings,
     /// Play started or stopped since the last rendered frame: a camera cut for the
     /// denoiser (`FrameParams::reset_history`).
     camera_cut: bool,
@@ -226,6 +228,7 @@ impl Editor {
             play_camera: None,
             play_audio: None,
             play_captured: false,
+            bindings: Bindings::default(),
             camera_cut: false,
             camera_cut_due: false,
             fly_captured: false,
@@ -297,6 +300,7 @@ impl Editor {
             self.ui
                 .message("Stopped: back to the scene as it was before Play", false);
         } else {
+            self.bindings = saved_bindings();
             match doc.start_play() {
                 Ok(()) => self
                     .ui
@@ -330,7 +334,7 @@ impl Editor {
                 play.clear_input();
             }
             let frame_input = if self.play_captured && !just_captured {
-                frame_input(input)
+                frame_input(input, &self.bindings)
             } else {
                 FrameInput::default()
             };
@@ -939,24 +943,23 @@ fn viewport_pixels(rect: egui::Rect, pixels_per_point: f32) -> Option<Viewport> 
     })
 }
 
-/// Keyboard + mouse as the game's per-frame input (same mapping as the client).
-fn frame_input(input: &InputState) -> FrameInput {
-    let key = |k: KeyCode| input.is_key_down(k) || input.was_key_pressed(k);
-    let button = |b: MouseButton| input.is_button_down(b) || input.was_button_pressed(b);
+// `input_held` and `input_pressed`: is the key or button with this name down?
+lg_engine::named_input_functions!(InputState, KeyCode, MouseButton);
+
+/// Keyboard + mouse as the game's per-frame input, with the player's key bindings: the same
+/// `Bindings::frame_input` as the game client, so Play feels like the game.
+fn frame_input(input: &InputState, bindings: &Bindings) -> FrameInput {
     let (dx, dy) = input.mouse_delta();
-    FrameInput {
-        mouse_delta_px: Vec2::new(dx as f32, dy as f32),
-        forward: key(KeyCode::KeyW),
-        back: key(KeyCode::KeyS),
-        left: key(KeyCode::KeyA),
-        right: key(KeyCode::KeyD),
-        jump: key(KeyCode::Space),
-        crouch: key(KeyCode::ControlLeft) || key(KeyCode::KeyC),
-        fire: button(MouseButton::Left),
-        alt_fire: button(MouseButton::Right),
-        reload: key(KeyCode::KeyR),
-        weapon_slot: 0,
-    }
+    bindings.frame_input(Vec2::new(dx as f32, dy as f32), |name| {
+        input_held(input, name) || input_pressed(input, name)
+    })
+}
+
+/// The key bindings in the game client's settings file (`lg_core::settings_file`), the
+/// default keys without one. They are changed in the client's pause menu.
+fn saved_bindings() -> Bindings {
+    lg_core::settings_file::settings_text()
+        .map_or_else(Bindings::default, |t| Bindings::from_settings_text(&t))
 }
 
 /// Local bounds of every mesh, by name.
@@ -1460,4 +1463,24 @@ pub fn run(game: lg_game::Game, args: Vec<String>) -> Result<()> {
         height: 900,
     };
     lg_platform::run(config, Editor::new(args))
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    /// The editor's translation of input names to window keys knows every name, and with no
+    /// key down nothing happens. The bindings themselves are `lg_engine`'s, shared with the
+    /// game client (tests there).
+    #[test]
+    fn every_input_name_has_a_key_or_button() {
+        for i in lg_engine::bindings::INPUTS {
+            let known = key_by_name(i.name).is_some() || mouse_button_by_name(i.name).is_some();
+            assert!(known, "{}", i.name);
+        }
+        assert_eq!(
+            frame_input(&InputState::default(), &Bindings::default()),
+            FrameInput::default()
+        );
+    }
 }

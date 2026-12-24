@@ -2475,6 +2475,10 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+S / Ctrl+O", "save / open a scene file"),
     ("Ctrl+P", "play / stop (play edits are discarded on stop)"),
     ("Esc (play)", "release the mouse"),
+    (
+        "Game keys (play)",
+        "the key bindings of the game client (its menu: Settings > Key bindings)",
+    ),
 ];
 
 /// Where "spawn at camera" puts a new entity: on the ground (y = 0) where the view

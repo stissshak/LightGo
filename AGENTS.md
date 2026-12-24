@@ -161,14 +161,26 @@ a stage) or bundle it in a `Plugin` (`crates/lg_engine/src/app.rs`, `player.rs` 
 example). Read `FixedDt` / `CurrentTick` resources, never `Instant`. If the server must
 run it too, it goes into `lg_engine`/`lg_game`, not an app.
 
+**Keys and key bindings** (`docs/learn/33-key-bindings.md`): never test a `KeyCode` for a
+game action. Actions are rows of `lg_engine::bindings::ACTIONS` (id, label, category,
+default inputs); `Bindings::frame_input` turns inputs into a `FrameInput` for the client
+*and* the editor's Play mode, which pass a closure "is the input with this name down?". A
+new action: a row there, its use in `frame_input` (or `Bindings::is_down`), the test
+`default_table_equals_the_old_keys`. A new key: `bindings/names.rs`, in `INPUTS` *and* in
+`named_input_functions!`. Action ids and input names are stored in players' files: never
+rename one. Fixed keys (`fixed_reason`): Escape, Tab, F1..F12, arrows, Enter, Backspace; a
+new hotkey of the engine should be an F key and must do nothing while
+`Menu::is_capturing()`. Stored in the `bindings` section of `client_settings.json`, which
+`lg_core::settings_file` reads and writes (one section per topic: `save_section` replaces a
+whole section, so give new data its own).
+
 **Add or tune a weapon:** weapons are data: a row in the game's `weapons.json`
 (`WeaponTable`; the arena's is `games/arena/weapons.json`, the engine default
 `WeaponTable::builtin()` in `crates/lg_engine/src/combat/weapon.rs`). No wire change: the
 server sends its table in the welcome (`crates/lg_net/src/replication/welcome.rs`) and
 clients predict with it; the snapshot sends ammo for as many weapons as the table has.
 Limits: 1..=7 weapons (`PlayerInput::weapon_slot` is 3 bits), `WeaponTable::validate`
-rules; client keys exist for slots 1 and 2 only (`crates/lg_client/src/lib.rs`
-`Digit1`/`Digit2`); `sound` must be an `lg_audio::Sfx` stem, `effect` `tracer`/`rocket`.
+rules; keys 1 to 7 select the slots (`lg_engine::bindings::ACTIONS`); `sound` must be an `lg_audio::Sfx` stem, `effect` `tracer`/`rocket`.
 The arena's file must stay equal to the old table (`games/arena/src/lib.rs`
 `arena_weapons_equal_the_old_table`): change both on purpose. MCP: `get_game_data` /
 `set_game_data`. A *new field* in `WeaponDef` is a welcome format change: encoder and
