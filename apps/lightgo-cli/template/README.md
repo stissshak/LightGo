@@ -1,8 +1,8 @@
 # {{NAME}}
 
-A game made with the LightGo engine (Rust + Vulkan, hardware ray
-tracing: needs an RTX 20-class GPU or newer, and `glslc` on the `PATH` to build the
-shaders).
+A game made with the LightGo engine (Rust + Vulkan). It needs a Vulkan 1.3 GPU, and `glslc`
+on the `PATH` to build the shaders. Hardware ray tracing (RTX 20 class or newer) is optional:
+without it the picture is simpler and has no shadows yet.
 
 ```sh
 cargo run                                  # play (offline, server rules in-process)

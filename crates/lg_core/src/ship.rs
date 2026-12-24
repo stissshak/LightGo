@@ -287,7 +287,7 @@ pub fn report_fatal_error(app: &str, error: &str) {
         show_message(
             &format!("{} could not start", pkg.manifest.name),
             &format!(
-                "{error}\n\nThis game needs a GPU with hardware ray tracing (NVIDIA RTX 20 series, AMD RX 6000 series or newer) and a current Vulkan driver."
+                "{error}\n\nThis game needs a GPU that supports Vulkan 1.3 and a current graphics driver."
             ),
         );
     }

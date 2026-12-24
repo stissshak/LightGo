@@ -1,6 +1,6 @@
 # LightGo
 
-> A 3D engine for online shooters in Rust on Vulkan with hardware ray tracing: own archetype ECS, deterministic 64 Hz simulation, authoritative dedicated server with client-side prediction and lag compensation, and an MCP server (`lightgo-mcp`) through which an LLM can inspect and edit game worlds live or as scene files.
+> A 3D engine for online shooters in Rust on Vulkan with hardware ray tracing (optional; raster-only without it): own archetype ECS, deterministic 64 Hz simulation, authoritative dedicated server with client-side prediction and lag compensation, and an MCP server (`lightgo-mcp`) through which an LLM can inspect and edit game worlds live or as scene files.
 
 Two audiences: an LLM operating a world through the MCP tools should read the MCP guide first; an LLM writing code in this repository should read AGENTS.md first. Units are meters, +Y is up, yaw 0 looks toward -Z.
 
@@ -36,5 +36,6 @@ Two audiences: an LLM operating a world through the MCP tools should read the MC
 - [Arena gameplay volumes](docs/learn/16-arena-gameplay-volumes.md): trigger boxes, jump pads, teleporters; why pads are predicted, teleport snapping in interpolation
 - [Anti-aliasing and upscaling](docs/learn/15-anti-aliasing-and-upscaling.md): FXAA, SMAA, TAA/TAAU (Halton jitter, variance clipping in YCoCg), render scale, CAS, where DLSS/FSR plug in
 - [Audio](docs/learn/17-audio.md): the audio thread and callback, mixing, decibels, distance attenuation and constant-power panning, latency, why audio stays out of the deterministic simulation
+- [Without ray tracing](docs/learn/32-without-ray-tracing.md): optional Vulkan extensions, the raster-only path, what it lacks
 - [Overlay and HUD](docs/learn/08-overlay-and-hud.md): the rasterized overlay
 - [Roadmap](docs/ROADMAP.md): agreed plan, optimization track, reflections research
