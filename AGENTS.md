@@ -19,7 +19,7 @@ cargo run -p client --features profile         # Tracy zones (viewer 0.15.0), do
 LIGHTGO_BENCH=20 cargo run --release -p client # benchmark report in target/bench/
 cargo test -p <crate> <name> -- --nocapture    # one test with output
 cargo deny check                               # dependency licenses, advisories, duplicates, sources (deny.toml)
-scripts/fuzz.sh <target> <seconds>             # fuzz an lg_net decoder (nightly + cargo-fuzz), docs/learn/31
+scripts/fuzz.sh <target> <seconds>             # fuzz code that reads network input (nightly + cargo-fuzz), docs/learn/31
 scripts/gate.sh                                # the whole merge gate below, one line per step
 ```
 
@@ -101,7 +101,7 @@ merge gate. Keep `Cargo.lock` committed and current (`--locked`).
 | `apps/mcp` | `lightgo-mcp`, MCP server for LLMs (tools, resources, prompts) | no |
 | `apps/levelgen` | writes `assets/levels/test_level.glb` (with procedural PBR textures; `committed_level_is_up_to_date` checks it) | no |
 | `scripts/` | `gate.sh`: the merge gate; `fetch_sample_assets.{sh,ps1}`: Khronos sample models into git-ignored `assets/external/` (licenses in `assets/external/LICENSES.md`); `fuzz.sh <target> <seconds>` | |
-| `fuzz/` | cargo-fuzz targets for every `lg_net` decoder of network input (own workspace: not in `cargo build`/CI); `support/` = fixtures + `gen_seeds` (docs/learn/31) | |
+| `fuzz/` | cargo-fuzz targets for everything that reads network input: `lg_net` decoders, replicated components, `lg_game` client and server dispatch (own workspace: not in `cargo build`/CI); `support/` = fixtures + `gen_seeds` (docs/learn/31) | |
 | `shaders/` | GLSL compiled to SPIR-V by `crates/lg_render/build.rs` | |
 | `docs/learn/` | explainer per milestone; `docs/llm/`: docs for LLMs operating the engine | |
 
@@ -195,6 +195,10 @@ prediction; deterministic like all simulation code. State clients must see: a
 4. Tests: round trip full and delta (`delta_snapshots_equal_full_and_are_small`),
    prediction stays bit-exact (`rtt_100ms_with_loss_reconciles_bit_exact`), and
    `malformed_bytes_never_panic` (decoders must reject, never panic, on any input).
+5. Fuzz it: after changing code that reads network input (`lg_net` decoders,
+   `#[derive(Replicate)]` field kinds, `lg_game` client/server dispatch), run the matching
+   `scripts/fuzz.sh` target. A new message, event or field kind also needs a seed in
+   `gen_seeds` (`fuzz/support`): without one the fuzzer may never reach it.
 
 **Add an MCP tool** (`apps/mcp/src/tools.rs`):
 - A new Command API op: add the `Command` variant (`crates/lg_command/src/command.rs`),
@@ -427,6 +431,13 @@ the client (smoke test, `LIGHTGO_SCREENSHOT=out.png`) and check validation outpu
   disallowed std call slipping in; treat it as a compatibility alarm (rule 4).
 - Clippy's determinism guard only covers `lg_engine` and `lg_game` (nearest
   `clippy.toml`); simulation code placed elsewhere is unguarded.
+- **Replicated components have a size limit:** at most 512 bytes encoded each and 32 per
+  entity. The server leaves out the rest and warns once; clients never see it.
+- **Tick numbers from the network can be anything:** write `a.saturating_sub(b) > limit`,
+  never `a > b + limit`, which overflows near `u32::MAX` (a panic in debug builds).
+- **A server slot is not reused while its events are unread** (`lg_net` transport): or the
+  game applies the old client's last messages to the new one and kicks the wrong player.
+  Keep it that way when touching the transport.
 - `Name` is not a reflected component: tools set names through `spawn {name}` / `rename`.
 - `assets/levels/test_level.glb` is generated: change `apps/levelgen`, then re-run it;
   scene-file levels use it as their mesh library, so mesh names (`crate_cube/0`, ...) are an
