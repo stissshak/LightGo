@@ -62,7 +62,8 @@
 //!   or a roughness cutoff like `0.4` (ray traced reflections, docs/learn/19),
 //!   `LIGHTGO_REFLECTION_REUSE=8` (neighbor reflection rays reused per pixel, 0..16;
 //!   0 = off), `LIGHTGO_REFLECTION_BIAS=0.5` (reflection rays pulled toward the mirror
-//!   direction, 0..0.95; 0 = the exact lobe),
+//!   direction, 0..0.95; 0 = the exact lobe), `LIGHTGO_REFLECTED_HIGHLIGHTS=on|off`
+//!   (lamp highlights on surfaces seen in a reflection; off by default: they are noisy),
 //!   `LIGHTGO_GI=ddgi|off` (global illumination probes, docs/learn/20),
 //!   `LIGHTGO_GI_RAYS=64` (rays per probe, 16..256), `LIGHTGO_GI_PROBES=1` (draw the
 //!   probes; the `gi` debug view shows the GI alone). The saved choice lives in `client_settings.json`
@@ -1086,6 +1087,13 @@ fn init_render_settings(world: &mut World) -> settings::Graphics {
     if let Some(b) = env("LIGHTGO_REFLECTION_BIAS").and_then(|v| v.trim().parse::<f32>().ok()) {
         settings.reflection_bias = b.clamp(0.0, 0.95);
     }
+    if let Some(v) = env("LIGHTGO_REFLECTED_HIGHLIGHTS") {
+        match v.trim() {
+            "on" | "1" | "true" => settings.reflected_highlights = true,
+            "off" | "0" | "false" => settings.reflected_highlights = false,
+            _ => log::warn!("LIGHTGO_REFLECTED_HIGHLIGHTS={v:?} unknown; one of: on, off"),
+        }
+    }
     if let Some(name) = env("LIGHTGO_RENDER_MODE") {
         match lg_engine::RenderMode::from_name(&name) {
             Some(mode) => settings.render_mode = mode,
@@ -1214,6 +1222,7 @@ fn post_settings(world: &World) -> lg_render::PostSettings {
         reflections: s.reflections,
         reflection_cutoff: s.reflection_cutoff,
         reflection_bias: s.reflection_bias,
+        reflected_highlights: s.reflected_highlights,
     }
 }
 

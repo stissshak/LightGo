@@ -185,7 +185,9 @@ layout(push_constant) uniform PushConstants {
     // Reflection rays: how far each GGX sample is pulled toward the mirror direction
     // (0 = the true lobe; docs/learn/19, "Round 2").
     float reflection_bias;
-    float pad0;
+    // 1: a reflection ray also sees the lights' highlights on what it hits (see
+    // trace_reflection; docs/learn/19, "Highlights inside reflections").
+    uint reflected_highlights;
 } pc;
 #endif  // REFERENCE_PUSH
 
@@ -1010,8 +1012,12 @@ void secondary_surface(SecondaryHit h, vec3 rdir, float cone_width, float cone_s
 // `hit_t`: how far the reflected ray went (meters; REFLECTION_MISS_DISTANCE for the sky).
 // The denoiser needs it to find where the *reflected* point was last frame (virtual
 // motion, docs/learn/19).
+// `highlights`: include the lights' highlights on the hit surface. Off by default: seen in a
+// glossy metal, a lamp's highlight on another metal is tiny and very bright, so one pixel's
+// ray finds it and its neighbors' rays miss it, and that is the noisiest thing in the image
+// (docs/learn/19, "Highlights inside reflections").
 vec3 trace_reflection(vec3 origin, vec3 rdir, float cone_width, float cone_spread,
-                      ivec2 pixel, out float hit_t) {
+                      ivec2 pixel, bool highlights, out float hit_t) {
     hit_t = REFLECTION_MISS_DISTANCE;
     SecondaryHit h;
     if (!trace_secondary(origin, rdir, cone_width, cone_spread, h)) {
@@ -1028,11 +1034,19 @@ vec3 trace_reflection(vec3 origin, vec3 rdir, float cone_width, float cone_sprea
 
     vec3 hit = origin + h.t * rdir;
     vec3 v = -rdir;
-    vec3 diffuse, specular;
-    g_reflection_hit = true;
-    direct_light(hit, g, v, s, cone_width + cone_spread * h.t, pixel, diffuse, specular);
-    g_reflection_hit = false;
+    vec3 diffuse = vec3(0.0);
+    vec3 specular = vec3(0.0);
+    // A pure metal has no diffuse light, so without highlights the lights add nothing to it:
+    // skip them all, with their shadow rays.
+    if (highlights || s.metallic < 1.0) {
+        g_reflection_hit = true;
+        direct_light(hit, g, v, s, cone_width + cone_spread * h.t, pixel, diffuse, specular);
+        g_reflection_hit = false;
+    }
     g_mirror_hit = false;
+    if (!highlights) {
+        specular = vec3(0.0);
+    }
     vec3 albedo = s.base_color * (1.0 - s.metallic);
     float n_dot_v = max(dot(s.n, v), 1e-4);
     vec3 f0 = mix(vec3(DIELECTRIC_F0), s.base_color, s.metallic);
@@ -1338,6 +1352,7 @@ void main() {
             // texture fetches at the reflected hit.
             vec3 incoming = trace_reflection(hit + g * SHADOW_BIAS, rdir, cone_width,
                                              pc.pixel_spread + s.roughness * s.roughness, pixel,
+                                             pc.reflected_highlights != 0u,
                                              reflection_distance);
             // Firefly clamp: one sample hitting the sun's reflection or an emitter can be
             // 1000x its neighbors; the temporal average would smear it for many frames.
