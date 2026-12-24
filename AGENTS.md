@@ -282,15 +282,17 @@ pixel's camera ray with that triangle instead of tracing it. Edit shading in
 
 **RT reflections** (`docs/learn/19-rt-reflections.md`; `RenderSettings.reflections`, set by the
 preset: on for Balanced (default), off for Competitive/Performance, `QualityPreset::reflections`;
-+ `reflection_cutoff` 0.6; client `LIGHTGO_REFLECTIONS=on|off|<cutoff>`; debug view
++ `reflection_cutoff` 0.6; client `LIGHTGO_REFLECTIONS=on|off|<cutoff>`;
+`reflected_highlights` (default off, `LIGHTGO_REFLECTED_HIGHLIGHTS=on|off`): lamp highlights
+on what a reflection ray hits, noisy, doc 19 "Highlights inside reflections"; debug view
 `Reflections`): in `scene_shading.glsl`, pixels below the cutoff trace one VNDF-sampled GGX
 ray (`trace_reflection`: simplified hit material, 1 shadow ray per light, sky on miss) that
 replaces the sky-only specular ambient (linear blend over the last 0.1 roughness), written
 to `lit_specular` (rgb + hit distance in `.a`, 0 = none). Denoising: temporal specular
 history fetched with surface motion blended with *virtual motion* by roughness
 (`denoise_temporal.comp`; `DenoisePush` is 208 bytes: + `prev_view_proj`, `inv_view_proj`,
-`camera_position`) + the clamp (raw box: 5x5 for reflections blurrier than 8 px, else 3x3);
-those blurry ones also get a small recurrent blur of the history, an outlier limit, a
+`camera_position`) + the clamp (raw box: 3x3; 5x5 for reflections blurrier than 8 px with
+`reflected_highlights` on); reflections that blurry also get a small recurrent blur of the history, an outlier limit, a
 ~27-frame history and a "did the reflected light change" test (doc 19, "Flickering
 highlights"), then a spatial filter at read time in `denoise_composite.comp` (only pixels
 with a traced reflection). CPU copies + tests: `denoise/math.rs` `reflection_virtual_point`,
