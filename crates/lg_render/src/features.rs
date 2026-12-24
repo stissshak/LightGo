@@ -1,9 +1,9 @@
 //! What the renderer can draw on this GPU, and what the settings become when they ask for
 //! more (docs/learn/32-without-ray-tracing.md).
 //!
-//! Without hardware ray tracing some settings cannot be honored. We do not refuse them (a
-//! settings file from another machine, or a preset, may well contain them): the renderer
-//! uses the nearest thing it can draw. The limit is applied to the renderer's *own copy*,
+//! Without hardware ray tracing some settings cannot be honored. We do not refuse them (the
+//! default quality preset already asks for reflections and GI): the renderer uses the
+//! nearest thing it can draw. The limit is applied to the renderer's *own copy*,
 //! inside `Renderer::set_*`. The app's settings (`lg_engine::RenderSettings`, the player's
 //! settings file) are never touched, so the same file gives the full picture again on a GPU
 //! with ray tracing.

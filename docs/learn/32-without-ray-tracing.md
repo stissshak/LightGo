@@ -106,9 +106,10 @@ Two pieces of the ray traced engine stay, because they are plain data:
 
 ## 4. What happens to the settings
 
-A settings file may say `primary: RayTraced`, `reflections: true`, GI on. Refusing to start
-would be silly, and rewriting the file would be worse: the player may move it back to a
-better machine. So the limit is applied inside `Renderer::set_*`, on the renderer's own copy
+The default quality preset asks for reflections and GI, and a tool or `LIGHTGO_PRIMARY=rt` can
+ask for more. Refusing to start would be silly, and changing the app's `RenderSettings` would
+be worse: the client saves the player's options from them, and the file may move to a better
+machine later. So the limit is applied inside `Renderer::set_*`, on the renderer's own copy
 (`features.rs`), and one log line at startup says what is unavailable. Apps can ask
 `Renderer::supports_ray_tracing()`, for example to grey out menu entries.
 
@@ -156,7 +157,9 @@ and store the probes in a file.
 
 On the Intel GPU in the default level: shading 3.4 ms, TAA 1.7, composite 1.1, sharpening 0.5,
 the raster pass 0.2. With alpha-tested models close up (`pbr_demo`) the raster pass alone
-takes about 2.9 ms there. These numbers are for a picture without shadows: shadow maps will
+takes about 2.9 ms there. The Intel runs also had about one frame in a hundred that took 55 ms
+or more; the cause is not known yet (measured in a hidden desktop that draws on the same GPU).
+These numbers are for a picture without shadows: shadow maps will
 add to them.
 
 ## Exercises
