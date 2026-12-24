@@ -99,13 +99,10 @@ impl PlayAudio {
     }
 }
 
-/// The `audio` section of the game client's settings file (`client_settings.json`,
-/// `LIGHTGO_CLIENT_SETTINGS` overrides the path), defaults if there is none.
+/// The `audio` section of the game client's settings file (`lg_core::settings_file`),
+/// defaults if there is none.
 fn saved_volumes() -> Volumes {
-    let Some(text) =
-        lg_core::config::user_config_file("client_settings.json", "LIGHTGO_CLIENT_SETTINGS")
-            .and_then(|p| std::fs::read_to_string(p).ok())
-    else {
+    let Some(text) = lg_core::settings_file::settings_text() else {
         return Volumes::default();
     };
     let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();

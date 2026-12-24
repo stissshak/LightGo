@@ -1,8 +1,8 @@
 //! Player settings that outlive a session: the graphics options a player chooses
 //! (anti-aliasing, render scale, sharpening; see `docs/learn/15-anti-aliasing-and-upscaling.md`)
 //! the sound volumes ([`audio_volumes`], `docs/learn/17-audio.md`) and the mouse/view
-//! options ([`Input`]) and the perf overlay mode ([`perf_overlay`], F3). The pause menu
-//! (`menu.rs`) edits all of them.
+//! options ([`Input`]), the perf overlay mode ([`perf_overlay`], F3) and the key bindings
+//! ([`bindings`], docs/learn/33). The pause menu (`menu.rs`) edits all of them.
 //!
 //! Stored like the editor's settings (`crates/lg_editor/src/settings.rs`): a small JSON file
 //! in the user's config folder, `client_settings.json` (`lg_core::config` has the
@@ -13,7 +13,8 @@
 //!   "graphics": { "aa": "taa", "render_scale": 0.67, "sharpen": 0.5 },
 //!   "audio": { "master": 0.8, "sfx": 1.0 },
 //!   "input": { "sensitivity": 0.044, "fov": 70 },
-//!   "hud": { "perf_overlay": "fps" }
+//!   "hud": { "perf_overlay": "fps" },
+//!   "bindings": { "reload": ["KeyF"] }
 //! }
 //! ```
 //!
@@ -33,17 +34,14 @@
 //! A packaged game (`lightgo package`, `docs/learn/26-packaging.md`) ships a
 //! `settings.json` of the same shape next to the executable: the game maker's defaults.
 //! Each section the player's file has wins; the others come from the package
-//! ([`settings_text`], [`merge_settings`]). Saving only ever writes the player's file.
+//! (`lg_core::settings_file`: finding, merging and writing the file, shared with the
+//! editor). Saving only ever writes the player's file.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use lg_engine::{AntiAliasing, DebugView, QualityPreset, RenderSettings};
+use lg_core::settings_file::{PATH_ENV, save_section, settings_path, settings_text};
+use lg_engine::{AntiAliasing, Bindings, DebugView, QualityPreset, RenderSettings};
 use serde_json::{Value, json};
-
-/// The settings file's name inside the config folder.
-pub const FILE_NAME: &str = "client_settings.json";
-/// Environment variable overriding the settings file path.
-pub const PATH_ENV: &str = "LIGHTGO_CLIENT_SETTINGS";
 
 /// The player-facing graphics options (a subset of `RenderSettings`: the denoiser knobs
 /// and debug views are developer settings and are not saved).
@@ -178,49 +176,6 @@ impl Graphics {
     }
 }
 
-/// Where the settings file lives (see the module docs), `None` without a config folder.
-#[must_use]
-pub fn settings_path() -> Option<PathBuf> {
-    lg_core::config::user_config_file(FILE_NAME, PATH_ENV)
-}
-
-/// The packaged game's default settings file (`<package>/settings.json`), if this is a
-/// packaged game and it has one.
-pub const PACKAGE_DEFAULTS_FILE: &str = "settings.json";
-
-/// The settings to read: the player's file merged over the package defaults (see the
-/// module docs). `None` if neither exists.
-#[must_use]
-pub fn settings_text() -> Option<String> {
-    let user = settings_path().and_then(|p| std::fs::read_to_string(p).ok());
-    let defaults = lg_core::package::root()
-        .and_then(|r| std::fs::read_to_string(r.join(PACKAGE_DEFAULTS_FILE)).ok());
-    merge_settings(defaults.as_deref(), user.as_deref())
-}
-
-/// `user`'s top-level sections over `defaults`' (both settings-file JSON texts; a broken
-/// one counts as missing).
-#[must_use]
-pub fn merge_settings(defaults: Option<&str>, user: Option<&str>) -> Option<String> {
-    let parse = |t: Option<&str>| {
-        t.and_then(|t| serde_json::from_str::<Value>(t).ok())
-            .filter(Value::is_object)
-    };
-    match (parse(defaults), parse(user)) {
-        (None, None) => user.or(defaults).map(str::to_owned),
-        (Some(d), None) => Some(d.to_string()),
-        (None, Some(u)) => Some(u.to_string()),
-        (Some(mut d), Some(u)) => {
-            if let (Some(d), Some(u)) = (d.as_object_mut(), u.as_object()) {
-                for (k, v) in u {
-                    d.insert(k.clone(), v.clone());
-                }
-            }
-            Some(d.to_string())
-        }
-    }
-}
-
 /// The sound volumes in the settings file's `audio` section (`master`, `sfx`: 0..1);
 /// missing or invalid values are the defaults, out-of-range ones are clamped.
 #[must_use]
@@ -240,29 +195,6 @@ pub fn audio_volumes_from_json(text: &str) -> lg_audio::Volumes {
 #[must_use]
 pub fn audio_volumes() -> lg_audio::Volumes {
     settings_text().map_or_else(lg_audio::Volumes::default, |t| audio_volumes_from_json(&t))
-}
-
-/// Replace one top-level `section` of the settings file at `path` with `value`, keeping
-/// every other section (graphics, audio and input are saved at different moments; a
-/// section a newer version added must survive an older client, too). Creates the folder.
-///
-/// # Errors
-/// If the folder cannot be created or the file written.
-pub fn save_section(path: &Path, section: &str, value: Value) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // A missing or broken file starts empty: better to lose junk than never save.
-    let mut file: Value = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    file[section] = value;
-    std::fs::write(
-        path,
-        serde_json::to_string_pretty(&file).unwrap_or_default(),
-    )
 }
 
 /// [`save_section`] into [`settings_path`], logging instead of failing (a settings file
@@ -454,9 +386,22 @@ pub fn save_perf_overlay(mode: lg_profile::OverlayMode) {
     save_section_logged("hud", hud_section(mode));
 }
 
+/// The saved key bindings (the default keys without a settings file). The section's format
+/// belongs to `lg_engine::bindings`.
+#[must_use]
+pub fn bindings() -> Bindings {
+    settings_text().map_or_else(Bindings::default, |t| Bindings::from_settings_text(&t))
+}
+
+/// Save the key bindings into their section (pause menu). Logged, not fatal.
+pub fn save_bindings(b: &Bindings) {
+    save_section_logged(lg_engine::bindings::SECTION, b.to_section());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lg_core::settings_file::{FILE_NAME, merge_settings};
 
     /// `lightgo package` writes `lg_package::DEFAULT_SETTINGS` as a game's default
     /// `settings.json`: it must equal the client's own defaults, except the perf overlay,
@@ -585,6 +530,28 @@ mod tests {
         let odd = Input::from_json(r#"{"input": {"sensitivity": 9, "fov": "wide"}}"#);
         assert_eq!(odd.sensitivity_deg, Input::SENSITIVITY_MAX);
         assert_eq!(odd.fov_deg, Input::default().fov_deg);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bindings_section_survives_the_other_saves() {
+        use lg_engine::bindings::action;
+        let dir = std::env::temp_dir().join(format!("lg_client_bindings_{}", std::process::id()));
+        let path = dir.join(FILE_NAME);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut b = Bindings::default();
+        b.assign(action::RELOAD, "KeyF").unwrap();
+        save_section(&path, lg_engine::bindings::SECTION, b.to_section()).unwrap();
+        // Mouse settings rewrite the whole `input` section: bindings must not live there.
+        Input::default().save_to(&path).unwrap();
+        Graphics::default().save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(Bindings::from_settings_text(&text), b, "{text}");
+        // A settings file from before key bindings: the default keys.
+        assert_eq!(
+            Bindings::from_settings_text(r#"{"input": {"fov": 70}}"#),
+            Bindings::default()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

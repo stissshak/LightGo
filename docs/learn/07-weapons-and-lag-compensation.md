@@ -198,7 +198,7 @@ cargo run -p server --example bot_client -- --script shoot --secs 60   # an oppo
 cargo run -p client -- --connect 127.0.0.1:27015                      # you
 ```
 
-Left mouse fires, R reloads, 1 / 2 switch weapons. Two bots fighting on a bad network,
+Left mouse fires, R reloads, 1 / 2 switch weapons (default keys, see docs/learn/33). Two bots fighting on a bad network,
 with the server's once-per-second combat line (shots, hits, kills, max rewind):
 
 ```sh

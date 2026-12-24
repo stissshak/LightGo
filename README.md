@@ -30,16 +30,19 @@ From another machine use the server's LAN address (UDP port 27015 must be open).
 title shows connecting / connected / disconnected. Other players are drawn as colored
 figures (the color follows the player id).
 
-Controls: click the window to capture the mouse, mouse to look, WASD to move, Space to
-jump, Ctrl or C to crouch, left mouse to fire, R to reload, 1 / 2 for the rifle / rocket
-launcher (online), F3 to toggle the FPS / network line. Graphics: F4 cycles the quality
-presets (Competitive: SMAA native; Balanced: TAA native; Performance: TAA upscaling from
-67% + sharpening), F5 the anti-aliasing (Off / FXAA / SMAA / TAA), F6 the render scale;
-the choice is saved in `client_settings.json` in your config folder
-(`docs/learn/15-anti-aliasing-and-upscaling.md`). Escape opens the pause menu (Resume / Settings / Quit) and frees the mouse cursor: hover
-a row and click it, click `<` / `>` or drag a slider to change a value, or scroll over it;
-the keyboard works too (arrows or WASD, Enter, Escape to go back). Settings change
-graphics, volumes, sensitivity, FOV and the perf overlay live and are saved.
+Controls: click the window to capture the mouse, mouse to look, WASD to move, Space to jump,
+Ctrl or C to crouch, left mouse to fire, R to reload, 1 to 7 for the weapons (the arena has
+two: rifle, rocket launcher). All of these can be changed under Escape > Settings > Key
+bindings (`docs/learn/33-key-bindings.md`; the editor's Play mode follows them). Tab
+(scoreboard) and the F keys are fixed: F3 toggles the FPS / network line. Graphics: F4
+cycles the quality presets (Competitive: SMAA native; Balanced: TAA native; Performance: TAA
+upscaling from 67% + sharpening), F5 the anti-aliasing (Off / FXAA / SMAA / TAA), F6 the
+render scale; the choice is saved in `client_settings.json` in your config folder
+(`docs/learn/15-anti-aliasing-and-upscaling.md`). Escape opens the pause menu (Resume /
+Settings / Quit) and frees the mouse cursor: hover a row and click it, click `<` / `>` or
+drag a slider to change a value, or scroll over it; the keyboard works too (arrows or WASD,
+Enter, Escape to go back). Settings change graphics, volumes, sensitivity, FOV, the perf
+overlay and the keys live and are saved.
 
 Simulate a bad network on one machine (on the client, the server, or both):
 

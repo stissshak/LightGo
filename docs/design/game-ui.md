@@ -611,6 +611,9 @@ changes how dead keys work. So it is on only while a text field has focus.
 
 ### 7.5 Task 7: key bindings before the framework
 
+Built as described here: `lg_engine::bindings`, [docs/learn/33](../learn/33-key-bindings.md).
+Different from the text below: all of F1-F12, the arrows, Enter and Backspace are refused, too.
+
 Movement, combat and weapon keys become rebindable in the pause menu; menu keys and F-keys stay
 fixed. This needs nothing from the framework, which later replaces only the drawing:
 

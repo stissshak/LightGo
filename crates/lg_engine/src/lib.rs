@@ -6,6 +6,8 @@
 //! - [`interp`]: `PreviousTransform` + [`RenderSnapshot`]: how a 64 Hz simulation is drawn
 //!   smoothly at 144 fps.
 //! - [`input`]: [`PlayerInput`], the per-tick command a client sends to the server.
+//! - [`bindings`]: which key does what: the action table, the player's choice, and the one
+//!   function that turns keys into a [`FrameInput`] (docs/learn/33).
 //! - [`input_mapping`]: [`InputMapper`], turns per-frame keyboard/mouse data
 //!   ([`FrameInput`]) into exactly one `PlayerInput` per tick.
 //! - [`sim_math`]: deterministic (libm-based) float helpers; the only trig allowed in
@@ -49,6 +51,7 @@
 //! ```
 
 pub mod app;
+pub mod bindings;
 pub mod combat;
 pub mod demo;
 pub mod exposure;
@@ -67,6 +70,7 @@ pub mod render_settings;
 pub mod sim_math;
 
 pub use app::{App, AppExit, CurrentTick, FixedDt, FrameAlpha, FrameDt, FrameTicks, Plugin, Stage};
+pub use bindings::{Bindings, HeldInputs};
 pub use exposure::{
     ExposureMode, ExposureParams, ExposureZone, Metering, resolve_exposure, world_exposure,
 };

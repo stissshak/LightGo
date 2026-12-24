@@ -20,17 +20,19 @@
 //! window input into a `FrameInput`, asks the session for a `View` and draws it.
 //!
 //! Controls: click to capture the mouse, WASD to move, Space to jump, Ctrl or C to crouch,
-//! mouse to look, left mouse fires, R reloads, 1 / 2 select rifle / rocket launcher
-//! (online), Tab (held) shows the scoreboard (with a game mode), F3 cycles the perf overlay (off, FPS line, detailed panel; saved). Graphics: F4 cycles the quality
-//! presets (Competitive, Balanced, Performance), F5 the anti-aliasing (Off, FXAA, SMAA,
+//! mouse to look, left mouse fires, R reloads, 1 to 7 select a weapon (the arena has two:
+//! rifle, rocket launcher); all of these can be changed in the pause menu (Settings > Key
+//! bindings, docs/learn/33). Fixed keys: Tab (held) shows the scoreboard (with a game mode),
+//! F3 cycles the perf overlay (off, FPS line, detailed panel; saved). Graphics: F4 cycles the
+//! quality presets (Competitive, Balanced, Performance), F5 the anti-aliasing (Off, FXAA, SMAA,
 //! TAA), F6 the render scale (100, 83, 67, 50%); the choice is saved (`settings.rs`).
 //! F7 switches between the real-time image and the reference path tracer at the same
 //! camera ("REFERENCE n spp" in the top-right corner; it converges while the camera stays
 //! still), F8 toggles the "diffuse indirect only" view (GI alone) in either mode; neither
 //! is saved (docs/learn/27, `TESTING.md`).
 //! Escape opens the pause menu (`menu.rs`): Resume, Settings (quality preset, AA, render
-//! scale, sharpening, volumes, mouse sensitivity, FOV, perf overlay) and Quit. The mouse is
-//! released (cursor shown) and game input ignored while it is open: hover selects a row,
+//! scale, sharpening, volumes, mouse sensitivity, FOV, perf overlay, key bindings) and Quit.
+//! The mouse is released (cursor shown) and game input ignored while it is open: hover selects a row,
 //! click activates, `<` / `>` step a value, slider tracks drag, the wheel steps the value
 //! under the cursor; closing grabs the mouse again without a camera jump; offline the simulation pauses,
 //! online it keeps running (the server does not wait for us).
@@ -113,7 +115,8 @@
 //! - `LIGHTGO_SCOREBOARD=1` shows the scoreboard as if Tab were held (screenshots).
 //!   F3 cycles the perf overlay.
 //! - `LIGHTGO_MENU_OPEN=1` starts with the pause menu open (`=settings`: on the settings
-//!   page), for screenshots of the menu. `LIGHTGO_MENU_HOVER=4` adds a pretend cursor
+//!   page, `=controls`: key bindings, `=capture`: key bindings waiting for a key), for
+//!   screenshots of the menu. `LIGHTGO_MENU_HOVER=4` adds a pretend cursor
 //!   over row 4 (its `>` arrow) while the real cursor is outside the window.
 //! - `LIGHTGO_NETSIM="latency=40,jitter=5,loss=2"` (network mode) simulates a bad network
 //!   on our socket (see `docs/learn/06-netcode.md`).
@@ -149,8 +152,8 @@ use anyhow::{Context, Result, bail};
 use lg_ecs::Entity;
 use lg_ecs::World;
 use lg_engine::{
-    Environment, FrameInput, GatheredLight, LightKind, MaterialOverride, RenderSettings,
-    StaticMesh, gather_lights,
+    Bindings, Environment, FrameInput, GatheredLight, HeldInputs, LightKind, MaterialOverride,
+    RenderSettings, StaticMesh, gather_lights,
 };
 use lg_game::MeshLibrary;
 use lg_math::{Transform, Vec2, Vec3};
@@ -165,7 +168,7 @@ use crate::bots::Bots;
 use crate::effects::EffectMeshes;
 use crate::game::Game;
 use crate::hud::Hud;
-use crate::menu::{Menu, MenuAction, MenuInput, MenuValues, MouseFrame};
+use crate::menu::{Menu, MenuAction, MenuValues, MouseFrame};
 use crate::net_game::NetGame;
 use crate::players::{PlayerMeshes, player_tint};
 use crate::remote::{ClientHooks, ClientRemote};
@@ -218,10 +221,11 @@ struct Client {
     frames_since: u32,
     /// Whether the mouse was captured last frame (to notice when we lose it).
     was_captured: bool,
-    /// The left button went down while it was not gameplay (a menu click, the click that
-    /// captured the mouse): don't fire until it is released, or holding it a frame
-    /// longer than the capture would shoot.
-    hold_fire: bool,
+    /// Keys and buttons that went down while it was not gameplay (Space on "Resume", the
+    /// click that captured the mouse): they do nothing until they are released.
+    held: HeldInputs,
+    /// Which key does what (docs/learn/33): the player's settings file, pause menu.
+    bindings: Bindings,
     /// Set from `LIGHTGO_SMOKE_TEST_SECS`: run this long, then exit.
     smoke_test: Option<SmokeTest>,
     /// Set from `LIGHTGO_SCREENSHOT`: where to save one screenshot; taken (`None`) once
@@ -351,7 +355,8 @@ impl Client {
             stats_since: now,
             frames_since: 0,
             was_captured: false,
-            hold_fire: false,
+            held: HeldInputs::default(),
+            bindings: Bindings::default(),
             smoke_test: std::env::var("LIGHTGO_SMOKE_TEST_SECS")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
@@ -452,6 +457,7 @@ impl App for Client {
         }
         // Saved sensitivity/FOV; the environment variable wins for this run only.
         self.input_settings = settings::Input::load();
+        self.bindings = settings::bindings();
         if let Some(sensitivity) = std::env::var("LIGHTGO_SENSITIVITY")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
@@ -484,16 +490,26 @@ impl App for Client {
         // Frame time, Tracy frame mark, CPU phase "input" (`perf.rs`).
         self.perf.begin_frame(Instant::now());
         let mut just_captured = false;
-        match self.menu_frame(window, input) {
+        // The menu waits for a key to bind: that key must do nothing else in this frame.
+        let capturing_key = self.menu.is_capturing();
+        let action = self.menu_frame(window, input);
+        // The menu is open, or this frame closed it: whatever is down now belongs to the
+        // menu, not to the game, until it is released.
+        if self.menu.is_open() || action == MenuAction::Resume {
+            self.held.ignore_held(|name| input_held(input, name));
+        } else {
+            self.held.update(
+                |name| input_held(input, name),
+                |name| input_pressed(input, name),
+            );
+        }
+        match action {
             MenuAction::Quit => return Ok(AppControl::Exit),
             // Closing the menu grabs and hides the cursor again. `just_captured` makes this
             // frame not gameplay: the raw mouse delta that piled up while the cursor was
             // free (moving it around the menu) is dropped, so the camera does not jump.
             MenuAction::Resume => just_captured = window.set_cursor_captured(true),
             MenuAction::None | MenuAction::Changed => {}
-        }
-        if self.menu.is_open() || just_captured {
-            self.hold_fire |= input.is_button_down(MouseButton::Left);
         }
         if self.menu.is_open() {
             // The menu owns keyboard and mouse: release the cursor (ungrab + show) so it
@@ -507,11 +523,11 @@ impl App for Client {
         {
             // This click only captures the mouse; it must not also fire a weapon.
             just_captured = window.set_cursor_captured(true);
-            self.hold_fire = true;
+            self.held.ignore("MouseLeft");
         }
         // The capturing click's frame is not gameplay yet (no shot, no mouse jump).
         let captured = window.is_cursor_captured() && !just_captured;
-        if input.was_key_pressed(KeyCode::F3) {
+        if input.was_key_pressed(KeyCode::F3) && !capturing_key {
             self.perf.cycle_mode();
         }
         // Graphics hotkeys: change the RenderSettings resource (saved below).
@@ -526,6 +542,7 @@ impl App for Client {
         ];
         for (key, change) in graphics_keys {
             if input.was_key_pressed(key)
+                && !capturing_key
                 && let Some(session) = &mut self.session
             {
                 let mut s = session
@@ -570,17 +587,10 @@ impl App for Client {
         // Only a captured mouse controls the player: while the cursor is free the user is
         // clicking around the desktop, not aiming.
         let mut frame_input = if captured {
-            frame_input(input)
+            frame_input(input, &self.bindings, &self.held)
         } else {
             FrameInput::default()
         };
-        if self.hold_fire {
-            if input.is_button_down(MouseButton::Left) {
-                frame_input.fire = false;
-            } else {
-                self.hold_fire = false;
-            }
-        }
         if let Some(period) = self.auto_strafe {
             // Scripted test input (wall clock is fine: it only replaces the keyboard).
             let leg = (self.start.elapsed().as_secs_f32() / period) as u32;
@@ -781,7 +791,7 @@ impl App for Client {
         }
         self.perf.phase("hud");
         // Tab (held) shows the scoreboard; `LIGHTGO_SCOREBOARD=1` always (screenshots).
-        let tab = input.is_key_down(KeyCode::Tab) || self.force_scoreboard;
+        let tab = (input.is_key_down(KeyCode::Tab) && !capturing_key) || self.force_scoreboard;
         let mut overlay = self.hud.overlay(time, renderer.surface_size(), |h| {
             session.fill_hud(h);
             h.show_scoreboard |= tab;
@@ -806,6 +816,7 @@ impl App for Client {
                 self.audio.as_ref(),
                 self.input_settings,
                 self.perf.mode(),
+                &self.bindings,
             );
             self.menu.draw(&mut overlay, &values);
         }
@@ -872,28 +883,14 @@ impl Client {
             self.audio.as_ref(),
             self.input_settings,
             self.perf.mode(),
+            &self.bindings,
         );
-        let before = values;
+        let before = values.clone();
         // Hit-testing happens in the overlay's pixels: the renderer's surface size, the
         // same physical pixels as `InputState::cursor_position`.
         if let Some(renderer) = &self.renderer {
             self.menu.set_screen(renderer.surface_size());
         }
-        // Keys and the mouse -> abstract menu inputs (see `MenuInput`), keys first.
-        let keys = [
-            (KeyCode::ArrowUp, MenuInput::Up),
-            (KeyCode::KeyW, MenuInput::Up),
-            (KeyCode::ArrowDown, MenuInput::Down),
-            (KeyCode::KeyS, MenuInput::Down),
-            (KeyCode::ArrowLeft, MenuInput::Left),
-            (KeyCode::KeyA, MenuInput::Left),
-            (KeyCode::ArrowRight, MenuInput::Right),
-            (KeyCode::KeyD, MenuInput::Right),
-            (KeyCode::Enter, MenuInput::Enter),
-            (KeyCode::NumpadEnter, MenuInput::Enter),
-            (KeyCode::Space, MenuInput::Enter),
-            (KeyCode::Escape, MenuInput::Back),
-        ];
         let mouse = MouseFrame {
             cursor: input
                 .cursor_position()
@@ -903,22 +900,9 @@ impl Client {
             left_released: input.was_button_released(MouseButton::Left),
             scroll: input.scroll().1,
         };
-        let key_events = keys
-            .into_iter()
-            .filter(|&(key, _)| input.was_key_pressed(key))
-            .map(|(_, event)| event);
-        let mut result = MenuAction::None;
-        for event in key_events.chain(menu::mouse_events(mouse)) {
-            match self.menu.handle(event, &mut values) {
-                MenuAction::None => {}
-                MenuAction::Changed => result = MenuAction::Changed,
-                // Leaving the menu ends this frame's menu input.
-                done @ (MenuAction::Resume | MenuAction::Quit) => {
-                    result = done;
-                    break;
-                }
-            }
-        }
+        let result = self
+            .menu
+            .frame(|name| input_pressed(input, name), mouse, &mut values);
         if values != before {
             // Apply live. Graphics go into the world's `RenderSettings` (saved by the
             // "did the graphics change?" check in `frame`, like F4-F6 and tools).
@@ -935,6 +919,10 @@ impl Client {
                 values.input.save();
             }
             self.perf.set_mode(values.perf_overlay);
+            if values.bindings != before.bindings {
+                settings::save_bindings(&values.bindings);
+                self.bindings = values.bindings;
+            }
         }
         result
     }
@@ -946,6 +934,7 @@ fn menu_values(
     audio: Option<&audio::GameAudio>,
     input: settings::Input,
     perf_overlay: lg_profile::OverlayMode,
+    bindings: &Bindings,
 ) -> MenuValues {
     MenuValues {
         render: session
@@ -956,42 +945,28 @@ fn menu_values(
         volumes: audio.map_or_else(settings::audio_volumes, audio::GameAudio::volumes),
         input,
         perf_overlay,
+        bindings: bindings.clone(),
     }
 }
 
 /// A graphics hotkey's action on the `RenderSettings` resource (`settings::cycle_*`).
 type GraphicsChange = fn(&mut RenderSettings);
 
-/// Keyboard + mouse state of this frame as plain engine data.
+// `input_held` and `input_pressed`: is the key or button with this name down?
+lg_engine::named_input_functions!(InputState, KeyCode, MouseButton);
+
+/// Keyboard + mouse state of this frame as plain engine data, through the player's key
+/// `bindings` and without the inputs that are still `held` from a menu.
 ///
-/// A key counts if it is down now *or* was pressed at any moment this frame, so a tap
+/// An input counts if it is down now *or* was pressed at any moment this frame, so a tap
 /// shorter than one frame still reaches the simulation.
-fn frame_input(input: &InputState) -> FrameInput {
-    let key = |k: KeyCode| input.is_key_down(k) || input.was_key_pressed(k);
-    let button = |b: MouseButton| input.is_button_down(b) || input.was_button_pressed(b);
+fn frame_input(input: &InputState, bindings: &Bindings, held: &HeldInputs) -> FrameInput {
     let (dx, dy) = input.mouse_delta();
-    FrameInput {
-        // Raw mouse counts (f64) -> f32: a single frame's delta is small, so no precision
-        // is lost here; the mapper accumulates in f64 internally.
-        mouse_delta_px: Vec2::new(dx as f32, dy as f32),
-        forward: key(KeyCode::KeyW),
-        back: key(KeyCode::KeyS),
-        left: key(KeyCode::KeyA),
-        right: key(KeyCode::KeyD),
-        jump: key(KeyCode::Space),
-        crouch: key(KeyCode::ControlLeft) || key(KeyCode::KeyC),
-        fire: button(MouseButton::Left),
-        alt_fire: button(MouseButton::Right),
-        reload: key(KeyCode::KeyR),
-        // Keys 1/2 select the rifle/launcher (see `PlayerInput::weapon_slot`).
-        weapon_slot: if key(KeyCode::Digit1) {
-            1
-        } else if key(KeyCode::Digit2) {
-            2
-        } else {
-            0
-        },
-    }
+    // Raw mouse counts (f64) -> f32: a single frame's delta is small, so no precision is
+    // lost here; the mapper accumulates in f64 internally.
+    bindings.frame_input(Vec2::new(dx as f32, dy as f32), |name| {
+        !held.is_ignored(name) && (input_held(input, name) || input_pressed(input, name))
+    })
 }
 
 /// Average blocking time per frame and GPU time per pass, e.g.
@@ -1615,6 +1590,31 @@ mod ship_tests {
         assert!(!remote_allowed(Some(&pkg)), "shipped: off by default");
         pkg.manifest.allow_remote = true;
         assert!(remote_allowed(Some(&pkg)));
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    /// `lg_engine` lists the input names, the macro translates them to winit's codes: every
+    /// name must arrive at the key it says. (Comparing with winit's debug text is fine in a
+    /// test; only saving it would not be.)
+    #[test]
+    fn every_input_name_has_a_key_or_button() {
+        for i in lg_engine::bindings::INPUTS {
+            let (key, button) = (key_by_name(i.name), mouse_button_by_name(i.name));
+            assert!(key.is_some() != button.is_some(), "{}", i.name);
+            if let Some(key) = key {
+                assert_eq!(format!("{key:?}"), i.name);
+            }
+        }
+        assert_eq!(key_by_name("PadSouth"), None);
+        let nothing = InputState::default();
+        assert_eq!(
+            frame_input(&nothing, &Bindings::default(), &HeldInputs::default()),
+            FrameInput::default()
+        );
     }
 }
 
