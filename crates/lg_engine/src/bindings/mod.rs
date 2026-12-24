@@ -452,7 +452,7 @@ impl HeldInputs {
     /// Does this input not count at the moment?
     #[must_use]
     pub fn is_ignored(&self, name: &str) -> bool {
-        self.ignored.iter().any(|n| *n == name)
+        self.ignored.contains(&name)
     }
 }
 

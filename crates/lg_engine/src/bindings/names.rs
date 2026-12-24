@@ -100,7 +100,6 @@ pub const INPUTS: &[InputDef] = &[
     input("AltLeft", "Left Alt"),
     input("AltRight", "Right Alt"),
     input("CapsLock", "Caps Lock"),
-    input("Backspace", "Backspace"),
     input("Insert", "Insert"),
     input("Delete", "Delete"),
     input("Home", "Home"),
@@ -126,6 +125,7 @@ pub const INPUTS: &[InputDef] = &[
     // Fixed: listed so that the capture can say why it refuses them ([`fixed_reason`]).
     input("Escape", "Esc"),
     input("Tab", "Tab"),
+    input("Backspace", "Backspace"),
     input("Enter", "Enter"),
     input("NumpadEnter", "Num Enter"),
     input("ArrowUp", "Up"),
@@ -163,9 +163,8 @@ pub fn fixed_reason(name: &str) -> Option<&'static str> {
     match name {
         "Escape" => Some("opens the menu"),
         "Tab" => Some("shows the scoreboard"),
-        "Enter" | "NumpadEnter" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" => {
-            Some("is a menu key")
-        }
+        "Enter" | "NumpadEnter" | "Backspace" | "ArrowUp" | "ArrowDown" | "ArrowLeft"
+        | "ArrowRight" => Some("is a menu key"),
         // All of F1..F12, also those without a job today: the engine will need more.
         "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F8" | "F9" | "F10" | "F11" | "F12" => {
             Some("is reserved")

@@ -7,6 +7,8 @@
 //! - [`MenuValues`] is the data the settings page edits (a copy of the graphics options,
 //!   volumes, mouse/FOV, the F3 perf overlay mode). The menu changes the copy; the client applies it
 //!   (renderer, audio, session) and saves it, so this file never touches the world.
+//!   Key bindings are part of that copy: the rules (moving a key, refusing one) are in
+//!   `lg_engine::bindings`, this file only asks and shows (docs/learn/33).
 //! - [`layout`] places the panel, the rows and each value's `<` / `>` arrows and slider
 //!   track in screen pixels. Drawing ([`Menu::draw`]) and mouse hit-testing
 //!   ([`Menu::hit_at`]) both read the same [`MenuLayout`]: there is exactly one copy of
@@ -23,7 +25,8 @@
 //! is drawn from scratch every frame into the same `Overlay`, on top of the HUD.
 
 use lg_audio::Volumes;
-use lg_engine::{AntiAliasing, QualityPreset, RenderSettings};
+use lg_engine::bindings::{ACTIONS, ActionDef, pressed_input};
+use lg_engine::{AntiAliasing, Bindings, QualityPreset, RenderSettings};
 use lg_math::Vec2;
 use lg_render::{Anchor, Color, Overlay, text_size};
 
@@ -34,6 +37,8 @@ use crate::settings::{self, Input, SCALE_STEPS};
 pub enum Page {
     Main,
     Settings,
+    /// Key bindings, a sub page of the settings.
+    Controls,
 }
 
 /// The main page's rows, top to bottom.
@@ -68,11 +73,13 @@ pub enum SettingRow {
     Sensitivity,
     Fov,
     ShowFps,
+    /// Opens the key bindings page.
+    Controls,
     Back,
 }
 
 impl SettingRow {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Preset,
         Self::Aa,
         Self::RenderScale,
@@ -82,6 +89,7 @@ impl SettingRow {
         Self::Sensitivity,
         Self::Fov,
         Self::ShowFps,
+        Self::Controls,
         Self::Back,
     ];
 
@@ -97,12 +105,13 @@ impl SettingRow {
             Self::Fov => "FOV (vertical)",
             // Off / FPS / Detailed (`lg_profile::OverlayMode`); was the Show FPS toggle.
             Self::ShowFps => "Perf overlay (F3)",
+            Self::Controls => "Key bindings...",
             Self::Back => "Back",
         }
     }
 
     /// The number range of a *slider* row (drawn with a track you can drag), `None` for
-    /// lists (preset, AA, render scale steps, perf overlay mode) and Back. One table for
+    /// lists (preset, AA, render scale steps, perf overlay mode) and buttons. One table for
     /// the keyboard steps, the wheel and dragging.
     #[must_use]
     pub fn slider(self) -> Option<Slider> {
@@ -112,15 +121,47 @@ impl SettingRow {
             Self::MasterVolume | Self::SfxVolume => s(0.0, 1.0, 0.1),
             Self::Sensitivity => s(Input::SENSITIVITY_MIN, Input::SENSITIVITY_MAX, 0.002),
             Self::Fov => s(Input::FOV_MIN, Input::FOV_MAX, 5.0),
-            Self::Preset | Self::Aa | Self::RenderScale | Self::ShowFps | Self::Back => None,
+            Self::Preset
+            | Self::Aa
+            | Self::RenderScale
+            | Self::ShowFps
+            | Self::Controls
+            | Self::Back => None,
         }
     }
 
-    /// Does this row have a value (arrows, wheel)? Everything except Back.
+    /// Does this row have a value (arrows, wheel)? Everything except the buttons.
     #[must_use]
     pub fn has_value(self) -> bool {
-        self != Self::Back
+        !matches!(self, Self::Controls | Self::Back)
     }
+}
+
+/// One row of the key bindings page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlRow {
+    /// A category heading: cannot be selected.
+    Header(&'static str),
+    /// The action with this id.
+    Action(&'static str),
+    ResetAll,
+    Back,
+}
+
+/// The rows for a table of actions: a heading wherever the category changes.
+#[must_use]
+pub fn control_rows(actions: &[ActionDef]) -> Vec<ControlRow> {
+    let mut rows = Vec::new();
+    let mut category = "";
+    for a in actions {
+        if a.category != category {
+            category = a.category;
+            rows.push(ControlRow::Header(category));
+        }
+        rows.push(ControlRow::Action(a.id));
+    }
+    rows.extend([ControlRow::ResetAll, ControlRow::Back]);
+    rows
 }
 
 /// A number setting's range: `lo..=hi`, changed in whole `step`s.
@@ -154,8 +195,8 @@ impl Slider {
     }
 }
 
-/// Everything the settings page edits.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Everything the settings pages edit.
+#[derive(Debug, Clone, PartialEq)]
 pub struct MenuValues {
     /// The world's `RenderSettings` (only preset/AA/scale/sharpen are edited here).
     pub render: RenderSettings,
@@ -163,6 +204,7 @@ pub struct MenuValues {
     pub input: Input,
     /// The perf overlay (F3): off, the FPS line, or the detailed panel.
     pub perf_overlay: lg_profile::OverlayMode,
+    pub bindings: Bindings,
 }
 
 impl MenuValues {
@@ -185,7 +227,7 @@ impl MenuValues {
             SettingRow::Sensitivity => format!("{:.3}", self.input.sensitivity_deg),
             SettingRow::Fov => format!("{:.0}", self.input.fov_deg),
             SettingRow::ShowFps => self.perf_overlay.label().to_owned(),
-            SettingRow::Back => String::new(),
+            SettingRow::Controls | SettingRow::Back => String::new(),
         }
     }
 
@@ -231,7 +273,7 @@ impl MenuValues {
     /// around; numbers stop at their ends (clamping: 100% volume + Right stays 100%).
     /// Returns whether anything changed.
     pub fn step(&mut self, row: SettingRow, dir: i32) -> bool {
-        let before = *self;
+        let before = self.clone();
         let up = dir > 0;
         if let (Some(sl), Some(v)) = (row.slider(), self.number_mut(row)) {
             *v = add(*v, dir, sl.step, sl.lo, sl.hi);
@@ -315,6 +357,11 @@ pub enum MenuInput {
     /// The wheel turned by this many lines (+ = away from the user = increase) with the
     /// cursor at this pixel.
     Scroll(Vec2, f32),
+    /// Backspace: the default key for the selected action (key bindings page).
+    Reset,
+    /// The input (by name, `lg_engine::bindings::INPUTS`) that was pressed while the menu
+    /// waits for one ([`Menu::is_capturing`]).
+    Captured(&'static str),
 }
 
 /// What the client must do after [`Menu::handle`].
@@ -340,13 +387,15 @@ pub enum Hit {
     Inc(usize),
     /// Between the arrows: a slider's track (drag it) or a list's value (click = next).
     Value(usize),
+    /// The "reset" button of a key binding.
+    Reset(usize),
 }
 
 impl Hit {
     #[must_use]
     pub fn row(self) -> usize {
         match self {
-            Self::Row(i) | Self::Dec(i) | Self::Inc(i) | Self::Value(i) => i,
+            Self::Row(i) | Self::Dec(i) | Self::Inc(i) | Self::Value(i) | Self::Reset(i) => i,
         }
     }
 }
@@ -374,6 +423,14 @@ pub struct Menu {
     /// `LIGHTGO_MENU_HOVER=<row>`: a pretend cursor on that row (screenshots of the hover
     /// look; an automated run cannot move the real mouse).
     demo_hover: Option<usize>,
+    /// The key bindings page's rows.
+    controls: Vec<ControlRow>,
+    /// The first row in view: that page scrolls when the window is too low for it.
+    first: usize,
+    /// "Press a key" for this action. While it is set, input goes nowhere else.
+    capture: Option<&'static str>,
+    /// What the last key binding change did, or why it was refused.
+    message: String,
 }
 
 impl Default for Menu {
@@ -388,13 +445,18 @@ impl Default for Menu {
             pressed: None,
             scroll_rest: 0.0,
             demo_hover: None,
+            controls: control_rows(ACTIONS),
+            first: 0,
+            capture: None,
+            message: String::new(),
         }
     }
 }
 
 impl Menu {
-    /// `LIGHTGO_MENU_OPEN=1` opens the main page at start, `=settings` the settings page
-    /// (screenshots and layout work).
+    /// `LIGHTGO_MENU_OPEN=1` opens the main page at start, `=settings` the settings page,
+    /// `=controls` the key bindings, `=capture` those waiting for a key (screenshots and
+    /// layout work).
     #[must_use]
     pub fn from_env() -> Self {
         let mut menu = Self::default();
@@ -403,6 +465,13 @@ impl Menu {
             Ok("settings") => {
                 menu.open();
                 menu.page = Page::Settings;
+            }
+            Ok(page @ ("controls" | "capture")) => {
+                menu.open();
+                menu.open_controls();
+                if page == "capture" {
+                    menu.start_capture();
+                }
             }
             Ok(_) => menu.open(),
         }
@@ -421,7 +490,7 @@ impl Menu {
     /// else its center (`None` without the variable or past the last row).
     #[must_use]
     pub fn demo_cursor(&self) -> Option<Vec2> {
-        let row = *layout(self.page, self.screen).rows.get(self.demo_hover?)?;
+        let row = *self.layout(self.screen).rows.get(self.demo_hover?)?;
         Some(row.value.map_or(row.rect, |v| v.inc).center())
     }
 
@@ -452,6 +521,14 @@ impl Menu {
     pub fn close(&mut self) {
         self.open = false;
         self.pressed = None;
+        self.capture = None;
+    }
+
+    /// Is the menu waiting for a key to bind? Then the client must not use this frame's
+    /// keys for anything else (F5 would change the anti-aliasing).
+    #[must_use]
+    pub fn is_capturing(&self) -> bool {
+        self.capture.is_some()
     }
 
     fn set_page(&mut self, page: Page, selected: usize) {
@@ -460,17 +537,65 @@ impl Menu {
         // A press on the old page means nothing on the new one.
         self.pressed = None;
         self.scroll_rest = 0.0;
+        self.first = 0;
+        self.capture = None;
+        self.message.clear();
+    }
+
+    fn open_controls(&mut self) {
+        // Row 0 is a heading.
+        self.set_page(Page::Controls, 1);
     }
 
     /// Remember the screen size (call every frame before mouse input).
     pub fn set_screen(&mut self, size: (u32, u32)) {
-        self.screen = size;
+        if self.screen != size {
+            self.screen = size;
+            self.scroll_to_selected();
+        }
+    }
+
+    /// The current page's layout, with the key bindings page scrolled.
+    fn layout(&self, size: (u32, u32)) -> MenuLayout {
+        match self.page {
+            Page::Controls => layout_rows(self.page, size, self.controls.len(), self.first),
+            page => layout(page, size),
+        }
+    }
+
+    /// Scroll as little as possible to bring the selected row into view.
+    fn scroll_to_selected(&mut self) {
+        let visible = self.layout(self.screen).rows.len();
+        // The first action of a category brings its heading along.
+        let top = match self.selected.checked_sub(1).map(|i| self.controls.get(i)) {
+            Some(Some(ControlRow::Header(_))) => self.selected - 1,
+            _ => self.selected,
+        };
+        self.first = self
+            .first
+            .max((self.selected + 1).saturating_sub(visible))
+            .min(top)
+            .min(self.rows() - visible);
+    }
+
+    /// Can row `i` be selected? Everything except headings.
+    fn selectable(&self, i: usize) -> bool {
+        self.page != Page::Controls || !matches!(self.controls[i], ControlRow::Header(_))
+    }
+
+    /// The action of key binding row `i`, if it is one.
+    fn action_row(&self, i: usize) -> Option<&'static str> {
+        match (self.page, self.controls.get(i)) {
+            (Page::Controls, Some(&ControlRow::Action(id))) => Some(id),
+            _ => None,
+        }
     }
 
     fn rows(&self) -> usize {
         match self.page {
             Page::Main => MainItem::ALL.len(),
             Page::Settings => SettingRow::ALL.len(),
+            Page::Controls => self.controls.len(),
         }
     }
 
@@ -485,7 +610,35 @@ impl Menu {
     /// anything. Reads the same [`MenuLayout`] that [`Menu::draw`] draws.
     #[must_use]
     pub fn hit_at(&self, p: Vec2) -> Option<Hit> {
-        layout(self.page, self.screen).hit(p)
+        self.layout(self.screen)
+            .hit(p)
+            .filter(|h| self.selectable(h.row()))
+    }
+
+    /// Run one frame of input: which inputs were pressed (by name) and the mouse.
+    pub fn frame(
+        &mut self,
+        is_pressed: impl Fn(&str) -> bool,
+        mouse: MouseFrame,
+        values: &mut MenuValues,
+    ) -> MenuAction {
+        let mut result = MenuAction::None;
+        for event in frame_events(self.is_capturing(), is_pressed, mouse) {
+            let capturing = self.is_capturing();
+            match self.handle(event, values) {
+                MenuAction::None => {}
+                MenuAction::Changed => result = MenuAction::Changed,
+                // Leaving the menu ends this frame's menu input.
+                done @ (MenuAction::Resume | MenuAction::Quit) => return done,
+            }
+            if capturing != self.is_capturing() {
+                // "Press a key" began or ended: the rest of this frame's events were made
+                // for the other state (the key that was just bound must not also move the
+                // selection).
+                break;
+            }
+        }
+        result
     }
 
     /// Run one input event; `values` is edited in place on the settings page.
@@ -493,11 +646,18 @@ impl Menu {
         if !self.open {
             return MenuAction::None;
         }
+        if let Some(id) = self.capture {
+            return self.handle_capture(id, input, values);
+        }
+        // The note about the last change stays until the player does the next thing.
+        if !matches!(input, MenuInput::Hover(_) | MenuInput::Release) {
+            self.message.clear();
+        }
         let n = self.rows();
         match input {
             // Wrap around: Up on the first row selects the last one.
-            MenuInput::Up => self.selected = (self.selected + n - 1) % n,
-            MenuInput::Down => self.selected = (self.selected + 1) % n,
+            MenuInput::Up => self.move_selection(n - 1),
+            MenuInput::Down => self.move_selection(1),
             MenuInput::Left => return self.adjust(values, -1),
             MenuInput::Right => return self.adjust(values, 1),
             MenuInput::Enter => return self.activate(values),
@@ -506,8 +666,77 @@ impl Menu {
             MenuInput::Press(p) => return self.press(p, values),
             MenuInput::Release => return self.release(values),
             MenuInput::Scroll(p, lines) => return self.scroll(p, lines, values),
+            MenuInput::Reset => return self.reset_binding(self.selected, values),
+            // Only means something while capturing.
+            MenuInput::Captured(_) => {}
         }
         MenuAction::None
+    }
+
+    /// Move the selection by `step` rows (wrapping), over headings.
+    fn move_selection(&mut self, step: usize) {
+        let n = self.rows();
+        self.selected = (self.selected + step) % n;
+        while !self.selectable(self.selected) {
+            self.selected = (self.selected + step) % n;
+        }
+        if self.page == Page::Controls {
+            self.scroll_to_selected();
+        }
+    }
+
+    /// "Press a key" for the selected action.
+    fn start_capture(&mut self) {
+        self.message.clear();
+        self.capture = self.action_row(self.selected);
+    }
+
+    /// Input while waiting for a key for action `id`: only the key itself or Escape do
+    /// anything.
+    fn handle_capture(
+        &mut self,
+        id: &'static str,
+        input: MenuInput,
+        values: &mut MenuValues,
+    ) -> MenuAction {
+        match input {
+            MenuInput::Back => {
+                self.capture = None;
+                self.message.clear();
+                MenuAction::None
+            }
+            MenuInput::Captured(name) => match values.bindings.assign(id, name) {
+                Ok(losers) => {
+                    self.capture = None;
+                    self.message = moved_message(&values.bindings, &losers);
+                    MenuAction::Changed
+                }
+                // Keep waiting: the player still wants to bind something.
+                Err(e) => {
+                    self.message = format!("{e}: press another key");
+                    MenuAction::None
+                }
+            },
+            // Keep track of the cursor, or it would "move" when the capture ends.
+            MenuInput::Hover(p) => {
+                self.cursor = p;
+                self.cursor_known = true;
+                MenuAction::None
+            }
+            _ => MenuAction::None,
+        }
+    }
+
+    fn reset_binding(&mut self, row: usize, values: &mut MenuValues) -> MenuAction {
+        let Some(id) = self
+            .action_row(row)
+            .filter(|id| values.bindings.is_changed(id))
+        else {
+            return MenuAction::None;
+        };
+        let losers = values.bindings.reset(id);
+        self.message = moved_message(&values.bindings, &losers);
+        MenuAction::Changed
     }
 
     fn hover(&mut self, p: Option<Vec2>, values: &mut MenuValues) -> MenuAction {
@@ -551,7 +780,7 @@ impl Menu {
                 self.drag(i, p, values)
             }
             // Buttons and list values act on release, over the same thing.
-            Hit::Value(_) | Hit::Row(_) => MenuAction::None,
+            Hit::Value(_) | Hit::Row(_) | Hit::Reset(_) => MenuAction::None,
         }
     }
 
@@ -571,11 +800,30 @@ impl Menu {
                 self.adjust(values, 1)
             }
             (Hit::Row(_), None) => self.activate(values),
+            (Hit::Reset(i), _) => self.reset_binding(i, values),
             _ => MenuAction::None,
         }
     }
 
+    /// The wheel on the key bindings page moves the list, not a value.
+    fn scroll_list(&mut self, p: Vec2, lines: f32) {
+        self.scroll_rest += lines;
+        let steps = self.scroll_rest.trunc();
+        self.scroll_rest -= steps;
+        let last = self.controls.len() - self.layout(self.screen).rows.len();
+        // Wheel away from the user (+) = up = towards the first row.
+        self.first = (self.first as f32 - steps).clamp(0.0, last as f32) as usize;
+        // Another row is under the (unmoved) cursor now.
+        if let Some(hit) = self.hit_at(p) {
+            self.selected = hit.row();
+        }
+    }
+
     fn scroll(&mut self, p: Vec2, lines: f32, values: &mut MenuValues) -> MenuAction {
+        if self.page == Page::Controls {
+            self.scroll_list(p, lines);
+            return MenuAction::None;
+        }
         let Some(i) = self.hit_at(p).map(Hit::row) else {
             return MenuAction::None;
         };
@@ -638,14 +886,39 @@ impl Menu {
             },
             Page::Settings => match SettingRow::ALL[self.selected] {
                 SettingRow::Back => self.back(),
+                SettingRow::Controls => {
+                    self.open_controls();
+                    MenuAction::None
+                }
                 // Enter on a value steps it forward (cycles lists and the perf overlay mode).
                 _ => self.adjust(values, 1),
+            },
+            Page::Controls => match self.controls[self.selected] {
+                ControlRow::Action(_) => {
+                    self.start_capture();
+                    MenuAction::None
+                }
+                ControlRow::ResetAll => {
+                    values.bindings.reset_all();
+                    self.message = "All keys are the defaults again".to_owned();
+                    MenuAction::Changed
+                }
+                ControlRow::Back => self.back(),
+                ControlRow::Header(_) => MenuAction::None,
             },
         }
     }
 
     fn back(&mut self) -> MenuAction {
         match self.page {
+            Page::Controls => {
+                // Back onto the row we came from.
+                let row = SettingRow::ALL
+                    .iter()
+                    .position(|&r| r == SettingRow::Controls);
+                self.set_page(Page::Settings, row.unwrap_or(0));
+                MenuAction::None
+            }
             Page::Settings => {
                 // Back onto "Settings", where we came from.
                 self.set_page(Page::Main, 1);
@@ -664,10 +937,13 @@ impl Menu {
             return;
         }
         let size = (o.size().x as u32, o.size().y as u32);
-        let l = layout(self.page, size);
+        let l = self.layout(size);
         let px = l.ui as f32;
         // What the mouse is over (for the arrows' hover color).
-        let hovered = self.cursor.and_then(|p| l.hit(p));
+        let hovered = self
+            .cursor
+            .and_then(|p| l.hit(p))
+            .filter(|h| self.selectable(h.row()));
         // Dim the game so the panel reads as "paused" and the text has contrast. The
         // overlay blends in *linear* light (see `Color::to_linear`), where black at alpha
         // 0.45 only darkens by about a quarter on screen; 0.7 looks like "half as bright".
@@ -682,6 +958,7 @@ impl Menu {
         let title = match self.page {
             Page::Main => "PAUSED",
             Page::Settings => "SETTINGS",
+            Page::Controls => "KEY BINDINGS",
         };
         let ts = text_size(title, l.ui * 2);
         let title_pos = Vec2::new(
@@ -691,9 +968,16 @@ impl Menu {
         o.text_shadowed(title_pos, title, l.ui * 2, Color::WHITE);
 
         let text_h = text_size("A", l.ui).y;
-        for (i, row_l) in l.rows.iter().enumerate() {
+        for row_l in &l.rows {
+            let i = row_l.index;
             let Rect { min, size } = row_l.rect;
             let selected = i == self.selected;
+            if let Some(id) = self.action_row(i)
+                && needs_attention(&values.bindings, id)
+            {
+                // No key, or one shared with another action: a red row.
+                o.rect(min, size, Color::rgba(0.8, 0.15, 0.1, 0.4));
+            }
             if selected {
                 o.rect(min, size, Color::rgba(0.25, 0.45, 0.8, 0.55));
                 o.rect(min, Vec2::new(3.0 * px, size.y), Color::rgb(0.5, 0.75, 1.0));
@@ -726,16 +1010,166 @@ impl Menu {
                         o.text_shadowed(Vec2::new(x, y), &text, l.ui, vc);
                     }
                 }
+                Page::Controls => {
+                    self.draw_control(o, &l, row_l, y, color, hovered, &values.bindings);
+                }
             }
+        }
+        if self.page == Page::Controls {
+            let line = fit(&self.status_line(&values.bindings), l.status_chars());
+            let x = l.panel.min.x + (l.panel.size.x - text_size(&line, l.ui).x) / 2.0;
+            let y = title_pos.y + ts.y + 8.0 * px;
+            let color = Color::rgb(1.0, 0.8, 0.4);
+            o.text_shadowed(Vec2::new(x.floor(), y), &line, l.ui, color);
+            draw_scroll_bar(o, &l, self.controls.len());
         }
         let hint = match self.page {
             Page::Main => "Click, or Up/Down + Enter   Esc: resume",
             Page::Settings => "Click < >, drag or scroll a value (or arrow keys)   Esc: back",
+            Page::Controls if self.is_capturing() => "Press a key or a mouse button   Esc: cancel",
+            Page::Controls => "Click or Enter: change   Backspace: default   Esc: back",
         };
         let hs = text_size(hint, l.ui);
         let pos = o.anchored(Anchor::Bottom, hs, Vec2::splat(24.0 * px));
         o.text_shadowed(pos, hint, l.ui, Color::rgb(0.7, 0.7, 0.7));
     }
+
+    /// The line under the key bindings title: the last change, or what is wrong with the
+    /// selected row.
+    fn status_line(&self, bindings: &Bindings) -> String {
+        if !self.message.is_empty() {
+            return self.message.clone();
+        }
+        let Some(id) = self
+            .action_row(self.selected)
+            .filter(|_| !self.is_capturing())
+        else {
+            return String::new();
+        };
+        let others = bindings.conflicts(id);
+        if !others.is_empty() {
+            let labels: Vec<&str> = others.iter().map(|a| a.label).collect();
+            format!("Also used by {}", labels.join(", "))
+        } else if bindings.inputs_of(id).is_empty() {
+            "This action has no key".to_owned()
+        } else {
+            String::new()
+        }
+    }
+
+    /// One row of the key bindings page, its text at height `y`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_control(
+        &self,
+        o: &mut Overlay,
+        l: &MenuLayout,
+        row_l: &RowLayout,
+        y: f32,
+        color: Color,
+        hovered: Option<Hit>,
+        bindings: &Bindings,
+    ) {
+        let px = l.ui as f32;
+        let min = row_l.rect.min;
+        let at = |x: f32| Vec2::new(min.x + x * px, y);
+        let id = match self.controls[row_l.index] {
+            ControlRow::Header(name) => {
+                o.text_shadowed(at(4.0), name, l.ui, Color::rgb(0.5, 0.75, 1.0));
+                return;
+            }
+            ControlRow::ResetAll => {
+                o.text_shadowed(at(10.0), "Reset all to defaults", l.ui, color);
+                return;
+            }
+            ControlRow::Back => {
+                o.text_shadowed(at(10.0), "Back", l.ui, color);
+                return;
+            }
+            ControlRow::Action(id) => id,
+        };
+        let label = bindings.action(id).map_or(id, |a| a.label);
+        o.text_shadowed(at(16.0), label, l.ui, color);
+        let Some(key) = row_l.key else { return };
+        let (text, text_color) = if self.capture == Some(id) {
+            ("Press a key...".to_owned(), Color::rgb(1.0, 0.9, 0.5))
+        } else if needs_attention(bindings, id) {
+            (bindings.label(id), Color::rgb(1.0, 0.65, 0.4))
+        } else {
+            (bindings.label(id), color)
+        };
+        let x = key.key.min.x;
+        let max_chars = (key.key.size.x / text_size("A", l.ui).x) as usize;
+        o.text_shadowed(Vec2::new(x, y), &fit(&text, max_chars), l.ui, text_color);
+        if bindings.is_changed(id) {
+            let r = key.reset;
+            let over = hovered == Some(Hit::Reset(row_l.index));
+            if over {
+                o.rect(r.min, r.size, Color::rgba(1.0, 1.0, 1.0, 0.15));
+            }
+            let w = text_size(RESET_LABEL, l.ui).x;
+            let pos = Vec2::new((r.min.x + (r.size.x - w) / 2.0).floor(), y);
+            let color = if over {
+                Color::rgb(1.0, 0.9, 0.5)
+            } else {
+                Color::rgb(0.6, 0.65, 0.72)
+            };
+            o.text_shadowed(pos, RESET_LABEL, l.ui, color);
+        }
+    }
+}
+
+const RESET_LABEL: &str = "reset";
+
+/// Should the player look at this action: no key, or a key that does two things?
+fn needs_attention(bindings: &Bindings, id: &str) -> bool {
+    bindings.inputs_of(id).is_empty() || !bindings.conflicts(id).is_empty()
+}
+
+/// What to tell the player when a key moved away from the actions `losers`.
+fn moved_message(bindings: &Bindings, losers: &[&str]) -> String {
+    let label = |id: &&str| bindings.action(id).map_or("", |a| a.label);
+    match losers {
+        [] => String::new(),
+        [one] if bindings.inputs_of(one).is_empty() => {
+            format!("Taken from {}, which has no key now", label(one))
+        }
+        many => {
+            let labels: Vec<&str> = many.iter().map(label).collect();
+            format!("Taken from {}", labels.join(", "))
+        }
+    }
+}
+
+/// `text` cut to `max` characters, ending in `..` if it was longer.
+fn fit(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let short: String = text.chars().take(max.saturating_sub(2)).collect();
+    short + ".."
+}
+
+/// A thin bar at the right edge of the panel that shows which part of the list is in view.
+/// Nothing when all of it is.
+fn draw_scroll_bar(o: &mut Overlay, l: &MenuLayout, total: usize) {
+    let (Some(first), Some(last)) = (l.rows.first(), l.rows.last()) else {
+        return;
+    };
+    if l.rows.len() >= total {
+        return;
+    }
+    let px = l.ui as f32;
+    let top = first.rect.min.y;
+    let height = last.rect.min.y + last.rect.size.y - top;
+    let x = l.panel.min.x + l.panel.size.x - 5.0 * px;
+    let row = height / total as f32;
+    let track = Vec2::new(3.0 * px, height);
+    o.rect(Vec2::new(x, top), track, Color::rgba(1.0, 1.0, 1.0, 0.1));
+    o.rect(
+        Vec2::new(x, top + row * first.index as f32),
+        Vec2::new(3.0 * px, row * l.rows.len() as f32),
+        Color::rgba(0.6, 0.7, 0.9, 0.8),
+    );
 }
 
 /// The `<` / `>` arrows of row `i` and, for a slider, its track with the filled part
@@ -820,11 +1254,23 @@ impl ValueLayout {
     }
 }
 
+/// A key binding row's right side: the bound keys, then the reset button.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyLayout {
+    pub key: Rect,
+    pub reset: Rect,
+}
+
 /// One row: its full rectangle, plus the value column on value rows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RowLayout {
+    /// Which row of the page this is (not the position on screen: the page may be
+    /// scrolled).
+    pub index: usize,
     pub rect: Rect,
     pub value: Option<ValueLayout>,
+    /// On the key bindings page (headings and buttons have it too, unused).
+    pub key: Option<KeyLayout>,
 }
 
 /// Where everything goes on a `size` screen, in physical pixels. The only source of
@@ -835,6 +1281,7 @@ pub struct MenuLayout {
     /// multiple of it, so the menu grows with the screen and the hit areas grow with it.
     pub ui: u32,
     pub panel: Rect,
+    /// The rows in view, top to bottom.
     pub rows: Vec<RowLayout>,
 }
 
@@ -843,37 +1290,67 @@ impl MenuLayout {
     /// the row.
     #[must_use]
     pub fn hit(&self, p: Vec2) -> Option<Hit> {
-        self.rows.iter().enumerate().find_map(|(i, row)| {
+        self.rows.iter().find_map(|row| {
+            let i = row.index;
             if !row.rect.contains(p) {
                 return None;
             }
-            Some(match row.value {
-                Some(v) if v.dec.contains(p) => Hit::Dec(i),
-                Some(v) if v.inc.contains(p) => Hit::Inc(i),
-                Some(v) if v.value.contains(p) => Hit::Value(i),
+            Some(match (row.value, row.key) {
+                (Some(v), _) if v.dec.contains(p) => Hit::Dec(i),
+                (Some(v), _) if v.inc.contains(p) => Hit::Inc(i),
+                (Some(v), _) if v.value.contains(p) => Hit::Value(i),
+                (_, Some(k)) if k.reset.contains(p) => Hit::Reset(i),
                 _ => Hit::Row(i),
             })
         })
     }
+
+    /// How many characters fit into the panel's status line.
+    fn status_chars(&self) -> usize {
+        ((self.panel.size.x - 16.0 * self.ui as f32) / text_size("A", self.ui).x) as usize
+    }
 }
 
-/// Lay out `page` centered on a `size` (width, height) screen.
+/// Lay out `page` centered on a `size` (width, height) screen (the key bindings page
+/// unscrolled, with the engine's actions).
 #[must_use]
 pub fn layout(page: Page, size: (u32, u32)) -> MenuLayout {
-    let ui = (size.1 / 540).max(1);
-    let px = ui as f32;
     let n = match page {
         Page::Main => MainItem::ALL.len(),
         Page::Settings => SettingRow::ALL.len(),
+        Page::Controls => control_rows(ACTIONS).len(),
     };
+    layout_rows(page, size, n, 0)
+}
+
+/// Lay out a `page` of `n` rows. The key bindings page shows only the rows that fit,
+/// starting at row `first` (or earlier, so that the panel is always full).
+fn layout_rows(page: Page, size: (u32, u32), n: usize, first: usize) -> MenuLayout {
+    let ui = (size.1 / 540).max(1);
+    let px = ui as f32;
+    let controls = page == Page::Controls;
     let width = match page {
         Page::Main => 200.0,
         Page::Settings => 340.0,
+        Page::Controls => 440.0,
     } * px;
-    let row_h = text_size("A", ui).y + 10.0 * px;
-    let header = text_size("A", ui * 2).y + 24.0 * px;
+    let text_h = text_size("A", ui).y;
+    // The longest page: slightly lower rows show all of it at 1080p.
+    let row_h = text_h + if controls { 9.0 } else { 10.0 } * px;
+    let mut header = text_size("A", ui * 2).y + 24.0 * px;
+    if controls {
+        header += text_h + 6.0 * px; // the status line
+    }
     let pad = 8.0 * px;
-    let panel_size = Vec2::new(width, header + n as f32 * row_h + pad);
+    let visible = if controls {
+        // Room for the hint line at the bottom of the screen, and as much at the top.
+        let room = size.1 as f32 - 2.0 * (text_h + 30.0 * px) - header - pad;
+        ((room / row_h).max(1.0) as usize).min(n)
+    } else {
+        n
+    };
+    let first = first.min(n - visible);
+    let panel_size = Vec2::new(width, header + visible as f32 * row_h + pad);
     let screen = Vec2::new(size.0 as f32, size.1 as f32);
     // Whole pixels, so 1-px outlines don't blur across two pixel rows.
     let panel_min = ((screen - panel_size) / 2.0).max(Vec2::ZERO).floor();
@@ -882,10 +1359,11 @@ pub fn layout(page: Page, size: (u32, u32)) -> MenuLayout {
     let value_w = width * 0.5 - pad;
     // Square arrow buttons, as tall as the row: a comfortable click target.
     let arrow = row_h;
-    let rows = (0..n)
+    let rows = (first..first + visible)
         .map(|i| {
+            let line = (i - first) as f32;
             let rect = Rect {
-                min: Vec2::new(panel_min.x + pad, panel_min.y + header + i as f32 * row_h),
+                min: Vec2::new(panel_min.x + pad, panel_min.y + header + line * row_h),
                 size: Vec2::new(width - 2.0 * pad, row_h),
             };
             let has_value = page == Page::Settings && SettingRow::ALL[i].has_value();
@@ -907,7 +1385,27 @@ pub fn layout(page: Page, size: (u32, u32)) -> MenuLayout {
                     },
                 }
             });
-            RowLayout { rect, value }
+            let key = controls.then(|| {
+                let reset_w = 52.0 * px;
+                let right = rect.min.x + rect.size.x;
+                let x = panel_min.x + width * 0.38;
+                KeyLayout {
+                    key: Rect {
+                        min: Vec2::new(x, rect.min.y),
+                        size: Vec2::new(right - reset_w - x, row_h),
+                    },
+                    reset: Rect {
+                        min: Vec2::new(right - reset_w, rect.min.y),
+                        size: Vec2::new(reset_w, row_h),
+                    },
+                }
+            });
+            RowLayout {
+                index: i,
+                rect,
+                value,
+                key,
+            }
         })
         .collect();
     MenuLayout {
@@ -952,6 +1450,49 @@ pub fn mouse_events(m: MouseFrame) -> Vec<MenuInput> {
     events
 }
 
+/// The keys that work the menu. They are fixed, whatever the player binds: the menu is
+/// where a bad binding gets repaired. (W/A/S/D and Space are game keys as well; menu and
+/// game never read keys at the same time.)
+const MENU_KEYS: [(&str, MenuInput); 13] = [
+    ("ArrowUp", MenuInput::Up),
+    ("KeyW", MenuInput::Up),
+    ("ArrowDown", MenuInput::Down),
+    ("KeyS", MenuInput::Down),
+    ("ArrowLeft", MenuInput::Left),
+    ("KeyA", MenuInput::Left),
+    ("ArrowRight", MenuInput::Right),
+    ("KeyD", MenuInput::Right),
+    ("Enter", MenuInput::Enter),
+    ("NumpadEnter", MenuInput::Enter),
+    ("Space", MenuInput::Enter),
+    ("Escape", MenuInput::Back),
+    ("Backspace", MenuInput::Reset),
+];
+
+/// One frame of keys and mouse as menu events, keys first. `is_pressed`: did the input with
+/// this name go down in this frame?
+///
+/// While `capturing`, the pressed input is the *only* event besides the cursor position: a
+/// captured `S` must not also move the selection, a captured click must not press a row.
+fn frame_events(
+    capturing: bool,
+    is_pressed: impl Fn(&str) -> bool,
+    mouse: MouseFrame,
+) -> Vec<MenuInput> {
+    if capturing {
+        let mut events = vec![MenuInput::Hover(mouse.cursor)];
+        events.extend(pressed_input(is_pressed).map(|i| match i.name {
+            "Escape" => MenuInput::Back,
+            name => MenuInput::Captured(name),
+        }));
+        return events;
+    }
+    let keys = MENU_KEYS.into_iter().filter(|(name, _)| is_pressed(name));
+    keys.map(|(_, event)| event)
+        .chain(mouse_events(mouse))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,6 +1503,7 @@ mod tests {
             volumes: Volumes::default(),
             input: Input::default(),
             perf_overlay: lg_profile::OverlayMode::Fps,
+            bindings: Bindings::default(),
         }
     }
 
@@ -1275,7 +1817,7 @@ mod tests {
         m.handle(MenuInput::Release, &mut v);
         assert_ne!(v.render.preset(), Some(QualityPreset::DEFAULT));
         // A slider's label only selects: a click on "FOV" leaves the FOV alone.
-        let before = v;
+        let before = v.clone();
         let label = l.rows[row_of(SettingRow::Fov)].rect.min + Vec2::new(10.0, 10.0);
         m.handle(MenuInput::Press(label), &mut v);
         assert_eq!(m.handle(MenuInput::Release, &mut v), MenuAction::None);
@@ -1351,7 +1893,7 @@ mod tests {
         let perf = l.rows[row_of(SettingRow::ShowFps)].rect.center();
         m.handle(MenuInput::Scroll(perf, 1.0), &mut v);
         assert_eq!(v.perf_overlay, lg_profile::OverlayMode::Detailed);
-        let before = v;
+        let before = v.clone();
         let back = l.rows[row_of(SettingRow::Back)].rect.center();
         m.handle(MenuInput::Scroll(back, 1.0), &mut v);
         m.handle(MenuInput::Scroll(Vec2::ZERO, 1.0), &mut v);
@@ -1388,10 +1930,311 @@ mod tests {
         );
     }
 
+    /// A frame in which exactly the inputs `keys` were pressed, the cursor at `cursor`.
+    fn frame(m: &mut Menu, v: &mut MenuValues, keys: &[&str], cursor: Option<Vec2>) -> MenuAction {
+        let mouse = MouseFrame {
+            cursor,
+            left_pressed: keys.contains(&"MouseLeft"),
+            ..MouseFrame::default()
+        };
+        m.frame(|n| keys.contains(&n), mouse, v)
+    }
+
+    fn key(m: &mut Menu, v: &mut MenuValues, name: &str) -> MenuAction {
+        frame(m, v, &[name], None)
+    }
+
+    /// The left button comes up.
+    fn release(m: &mut Menu, v: &mut MenuValues, cursor: Vec2) -> MenuAction {
+        let mouse = MouseFrame {
+            cursor: Some(cursor),
+            left_released: true,
+            ..MouseFrame::default()
+        };
+        m.frame(|_| false, mouse, v)
+    }
+
+    /// The key bindings page, opened with the keyboard.
+    fn controls_hd(v: &mut MenuValues) -> Menu {
+        let mut m = opened_hd();
+        for name in ["ArrowDown", "Enter", "ArrowUp", "ArrowUp", "Enter"] {
+            assert_eq!(key(&mut m, v, name), MenuAction::None);
+        }
+        assert_eq!(m.page(), Page::Controls);
+        m
+    }
+
+    fn select(m: &mut Menu, v: &mut MenuValues, id: &str) {
+        let row = control_row(m, id);
+        while m.selected() != row {
+            key(m, v, "ArrowDown");
+        }
+    }
+
+    fn control_row(m: &Menu, id: &str) -> usize {
+        let mut rows = m.controls.iter();
+        rows.position(|r| matches!(r, ControlRow::Action(a) if *a == id))
+            .unwrap()
+    }
+
+    #[test]
+    fn key_bindings_page_navigation() {
+        let mut v = values();
+        let mut m = controls_hd(&mut v);
+        // Headings are skipped, in both directions; Up from the first action wraps to Back.
+        assert_eq!(m.action_row(m.selected()), Some("forward"));
+        key(&mut m, &mut v, "ArrowUp");
+        assert_eq!(m.controls[m.selected()], ControlRow::Back);
+        key(&mut m, &mut v, "ArrowDown");
+        assert_eq!(m.action_row(m.selected()), Some("forward"));
+        for _ in 0..6 {
+            key(&mut m, &mut v, "KeyS");
+        }
+        assert_eq!(m.action_row(m.selected()), Some("fire"));
+        // Every action of the engine has a row, under three headings.
+        let count = |f: fn(&ControlRow) -> bool| m.controls.iter().filter(|r| f(r)).count();
+        assert_eq!(count(|r| matches!(r, ControlRow::Action(_))), ACTIONS.len());
+        assert_eq!(count(|r| matches!(r, ControlRow::Header(_))), 3);
+        // Escape: back to the row we came from.
+        key(&mut m, &mut v, "Escape");
+        assert_eq!(m.page(), Page::Settings);
+        assert_eq!(SettingRow::ALL[m.selected()], SettingRow::Controls);
+        assert_eq!(v, values());
+    }
+
+    #[test]
+    fn capture_binds_the_key_and_nothing_else() {
+        let mut v = values();
+        let mut m = controls_hd(&mut v);
+        select(&mut m, &mut v, "reload");
+        let row = m.selected();
+        key(&mut m, &mut v, "Enter");
+        assert!(m.is_capturing());
+        // S is "down" in the menu. Captured, it must not move the selection; `back` had it.
+        assert_eq!(key(&mut m, &mut v, "KeyS"), MenuAction::Changed);
+        assert!(!m.is_capturing());
+        assert_eq!(m.selected(), row);
+        assert_eq!(v.bindings.label("reload"), "S");
+        assert_eq!(v.bindings.label("back"), "Not bound");
+        assert_eq!(
+            m.status_line(&v.bindings),
+            "Taken from Back, which has no key now"
+        );
+        // Space started this capture, and is what gets bound in the next frame.
+        key(&mut m, &mut v, "Space");
+        assert!(
+            m.is_capturing(),
+            "the key that starts a capture is not captured"
+        );
+        key(&mut m, &mut v, "Space");
+        assert_eq!(v.bindings.label("reload"), "Space");
+        assert!(!m.is_capturing(), "and it does not start the next capture");
+        // Escape cancels and stays on the page, also together with another key.
+        let before = v.clone();
+        key(&mut m, &mut v, "Enter");
+        assert_eq!(
+            frame(&mut m, &mut v, &["KeyG", "Escape"], None),
+            MenuAction::None
+        );
+        assert!(!m.is_capturing() && m.page() == Page::Controls && v == before);
+        // Closing the menu ends a capture.
+        key(&mut m, &mut v, "Enter");
+        m.close();
+        assert!(!m.is_capturing());
+    }
+
+    #[test]
+    fn capture_refuses_fixed_keys_with_a_message() {
+        let mut v = values();
+        let mut m = controls_hd(&mut v);
+        key(&mut m, &mut v, "Enter");
+        for (name, says) in [
+            ("Tab", "Tab shows the scoreboard"),
+            ("F9", "F9 is reserved"),
+            ("ArrowDown", "Down is a menu key"),
+        ] {
+            assert_eq!(key(&mut m, &mut v, name), MenuAction::None);
+            assert!(m.is_capturing(), "{name}: still waiting for a good key");
+            assert_eq!(
+                m.status_line(&v.bindings),
+                format!("{says}: press another key")
+            );
+        }
+        assert_eq!(m.action_row(m.selected()), Some("forward"), "not moved");
+        assert_eq!(v, values());
+        key(&mut m, &mut v, "KeyT");
+        assert_eq!(v.bindings.label("forward"), "T");
+    }
+
+    #[test]
+    fn mouse_starts_a_capture_and_can_be_captured() {
+        let mut v = values();
+        let mut m = controls_hd(&mut v);
+        let at = |m: &Menu, id: &str| {
+            let l = m.layout(HD);
+            let row = control_row(m, id);
+            *l.rows.iter().find(|r| r.index == row).unwrap()
+        };
+        let jump = at(&m, "jump").rect.center();
+        // Click the row (press, release): waiting.
+        frame(&mut m, &mut v, &["MouseLeft"], Some(jump));
+        assert!(!m.is_capturing());
+        release(&mut m, &mut v, jump);
+        assert!(m.is_capturing());
+        // The next click, on top of another row, is the binding: that row stays untouched,
+        // also when the button comes up over it.
+        let reload = at(&m, "reload").rect.center();
+        assert_eq!(
+            frame(&mut m, &mut v, &["MouseLeft"], Some(reload)),
+            MenuAction::Changed
+        );
+        assert_eq!(release(&mut m, &mut v, reload), MenuAction::None);
+        assert!(!m.is_capturing());
+        assert_eq!(m.action_row(m.selected()), Some("jump"));
+        assert_eq!(v.bindings.label("jump"), "Left Mouse");
+        assert_eq!(v.bindings.label("fire"), "Not bound");
+        // "reset" of fire: it gets its button back from jump.
+        let reset = at(&m, "fire").key.unwrap().reset.center();
+        frame(&mut m, &mut v, &["MouseLeft"], Some(reset));
+        assert_eq!(release(&mut m, &mut v, reset), MenuAction::Changed);
+        assert_eq!(v.bindings.label("fire"), "Left Mouse");
+        assert_eq!(v.bindings.label("jump"), "Not bound");
+        // On an unchanged action it does nothing; a heading does nothing either.
+        let l = m.layout(HD);
+        assert_eq!(m.hit_at(l.rows[0].rect.center()), None);
+        let reset = at(&m, "crouch").key.unwrap().reset.center();
+        frame(&mut m, &mut v, &["MouseLeft"], Some(reset));
+        assert_eq!(release(&mut m, &mut v, reset), MenuAction::None);
+    }
+
+    #[test]
+    fn reset_one_with_backspace_and_all_with_the_button() {
+        let mut v = values();
+        let mut m = controls_hd(&mut v);
+        assert_eq!(key(&mut m, &mut v, "Backspace"), MenuAction::None);
+        v.bindings.assign("forward", "KeyF").unwrap();
+        v.bindings.assign("jump", "KeyJ").unwrap();
+        assert_eq!(key(&mut m, &mut v, "Backspace"), MenuAction::Changed);
+        assert_eq!(v.bindings.label("forward"), "W");
+        assert_eq!(v.bindings.label("jump"), "J");
+        // Up twice: Back, then "Reset all".
+        key(&mut m, &mut v, "ArrowUp");
+        key(&mut m, &mut v, "ArrowUp");
+        assert_eq!(key(&mut m, &mut v, "Enter"), MenuAction::Changed);
+        assert_eq!(v, values());
+        // Backspace means nothing on the other pages.
+        let mut m = settings_hd(&mut v);
+        assert_eq!(key(&mut m, &mut v, "Backspace"), MenuAction::None);
+    }
+
+    /// A window too low for the list: it scrolls with the keys and the wheel, and drawing
+    /// and clicking keep using the same rows.
+    #[test]
+    fn long_page_scrolls_in_a_low_window() {
+        let size = (960, 300);
+        let mut v = values();
+        let mut m = controls_hd(&mut v);
+        m.set_screen(size);
+        let total = m.controls.len();
+        let shown = m.layout(size).rows.len();
+        assert!(shown < total && shown > 3, "{shown} of {total}");
+        for _ in 0..2 * total {
+            key(&mut m, &mut v, "ArrowDown");
+            let l = m.layout(size);
+            assert!(l.rows.iter().any(|r| r.index == m.selected()));
+            assert!(l.panel.min.y + l.panel.size.y <= size.1 as f32);
+        }
+        // Back at the first action, its heading is in view, too.
+        while m.action_row(m.selected()) != Some("forward") {
+            key(&mut m, &mut v, "ArrowDown");
+        }
+        assert_eq!(m.first, 0);
+        // The wheel moves the list under the cursor and selects what is there now.
+        let cursor = m.layout(size).rows[2].rect.center();
+        m.handle(MenuInput::Scroll(cursor, -3.0), &mut v);
+        assert_eq!((m.first, m.selected()), (3, 5));
+        m.handle(MenuInput::Scroll(cursor, -500.0), &mut v);
+        assert_eq!(m.first, total - shown);
+        m.handle(MenuInput::Scroll(cursor, 500.0), &mut v);
+        assert_eq!(m.first, 0);
+        assert_eq!(v, values(), "scrolling changes no binding");
+        // A higher window shows everything again.
+        m.set_screen(HD);
+        assert_eq!(m.layout(HD).rows.len(), total);
+    }
+
+    #[test]
+    fn key_binding_texts_fit() {
+        let mut v = values();
+        let m = controls_hd(&mut v);
+        let l = m.layout(HD);
+        let char_w = text_size("A", l.ui).x;
+        let longest = ACTIONS.iter().map(|a| a.label.len()).max().unwrap();
+        let k = l.rows[1].key.unwrap();
+        assert!(l.rows[1].rect.min.x + 32.0 + longest as f32 * char_w <= k.key.min.x);
+        assert!(RESET_LABEL.len() as f32 * char_w <= k.reset.size.x);
+        for i in lg_engine::bindings::INPUTS {
+            assert!(i.label.len() as f32 * char_w <= k.key.size.x, "{}", i.label);
+            let mut b = Bindings::default();
+            let message = match b.assign("jump", i.name) {
+                Ok(losers) => moved_message(&b, &losers),
+                Err(e) => format!("{e}: press another key"),
+            };
+            assert!(message.len() <= l.status_chars(), "{message}");
+        }
+        assert_eq!(fit("Left Ctrl, Right Shift", 10), "Left Ctr..");
+        assert_eq!(fit("C", 10), "C");
+    }
+
+    #[test]
+    fn unbound_and_shared_keys_are_marked() {
+        let section = r#"{"bindings": {"reload": ["KeyW"], "jump": []}}"#;
+        let b = Bindings::from_settings_text(section);
+        assert!(needs_attention(&b, "reload") && needs_attention(&b, "forward"));
+        assert!(needs_attention(&b, "jump") && !needs_attention(&b, "fire"));
+        let mut v = values();
+        let mut m = controls_hd(&mut v);
+        v.bindings = b;
+        assert_eq!(m.status_line(&v.bindings), "Also used by Reload");
+        select(&mut m, &mut v, "jump");
+        assert_eq!(m.status_line(&v.bindings), "This action has no key");
+    }
+
+    /// `Client::frame`'s use of `HeldInputs`: what closed the menu does not reach the game.
+    #[test]
+    fn closing_the_menu_does_not_jump_or_shoot() {
+        use lg_engine::HeldInputs;
+        // The menu's action, the inputs still down in that frame.
+        let closings: [(&[&str], &[&str]); 3] = [
+            (&["Space"], &["Space"]),                // Space on Resume
+            (&["Escape"], &["Escape", "MouseLeft"]), // Escape while the button is down
+            (&["Enter"], &["Enter", "KeyW", "Space"]),
+        ];
+        for (pressed, down) in closings {
+            let mut v = values();
+            let mut m = opened_hd();
+            assert_eq!(frame(&mut m, &mut v, pressed, None), MenuAction::Resume);
+            let mut held = HeldInputs::default();
+            held.ignore_held(|n| down.contains(&n));
+            let play = |held: &HeldInputs| {
+                v.bindings
+                    .frame_input(Vec2::ZERO, |n| down.contains(&n) && !held.is_ignored(n))
+            };
+            held.update(|n| down.contains(&n), |_| false);
+            assert_eq!(play(&held), lg_engine::FrameInput::default());
+            held.update(|_| false, |_| false);
+            assert_ne!(
+                play(&held),
+                lg_engine::FrameInput::default(),
+                "a new press works"
+            );
+        }
+    }
+
     #[test]
     fn layout_fits_small_and_large_screens() {
         for size in [(960, 540), (1280, 720), (1920, 1080), (3840, 2160)] {
-            for page in [Page::Main, Page::Settings] {
+            for page in [Page::Main, Page::Settings, Page::Controls] {
                 let l = layout(page, size);
                 let max = l.panel.min + l.panel.size;
                 assert!(
