@@ -8,8 +8,22 @@
 //! - A **queue** is where we submit work to the GPU. Queues come in *families*; each family
 //!   supports some kinds of work (graphics, compute, transfer, presenting to a surface).
 //!
-//! LightGo requires hardware ray tracing, so a GPU without the RT extensions is rejected
-//! even if it could draw our clear color today: better to fail loudly now than later.
+//! **Required and optional.** Vulkan 1.3 is the same API on a ten year old GPU and on an
+//! RTX card; what a GPU can do *beyond* the core is reported as **extensions** (new
+//! functions and types, asked for by name) and **features** (on/off switches). Both are
+//! opt-in: we query what is there, then list what we want when creating the device.
+//! - *Required* ones ([`REQUIRED_EXTENSIONS`], the checks in `evaluate`): a GPU without
+//!   them is rejected with the reason, because nothing would work.
+//! - *Ray tracing* ([`RAY_TRACING_EXTENSIONS`]) is optional: cards before RTX 20 / RX 6000
+//!   and most integrated GPUs do not have it. Then [`Device::ray_tracing`] is `None`, the
+//!   extensions are **not** enabled, and the renderer must not use anything they define: no
+//!   acceleration structures, no buffer usage flags, pipeline stages or access masks named
+//!   `..._KHR` after them, no shader that declares the ray query capability. The raster-only
+//!   renderer is described in docs/learn/32-without-ray-tracing.md.
+//!
+//! Two developer switches, read from the environment (see [`GpuPreferences`]):
+//! `LIGHTGO_RT=off` treats every GPU as one without ray tracing, `LIGHTGO_GPU=intel` picks
+//! the GPU by a part of its name.
 
 use std::ffi::CStr;
 
@@ -17,12 +31,17 @@ use anyhow::{Context, Result};
 use ash::{khr, vk};
 
 use super::instance::Instance;
+use super::select::{GpuCandidate, GpuCaps, GpuPreferences, choose_gpu, use_ray_tracing};
 use super::surface::Surface;
 
 /// Device extensions a GPU must support to be accepted.
-const REQUIRED_EXTENSIONS: [&CStr; 5] = [
+const REQUIRED_EXTENSIONS: [&CStr; 1] = [
     // Present rendered images to a window.
     khr::swapchain::NAME,
+];
+
+/// The extensions of hardware ray tracing: enabled all together or not at all.
+const RAY_TRACING_EXTENSIONS: [&CStr; 4] = [
     // Build BVHs (acceleration structures) of our geometry for ray tracing.
     khr::acceleration_structure::NAME,
     // Trace rays from any shader (e.g. shadows/AO from a compute or fragment shader).
@@ -36,9 +55,10 @@ const REQUIRED_EXTENSIONS: [&CStr; 5] = [
 /// Returned when no GPU meets LightGo's requirements.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "no suitable GPU found: LightGo needs a Vulkan 1.3 GPU with hardware ray tracing \
-     (NVIDIA RTX 20 series or newer, AMD RX 6000 or newer, Intel Arc) that can present to \
-     the window. Rejected candidates:\n{rejected}"
+    "no suitable GPU found: LightGo needs a GPU with a Vulkan 1.3 driver that can present \
+     to the window (updating the graphics driver may help). Hardware ray tracing is \
+     optional; without it there are no shadows, reflections or bounced light yet. Rejected \
+     candidates:\n{rejected}"
 )]
 pub struct NoSuitableGpuError {
     pub rejected: String,
@@ -52,6 +72,16 @@ pub struct QueueFamilies {
     pub present: u32,
 }
 
+/// What only a device with hardware ray tracing has.
+pub struct RayTracing {
+    /// Function pointers for `VK_KHR_acceleration_structure` (extension functions are not
+    /// part of `ash::Device`; they are loaded separately with `vkGetDeviceProcAddr`).
+    pub accel: khr::acceleration_structure::Device,
+    /// `minAccelerationStructureScratchOffsetAlignment`: the GPU address of every scratch
+    /// buffer handed to an acceleration structure build must be a multiple of this.
+    pub min_scratch_alignment: u64,
+}
+
 /// The opened GPU: logical device plus the queues we submit to.
 pub struct Device {
     pub device: ash::Device,
@@ -60,12 +90,9 @@ pub struct Device {
     pub graphics_queue: vk::Queue,
     pub present_queue: vk::Queue,
     pub name: String,
-    /// Function pointers for `VK_KHR_acceleration_structure` (extension functions are not
-    /// part of `ash::Device`; they are loaded separately with `vkGetDeviceProcAddr`).
-    pub accel: khr::acceleration_structure::Device,
-    /// `minAccelerationStructureScratchOffsetAlignment`: the GPU address of every scratch
-    /// buffer handed to an acceleration structure build must be a multiple of this.
-    pub min_scratch_alignment: u64,
+    /// Hardware ray tracing, or `None`: the GPU does not have it (or it is switched off) and
+    /// its extensions are not enabled, so nothing they define may be used.
+    pub ray_tracing: Option<RayTracing>,
     /// General hardware limits (max push constant size, max image size, ...).
     pub limits: vk::PhysicalDeviceLimits,
     /// How many sampled images one "update after bind" descriptor set may hold, and one
@@ -77,7 +104,12 @@ pub struct Device {
 impl Device {
     /// Pick the best GPU for `surface` and create a logical device on it.
     pub fn new(instance: &Instance, surface: &Surface) -> Result<Self> {
-        let (physical, families, name) = pick_physical_device(instance, surface)?;
+        let Picked {
+            physical,
+            families,
+            name,
+            ray_tracing,
+        } = pick_physical_device(instance, surface)?;
         let ash_instance = &instance.instance;
 
         // One queue from each distinct family. Priority (0..1) only matters relative to
@@ -99,7 +131,8 @@ impl Device {
         // Features are opt-in: a feature the GPU supports is still *off* unless we enable
         // it here. They are grouped in structs chained through `p_next`.
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
-            // Raw GPU pointers to buffers; acceleration structures and RT shaders need them.
+            // Raw GPU pointers to buffers: how shaders reach the vertices and materials of
+            // any mesh (scene.rs), and how acceleration structures are built.
             .buffer_device_address(true)
             // "Descriptor indexing" (bindless textures, see textures.rs): an array of
             // textures whose size is only known at run time...
@@ -140,19 +173,23 @@ impl Device {
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(core)
             .push_next(&mut v12)
-            .push_next(&mut v13)
-            .push_next(&mut accel)
-            .push_next(&mut ray_query)
-            .push_next(&mut rt_pipeline);
-
-        let extension_ptrs: Vec<_> = REQUIRED_EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
+            .push_next(&mut v13);
+        let mut extension_ptrs: Vec<_> = REQUIRED_EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
+        if ray_tracing {
+            features = features
+                .push_next(&mut accel)
+                .push_next(&mut ray_query)
+                .push_next(&mut rt_pipeline);
+            extension_ptrs.extend(RAY_TRACING_EXTENSIONS.iter().map(|e| e.as_ptr()));
+        }
         let create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&extension_ptrs)
             .push_next(&mut features);
 
         // SAFETY: `physical` came from this instance; we verified in `pick_physical_device`
-        // that every extension and feature requested here is supported. All pointers in
+        // that every extension and feature requested here is supported (`ray_tracing` is
+        // only true if the ray tracing ones are). All pointers in
         // `create_info` are valid for the call.
         let device = unsafe { ash_instance.create_device(physical, &create_info, None) }
             .context("vkCreateDevice failed")?;
@@ -165,20 +202,25 @@ impl Device {
             )
         };
 
-        let accel = khr::acceleration_structure::Device::new(ash_instance, &device);
-
         // Extension properties (limits) are queried like features: chain a struct and let
         // the driver fill it in.
         let mut accel_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
         let mut indexing_props = vk::PhysicalDeviceDescriptorIndexingProperties::default();
-        let mut props2 = vk::PhysicalDeviceProperties2::default()
-            .push_next(&mut accel_props)
-            .push_next(&mut indexing_props);
-        // SAFETY: valid physical device; the chained struct lives until after the call.
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut indexing_props);
+        if ray_tracing {
+            props2 = props2.push_next(&mut accel_props);
+        }
+        // SAFETY: valid physical device; the chained structs live until after the call.
         unsafe { ash_instance.get_physical_device_properties2(physical, &mut props2) };
         let limits = props2.properties.limits;
-        let min_scratch_alignment =
-            u64::from(accel_props.min_acceleration_structure_scratch_offset_alignment);
+        // Loading the functions of an extension that is not enabled would give pointers
+        // that must never be called: only build this when it is.
+        let ray_tracing = ray_tracing.then(|| RayTracing {
+            accel: khr::acceleration_structure::Device::new(ash_instance, &device),
+            min_scratch_alignment: u64::from(
+                accel_props.min_acceleration_structure_scratch_offset_alignment,
+            ),
+        });
         let max_bindless_textures = indexing_props
             .max_descriptor_set_update_after_bind_sampled_images
             .min(indexing_props.max_per_stage_descriptor_update_after_bind_sampled_images);
@@ -195,11 +237,20 @@ impl Device {
             graphics_queue,
             present_queue,
             name,
-            accel,
-            min_scratch_alignment,
+            ray_tracing,
             limits,
             max_bindless_textures,
         })
+    }
+
+    /// The ray tracing part, for code that only runs with it (acceleration structures).
+    ///
+    /// # Errors
+    /// On a device without ray tracing: a bug in the caller, reported instead of a crash.
+    pub fn require_ray_tracing(&self) -> Result<&RayTracing> {
+        self.ray_tracing
+            .as_ref()
+            .context("this needs ray tracing, which the device was created without")
     }
 }
 
@@ -211,19 +262,28 @@ impl Drop for Device {
     }
 }
 
-/// Look at every GPU, log why each one is accepted or rejected, and return the best.
-fn pick_physical_device(
-    instance: &Instance,
-    surface: &Surface,
-) -> Result<(vk::PhysicalDevice, QueueFamilies, String)> {
-    // SAFETY: plain query on a valid instance.
-    let candidates =
-        unsafe { instance.instance.enumerate_physical_devices() }.context("failed to list GPUs")?;
-    log::info!("Found {} Vulkan device(s)", candidates.len());
+/// The GPU to open.
+struct Picked {
+    physical: vk::PhysicalDevice,
+    families: QueueFamilies,
+    name: String,
+    /// Enable the ray tracing extensions (the GPU has them).
+    ray_tracing: bool,
+}
 
-    let mut best: Option<(u32, vk::PhysicalDevice, QueueFamilies, String)> = None;
-    let mut rejected = String::new();
-    for pd in candidates {
+/// Look at every GPU, log what it can do or why it is rejected, and return the best
+/// (`select.rs` has the rules).
+fn pick_physical_device(instance: &Instance, surface: &Surface) -> Result<Picked> {
+    // SAFETY: plain query on a valid instance.
+    let devices =
+        unsafe { instance.instance.enumerate_physical_devices() }.context("failed to list GPUs")?;
+    log::info!("Found {} Vulkan device(s)", devices.len());
+
+    let prefs = GpuPreferences::from_env();
+    let mut candidates = Vec::new();
+    // Queue families of each candidate (same index; `None` for unusable ones).
+    let mut families = Vec::new();
+    for &pd in &devices {
         // SAFETY: `pd` was just returned by this instance.
         let props = unsafe { instance.instance.get_physical_device_properties(pd) };
         let name = props.device_name_as_c_str().map_or_else(
@@ -235,40 +295,57 @@ fn pick_physical_device(
             vk::api_version_major(props.api_version),
             vk::api_version_minor(props.api_version)
         );
-        match evaluate(instance, surface, pd, &props) {
-            Ok((score, families)) => {
-                log::info!(
-                    "  GPU candidate '{name}' ({:?}, Vulkan {api}): ACCEPTED, score {score}",
-                    props.device_type
-                );
-                if best.as_ref().is_none_or(|(s, ..)| score > *s) {
-                    best = Some((score, pd, families, name));
-                }
-            }
-            Err(reason) => {
-                log::info!(
-                    "  GPU candidate '{name}' ({:?}, Vulkan {api}): REJECTED, {reason}",
-                    props.device_type
-                );
-                rejected.push_str(&format!("  - {name}: {reason}\n"));
-            }
-        }
+        let (caps, queues) = match evaluate(instance, surface, pd, &props) {
+            Ok((caps, queues)) => (Ok(caps), Some(queues)),
+            Err(reason) => (Err(reason), None),
+        };
+        let verdict = match &caps {
+            Ok(caps) => match &caps.ray_tracing {
+                Ok(()) => "usable, has ray tracing".to_owned(),
+                Err(why) => format!("usable, no ray tracing ({why})"),
+            },
+            Err(reason) => format!("REJECTED, {reason}"),
+        };
+        log::info!(
+            "  GPU candidate '{name}' ({:?}, Vulkan {api}): {verdict}",
+            props.device_type
+        );
+        candidates.push(GpuCandidate {
+            name,
+            device_type: props.device_type,
+            caps,
+        });
+        families.push(queues);
     }
 
-    let (_, pd, families, name) = best.ok_or(NoSuitableGpuError { rejected })?;
-    log::info!("Selected GPU: {name}");
+    let best =
+        choose_gpu(&candidates, &prefs).map_err(|rejected| NoSuitableGpuError { rejected })?;
+    let gpu = candidates.swap_remove(best);
+    let (Ok(caps), Some(families)) = (gpu.caps, families[best]) else {
+        anyhow::bail!("an unusable GPU was chosen"); // `choose_gpu` never does
+    };
+    let rays = use_ray_tracing(&caps, &prefs);
+    match &rays {
+        Ok(()) => log::info!("Selected GPU: {} (ray tracing on)", gpu.name),
+        Err(why) => log::info!("Selected GPU: {} (ray tracing off: {why})", gpu.name),
+    }
     // For crash reports of packaged games (`lg_core::ship`).
-    lg_core::ship::set_gpu_name(&name);
-    Ok((pd, families, name))
+    lg_core::ship::set_gpu_name(&gpu.name);
+    Ok(Picked {
+        physical: devices[best],
+        families,
+        name: gpu.name,
+        ray_tracing: rays.is_ok(),
+    })
 }
 
-/// Return a score (higher is better) if the GPU is usable, or the reason it is not.
+/// What the GPU can do, if it is usable, or the reason it is not.
 fn evaluate(
     instance: &Instance,
     surface: &Surface,
     pd: vk::PhysicalDevice,
     props: &vk::PhysicalDeviceProperties,
-) -> std::result::Result<(u32, QueueFamilies), String> {
+) -> std::result::Result<(GpuCaps, QueueFamilies), String> {
     let ash_instance = &instance.instance;
 
     if props.api_version < vk::API_VERSION_1_3 {
@@ -279,17 +356,34 @@ fn evaluate(
     // SAFETY: plain query on a valid physical device.
     let available = unsafe { ash_instance.enumerate_device_extension_properties(pd) }
         .map_err(|e| format!("cannot list extensions ({e})"))?;
-    let missing: Vec<_> = REQUIRED_EXTENSIONS
-        .iter()
-        .filter(|req| {
-            !available
-                .iter()
-                .any(|ext| ext.extension_name_as_c_str() == Ok(**req))
-        })
-        .map(|req| req.to_string_lossy())
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!("missing extension(s): {}", missing.join(", ")));
+    let check_extensions = |wanted: &[&CStr]| {
+        let missing: Vec<_> = wanted
+            .iter()
+            .filter(|req| {
+                !available
+                    .iter()
+                    .any(|ext| ext.extension_name_as_c_str() == Ok(**req))
+            })
+            .map(|req| req.to_string_lossy())
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("missing extension(s): {}", missing.join(", ")))
+        }
+    };
+    check_extensions(&REQUIRED_EXTENSIONS)?;
+    let ray_tracing_extensions = check_extensions(&RAY_TRACING_EXTENSIONS);
+
+    // --- Limits ---
+    // Vulkan only promises 128 bytes of push constants; the shading pass uses 256. Every GPU
+    // with ray tracing has that many, older ones may not.
+    let push_constants = crate::trace_pass::TracePushConstants::SIZE;
+    if props.limits.max_push_constants_size < push_constants {
+        return Err(format!(
+            "only {} bytes of push constants, {push_constants} needed",
+            props.limits.max_push_constants_size
+        ));
     }
 
     // --- Features ---
@@ -302,10 +396,15 @@ fn evaluate(
     let core = {
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut v12)
-            .push_next(&mut v13)
-            .push_next(&mut accel)
-            .push_next(&mut ray_query)
-            .push_next(&mut rt_pipeline);
+            .push_next(&mut v13);
+        // Ask about ray tracing features only where their extensions exist: elsewhere the
+        // driver does not know these structs, and they stay all "not supported".
+        if ray_tracing_extensions.is_ok() {
+            features = features
+                .push_next(&mut accel)
+                .push_next(&mut ray_query)
+                .push_next(&mut rt_pipeline);
+        }
         // SAFETY: every struct in the chain is valid and lives until after this call.
         unsafe { ash_instance.get_physical_device_features2(pd, &mut features) };
         features.features
@@ -343,32 +442,38 @@ fn evaluate(
             v12.descriptor_binding_variable_descriptor_count,
             "descriptorBindingVariableDescriptorCount",
         ),
-        (accel.acceleration_structure, "accelerationStructure"),
-        (ray_query.ray_query, "rayQuery"),
-        (rt_pipeline.ray_tracing_pipeline, "rayTracingPipeline"),
     ];
+    check_features(&checks)?;
+    let ray_tracing = ray_tracing_extensions.and_then(|()| {
+        check_features(&[
+            (accel.acceleration_structure, "accelerationStructure"),
+            (ray_query.ray_query, "rayQuery"),
+            (rt_pipeline.ray_tracing_pipeline, "rayTracingPipeline"),
+        ])
+    });
+
+    // --- Queue families ---
+    let families = find_queue_families(instance, surface, pd)?;
+
+    let caps = GpuCaps {
+        ray_tracing,
+        single_queue_family: families.graphics == families.present,
+    };
+    Ok((caps, families))
+}
+
+/// `Err` names the features that are not supported.
+fn check_features(checks: &[(vk::Bool32, &str)]) -> std::result::Result<(), String> {
     let missing: Vec<_> = checks
         .iter()
         .filter(|(supported, _)| *supported == vk::FALSE)
         .map(|(_, name)| *name)
         .collect();
-    if !missing.is_empty() {
-        return Err(format!("missing feature(s): {}", missing.join(", ")));
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("missing feature(s): {}", missing.join(", ")))
     }
-
-    // --- Queue families ---
-    let families = find_queue_families(instance, surface, pd)?;
-
-    // --- Score ---
-    // Discrete GPUs have their own fast memory and far more compute; on a laptop with an
-    // integrated GPU as well, the discrete one must win by a wide margin.
-    let score = match props.device_type {
-        vk::PhysicalDeviceType::DISCRETE_GPU => 10_000,
-        vk::PhysicalDeviceType::INTEGRATED_GPU => 1_000,
-        vk::PhysicalDeviceType::VIRTUAL_GPU => 500,
-        _ => 100,
-    } + u32::from(families.graphics == families.present); // tiny bonus: one queue is simpler
-    Ok((score, families))
 }
 
 fn find_queue_families(

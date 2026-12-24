@@ -18,6 +18,10 @@
 //! the *storage* for the finished AS, and a temporary **scratch** buffer the driver uses
 //! as working memory during the build. All three are passed as raw **device addresses**
 //! (GPU pointers, see `memory::Buffer::device_address`), not as buffer handles.
+//!
+//! **Without ray tracing** (`Device::ray_tracing` is `None`, docs/learn/32) none of this is
+//! built. Only the *list* of instances stays ([`FrameTlas`] is then just that buffer): the
+//! raster path's shading reads each instance's matrix and mesh index from it, as plain data.
 
 use anyhow::{Context, Result};
 use ash::vk;
@@ -48,6 +52,7 @@ impl AccelerationStructure {
         ty: vk::AccelerationStructureTypeKHR,
         size: vk::DeviceSize,
     ) -> Result<Self> {
+        let accel = &device.require_ray_tracing()?.accel;
         let buffer = Buffer::new(
             device,
             allocator,
@@ -63,18 +68,19 @@ impl AccelerationStructure {
             .size(size)
             .ty(ty);
         // SAFETY: the buffer has ACCELERATION_STRUCTURE_STORAGE usage, is bound to memory
-        // and at least `size` bytes large; the accelerationStructure feature is enabled.
-        let handle = unsafe { device.accel.create_acceleration_structure(&info, None) }
+        // and at least `size` bytes large; the accelerationStructure feature is enabled
+        // (`accel` only exists then).
+        let handle = unsafe { accel.create_acceleration_structure(&info, None) }
             .with_context(|| format!("vkCreateAccelerationStructureKHR failed for '{name}'"))?;
         // SAFETY: `handle` is a valid AS created just above.
         let device_address = unsafe {
-            device.accel.get_acceleration_structure_device_address(
+            accel.get_acceleration_structure_device_address(
                 &vk::AccelerationStructureDeviceAddressInfoKHR::default()
                     .acceleration_structure(handle),
             )
         };
         Ok(Self {
-            loader: device.accel.clone(),
+            loader: accel.clone(),
             handle,
             device_address,
             _buffer: buffer,
@@ -117,6 +123,10 @@ pub struct TriangleMesh<'a> {
 /// The mesh buffers must be fully written (e.g. by `Buffer::new_with_data`) before this
 /// is called; they may be dropped afterwards, as the BLAS keeps its own copy of the
 /// geometry in its internal format.
+///
+/// # Errors
+/// If the mesh is empty or malformed, on a failed allocation, or on a device without ray
+/// tracing.
 pub fn build_blas(
     device: &Device,
     allocator: &GpuAllocator,
@@ -127,6 +137,7 @@ pub fn build_blas(
         mesh.index_count.is_multiple_of(3) && mesh.vertex_count > 0,
         "BLAS '{name}': need a non-empty vertex list and whole triangles"
     );
+    let accel = &device.require_ray_tracing()?.accel;
     let triangle_count = mesh.index_count / 3;
 
     let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
@@ -162,7 +173,7 @@ pub fn build_blas(
         .geometries(&geometry);
 
     // Ask the driver how big the AS and the scratch memory must be for this geometry.
-    let sizes = build_sizes(device, &build_info, triangle_count);
+    let sizes = build_sizes(accel, &build_info, triangle_count);
     let blas = AccelerationStructure::new(
         device,
         allocator,
@@ -217,9 +228,7 @@ pub fn build_blas(
                 cmd,
                 &vk::DependencyInfo::default().memory_barriers(&before),
             );
-            device
-                .accel
-                .cmd_build_acceleration_structures(cmd, &[build_info], &[&ranges]);
+            accel.cmd_build_acceleration_structures(cmd, &[build_info], &[&ranges]);
             device
                 .device
                 .cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&after));
@@ -239,9 +248,13 @@ pub fn build_blas(
 ///
 /// `custom_index` (24 bits) is readable in shaders (`rayQueryGetIntersectionInstanceCustomIndexEXT`),
 /// e.g. to look up the material of what was hit.
+///
+/// `blas` is `None` without ray tracing. The entry is then never given to the driver: it is
+/// our own list of "which mesh, where", which happens to use the TLAS's 64-byte format, so
+/// that the shader and the CPU code are the same with and without ray tracing.
 #[must_use]
 pub fn instance(
-    blas: &AccelerationStructure,
+    blas: Option<&AccelerationStructure>,
     transform: Mat4,
     custom_index: u32,
 ) -> vk::AccelerationStructureInstanceKHR {
@@ -264,7 +277,7 @@ pub fn instance(
             vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
         ),
         acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
-            device_handle: blas.device_address,
+            device_handle: blas.map_or(0, |b| b.device_address),
         },
     }
 }
@@ -278,21 +291,33 @@ pub fn instance(
 /// queue, so barriers alone would serialize it), but keeping the whole set per frame keeps
 /// each frame independent and leaves room to overlap frames later. They are tiny anyway.
 pub struct FrameTlas {
-    pub accel: AccelerationStructure,
+    /// The TLAS itself; `None` without ray tracing.
+    built: Option<TlasStorage>,
     /// Host-visible array of `VkAccelerationStructureInstanceKHR`, rewritten every frame.
     instances: Buffer,
-    scratch: ScratchBuffer,
     max_instances: u32,
 }
 
+/// What building a TLAS needs besides its input.
+struct TlasStorage {
+    accel: AccelerationStructure,
+    scratch: ScratchBuffer,
+}
+
 impl FrameTlas {
+    /// The TLAS to bind in shaders that trace rays; `None` without ray tracing.
+    pub fn handle(&self) -> Option<vk::AccelerationStructureKHR> {
+        self.built.as_ref().map(|b| b.accel.handle)
+    }
+
     /// GPU address of the instance array (`VkAccelerationStructureInstanceKHR[]`): the
     /// raster path's shading pass reads instance transforms and mesh indices from it.
     pub fn instances_address(&self) -> vk::DeviceAddress {
         self.instances.device_address
     }
 
-    /// Create an (unbuilt) TLAS that can hold up to `max_instances` instances.
+    /// Create an (unbuilt) TLAS that can hold up to `max_instances` instances (without ray
+    /// tracing: only its instance buffer).
     pub fn new(
         device: &Device,
         allocator: &GpuAllocator,
@@ -300,13 +325,18 @@ impl FrameTlas {
         max_instances: u32,
     ) -> Result<Self> {
         let instance_size = size_of::<vk::AccelerationStructureInstanceKHR>() as u64;
+        // Shaders read the buffer by address either way; only the build needs the flag of
+        // the ray tracing extension (which must not appear where it is not enabled).
+        let mut usage = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        if device.ray_tracing.is_some() {
+            usage |= vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        }
         let instances = Buffer::new(
             device,
             allocator,
             &format!("{name} instances"),
             instance_size * u64::from(max_instances.max(1)),
-            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
-                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            usage,
             MemoryLocation::CpuToGpu,
         )?;
         // The spec requires the instance array address to be 16-byte aligned. Buffer
@@ -316,10 +346,17 @@ impl FrameTlas {
             "TLAS instance buffer is not 16-byte aligned"
         );
 
+        let Some(ray_tracing) = &device.ray_tracing else {
+            return Ok(Self {
+                built: None,
+                instances,
+                max_instances,
+            });
+        };
         // Size the TLAS for the worst case; building with fewer instances is allowed.
         let geometry = [tlas_geometry(instances.device_address)];
         let build_info = tlas_build_info(&geometry);
-        let sizes = build_sizes(device, &build_info, max_instances);
+        let sizes = build_sizes(&ray_tracing.accel, &build_info, max_instances);
         let accel = AccelerationStructure::new(
             device,
             allocator,
@@ -334,15 +371,15 @@ impl FrameTlas {
             sizes.build_scratch_size,
         )?;
         Ok(Self {
-            accel,
+            built: Some(TlasStorage { accel, scratch }),
             instances,
-            scratch,
             max_instances,
         })
     }
 
     /// Write `instances` and record commands that rebuild the TLAS from them, followed by a
-    /// barrier that makes the result visible to ray queries in compute shaders.
+    /// barrier that makes the result visible to ray queries in compute shaders. Without ray
+    /// tracing it only writes the list.
     ///
     /// The caller must have waited for the fence of the frame that last used this TLAS
     /// (we overwrite its instance buffer from the CPU right away).
@@ -360,12 +397,16 @@ impl FrameTlas {
         );
         // Plain CPU write into mapped memory; vkQueueSubmit makes it visible to the GPU.
         self.instances.write(0, instances)?;
+        let Some(built) = &self.built else {
+            return Ok(());
+        };
+        let accel = &device.require_ray_tracing()?.accel;
 
         let geometry = [tlas_geometry(self.instances.device_address)];
         let build_info = tlas_build_info(&geometry)
-            .dst_acceleration_structure(self.accel.handle)
+            .dst_acceleration_structure(built.accel.handle)
             .scratch_data(vk::DeviceOrHostAddressKHR {
-                device_address: self.scratch.address,
+                device_address: built.scratch.address,
             });
         let ranges = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
 
@@ -402,9 +443,7 @@ impl FrameTlas {
                 cmd,
                 &vk::DependencyInfo::default().memory_barriers(&before),
             );
-            device
-                .accel
-                .cmd_build_acceleration_structures(cmd, &[build_info], &[&ranges]);
+            accel.cmd_build_acceleration_structures(cmd, &[build_info], &[&ranges]);
             device
                 .device
                 .cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&after));
@@ -448,7 +487,7 @@ fn tlas_build_info<'a>(
 /// How much memory the driver needs for the AS described by `info` with `primitive_count`
 /// triangles (BLAS) or instances (TLAS) in its single geometry.
 fn build_sizes(
-    device: &Device,
+    accel: &ash::khr::acceleration_structure::Device,
     info: &vk::AccelerationStructureBuildGeometryInfoKHR<'_>,
     primitive_count: u32,
 ) -> vk::AccelerationStructureBuildSizesInfoKHR<'static> {
@@ -456,7 +495,7 @@ fn build_sizes(
     // SAFETY: `info` describes one geometry and we pass one primitive count; only the
     // geometry types/counts/flags are read (addresses may still be placeholders).
     unsafe {
-        device.accel.get_acceleration_structure_build_sizes(
+        accel.get_acceleration_structure_build_sizes(
             vk::AccelerationStructureBuildTypeKHR::DEVICE,
             info,
             &[primitive_count],
@@ -483,7 +522,7 @@ impl ScratchBuffer {
         name: &str,
         size: vk::DeviceSize,
     ) -> Result<Self> {
-        let alignment = device.min_scratch_alignment;
+        let alignment = device.require_ray_tracing()?.min_scratch_alignment;
         let buffer = Buffer::new(
             device,
             allocator,

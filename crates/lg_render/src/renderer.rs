@@ -58,6 +58,7 @@ use crate::dynamic::{
 };
 use crate::exposure::pass::{ExposurePass, ExposurePush};
 use crate::exposure::{AutoExposure, ExposureReadout, Metering};
+use crate::features::Features;
 use crate::gi::GiSettings;
 use crate::gi::pass::{GiResources, GiState};
 use crate::gpu_timer::{GpuPassTime, GpuTimer, PassAccumulator};
@@ -226,7 +227,8 @@ pub struct Renderer {
     // scene's BLASes by address, so they go first.
     /// The reference path tracer (docs/learn/27): pipeline and accumulation image. Its
     /// pipeline layout uses the trace pass's and denoiser's set layouts: dropped first.
-    reference: ReferencePass,
+    /// `None` without ray tracing.
+    reference: Option<ReferencePass>,
     trace_pass: TracePass,
     /// The hybrid renderer's raster visibility pass (`PrimaryVisibility::Raster`).
     raster_pass: crate::raster_pass::RasterPass,
@@ -336,6 +338,8 @@ pub struct Renderer {
     instance: Instance,
 
     options: RendererOptions,
+    /// What this GPU can draw: limits the settings given to the `set_*` methods.
+    features: Features,
     window_size: (u32, u32),
     /// Which of the `FRAMES_IN_FLIGHT` slots we record next.
     frame_index: usize,
@@ -352,8 +356,9 @@ impl Renderer {
     /// Create a renderer for `window` with default options (vsync).
     ///
     /// # Errors
-    /// Fails if Vulkan 1.3 is unavailable, if no ray-tracing-capable GPU can present to the
-    /// window (see [`crate::NoSuitableGpuError`]), or if any Vulkan object creation fails.
+    /// Fails if Vulkan 1.3 is unavailable, if no suitable GPU can present to the window (see
+    /// [`crate::NoSuitableGpuError`]; ray tracing is not required, see
+    /// [`Renderer::supports_ray_tracing`]), or if any Vulkan object creation fails.
     pub fn new(window: &lg_platform::Window) -> Result<Self> {
         Self::with_options(window, RendererOptions::default())
     }
@@ -366,6 +371,17 @@ impl Renderer {
         let instance = Instance::new(window.display_handle()?.as_raw())?;
         let surface = Surface::new(&instance, window)?;
         let device = Device::new(&instance, &surface)?;
+        let features = Features {
+            ray_tracing: device.ray_tracing.is_some(),
+        };
+        if !features.ray_tracing {
+            // Once, here: the limits themselves apply every frame (`set_post_settings`...).
+            log::info!(
+                "Raster-only renderer (no ray tracing): no shadows, ray traced reflections, \
+                 global illumination or reference path tracer. Settings that ask for them \
+                 have no effect here; saved settings are not changed"
+            );
+        }
         check_storage_format(&instance, &device)?;
         let allocator = GpuAllocator::new(&instance, &device)?;
         let frames = (0..FRAMES_IN_FLIGHT)
@@ -404,12 +420,16 @@ impl Renderer {
             denoiser.set_layout,
         )?;
         let raster_pass = crate::raster_pass::RasterPass::new(&device, textures.set_layout)?;
-        let reference = ReferencePass::new(
-            &device,
-            trace_pass.set_layout(),
-            textures.set_layout,
-            denoiser.set_layout,
-        )?;
+        let reference = if features.ray_tracing {
+            Some(ReferencePass::new(
+                &device,
+                trace_pass.set_layout(),
+                textures.set_layout,
+                denoiser.set_layout,
+            )?)
+        } else {
+            None
+        };
         let gpu_timer = GpuTimer::new(&device, &instance.instance, FRAMES_IN_FLIGHT)?;
         // Built for the usual swapchain format; `recreate_swapchain` rebuilds its pipeline
         // if the surface gives us another one.
@@ -441,11 +461,11 @@ impl Renderer {
             #[cfg(feature = "egui")]
             egui_pass,
             post_images: None,
-            post_settings: PostSettings::default(),
+            post_settings: features.limit_post(PostSettings::default()),
             jitter: Jitter::default(),
             resolution: None,
             denoise_images: None,
-            denoise_settings: DenoiseSettings::default(),
+            denoise_settings: features.limit_denoise(DenoiseSettings::default()),
             history: History::default(),
             motion: MotionTracker::default(),
             reference_settings: ReferenceSettings::default(),
@@ -479,6 +499,7 @@ impl Renderer {
             surface,
             instance,
             options,
+            features,
             window_size: window.inner_size(),
             frame_index: 0,
             needs_recreate: true,
@@ -493,6 +514,18 @@ impl Renderer {
     #[must_use]
     pub fn gpu_name(&self) -> &str {
         &self.device.name
+    }
+
+    /// Does this renderer trace rays? `false`: the GPU has no hardware ray tracing (or
+    /// `LIGHTGO_RT=off`), and the raster-only path draws the picture (docs/learn/32). Ray
+    /// traced shadows and reflections, global illumination ([`Renderer::set_gi`]), ray
+    /// traced primary visibility and the reference path tracer are then unavailable:
+    /// settings that ask for them are accepted and ignored, and the getters return what is
+    /// really in use. Menus can use this to grey those options out. Never changes during
+    /// the life of the renderer.
+    #[must_use]
+    pub fn supports_ray_tracing(&self) -> bool {
+        self.features.ray_tracing
     }
 
     /// Size in pixels of the images we render into (the swapchain's), or of the window
@@ -582,7 +615,7 @@ impl Renderer {
             let mesh = &self.scene.meshes[inst.mesh as usize];
             // Scene meshes come first in the mesh-info table: table index = mesh index.
             self.scene.instances.push(accel::instance(
-                &mesh.blas,
+                mesh.blas.as_ref(),
                 inst.transform.to_matrix(),
                 inst.mesh,
             ));
@@ -650,7 +683,7 @@ impl Renderer {
     /// probes away and they relight over the next ~half second; tuning values (biases,
     /// hysteresis, intensity, rays) apply immediately. Off by default.
     pub fn set_gi(&mut self, settings: &GiSettings) {
-        self.gi.set(settings);
+        self.gi.set(&self.features.limit_gi(*settings));
     }
 
     /// The GI settings in use.
@@ -744,7 +777,7 @@ impl Renderer {
     /// Set what the denoiser does from the next frame on (cheap: call it every frame).
     /// Out-of-range numbers are clamped ([`DenoiseSettings::sanitized`]).
     pub fn set_denoise_settings(&mut self, settings: &DenoiseSettings) {
-        self.denoise_settings = settings.sanitized();
+        self.denoise_settings = self.features.limit_denoise(settings.sanitized());
     }
 
     /// The denoiser settings in use.
@@ -757,7 +790,7 @@ impl Renderer {
     /// it every frame). Out-of-range numbers are clamped ([`PostSettings::sanitized`]).
     /// Changing the render scale or switching TAA on restarts the temporal histories.
     pub fn set_post_settings(&mut self, settings: &PostSettings) {
-        self.post_settings = settings.sanitized();
+        self.post_settings = self.features.limit_post(settings.sanitized());
     }
 
     /// The anti-aliasing / upscaling settings in use.
@@ -774,7 +807,7 @@ impl Renderer {
     /// are kept for when it is switched off). Exposure and tone mapping are the real-time
     /// path's.
     pub fn set_reference_settings(&mut self, settings: &ReferenceSettings) {
-        self.reference_settings = settings.sanitized();
+        self.reference_settings = self.features.limit_reference(settings.sanitized());
     }
 
     /// The reference path tracer's settings in use.
@@ -952,12 +985,14 @@ impl Renderer {
         // The reference path tracer's accumulation image, on its first frame (its set has
         // never been bound since the image was last dropped, so writing it is safe).
         let reference = self.reference_settings.enabled;
-        if reference && let Some(extent) = self.swapchain.as_ref().map(|s| s.extent) {
-            if !self.reference.has_image() {
+        if reference
+            && let Some(extent) = self.swapchain.as_ref().map(|s| s.extent)
+            && let Some(pass) = &mut self.reference
+        {
+            if !pass.has_image() {
                 self.accumulator.invalidate();
             }
-            self.reference
-                .ensure_image(&self.device, &self.allocator, extent)?;
+            pass.ensure_image(&self.device, &self.allocator, extent)?;
         }
         // ...and to read the GPU times this slot measured last time.
         if let Some((recorded_at, times)) = self
@@ -1337,7 +1372,7 @@ impl Renderer {
             // write-after-read hazard), and wrote the gradient image.
             record_compute_barrier(device, cmd);
         }
-        if let Some(frame) = reference_frame {
+        if let (Some(frame), Some(reference_pass)) = (reference_frame, &self.reference) {
             // The reference path tracer instead of the real-time shading: same sets 0-2
             // (scene, textures, G-buffer), the mean of all samples into lit_base.
             let flags = if self.reference_settings.diffuse_indirect_only {
@@ -1345,7 +1380,7 @@ impl Renderer {
             } else {
                 0
             } | if frame.trace { 0 } else { FLAG_RESOLVE_ONLY };
-            self.reference.record(
+            reference_pass.record(
                 cmd,
                 [
                     self.trace_pass.set(self.frame_index),
@@ -1706,7 +1741,9 @@ impl Renderer {
             self.history.invalidate();
             // The reference accumulation image has the swapchain's size too: created
             // again on the next reference frame (the device is idle, its set is free).
-            self.reference.drop_image();
+            if let Some(reference) = &mut self.reference {
+                reference.drop_image();
+            }
             self.accumulator.invalidate();
             // The overlay pipeline is built for one attachment format (normally unchanged).
             self.overlay_pass.set_color_format(swapchain.format)?;
@@ -1743,7 +1780,7 @@ impl Renderer {
             })?;
             let matrix = inst.transform.to_matrix();
             self.instance_list.push(accel::instance(
-                &mesh.blas,
+                mesh.blas.as_ref(),
                 matrix,
                 table_base + inst.mesh.0,
             ));
@@ -1852,7 +1889,7 @@ impl Renderer {
                 blue_noise: self.blue_noise.buffer,
             },
             FrameBindings {
-                tlas: instances.tlas.accel.handle,
+                tlas: instances.tlas.handle(),
                 instance_data: instances.data.buffer,
                 lights: self.frame_lights[f].buffer.buffer,
                 gi_params: self.gi_resources.params[f].buffer,

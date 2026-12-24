@@ -1,7 +1,11 @@
 // The scene shading code shared by the two primary-visibility paths (docs/learn/18):
 // - rt_scene.comp: primary visibility by a ray query (RenderSettings.primary = RayTraced);
 // - hybrid_shade.comp (`#define RASTER_PRIMARY`): primary visibility read from the
-//   visibility buffer the raster pass (gbuffer_raster.vert/.frag) wrote.
+//   visibility buffer the raster pass (gbuffer_raster.vert/.frag) wrote;
+// - raster_shade.comp (`RASTER_PRIMARY` + `NO_RAY_TRACING`): the same for GPUs without ray
+//   tracing (docs/learn/32). NO_RAY_TRACING removes every ray and what only rays feed:
+//   lights cast no shadows, smooth surfaces keep the sky approximation. Code that traces
+//   must sit inside `#ifndef NO_RAY_TRACING` (lg_render tests the built SPIR-V).
 // Everything after "which triangle is visible at this pixel" (material, lights, ray-query
 // shadows, ambient, G-buffer and split lighting outputs, A-SVGF gradient mode) is this
 // one file, so the two paths cannot drift apart. Include right after `#version 460`.
@@ -33,7 +37,9 @@
 //
 // See docs/learn/05-scenes-and-shadows.md, 12-lights.md, 13-pbr-materials.md and
 // 14-denoising.md.
+#ifndef NO_RAY_TRACING
 #extension GL_EXT_ray_query : require
+#endif
 // Buffer references: declare a buffer *type*, then turn a 64-bit device address into a
 // "pointer" of that type at run time. `_uvec2` lets the address be a uvec2 (low, high
 // halves), so we do not need 64-bit integer support (shaderInt64) in the shader.
@@ -46,7 +52,9 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 // --- Descriptors, set 0 (must match trace_pass.rs) ---
+#ifndef NO_RAY_TRACING
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+#endif
 // (Binding 1 used to be the output image; the G-buffer in set 2 replaced it.)
 
 // Per-mesh info, indexed by the instance's custom index (= index in this table: level
@@ -444,6 +452,7 @@ bool alpha_test(int mesh, int prim, vec2 bary, mat4x3 object_to_world, vec3 dir,
     return alpha >= mat.params2.x;
 }
 
+#ifndef NO_RAY_TRACING
 // True if nothing blocks the segment from `origin` along unit `dir` for `t_max` meters.
 // `cone_width`: footprint for the alpha test's texture LOD (the shading point's).
 bool unoccluded(vec3 origin, vec3 dir, float t_max, float cone_width) {
@@ -466,6 +475,7 @@ bool unoccluded(vec3 origin, vec3 dir, float t_max, float cone_width) {
     }
     return rayQueryGetIntersectionTypeEXT(shadow, true) == gl_RayQueryCommittedIntersectionNoneEXT;
 }
+#endif  // !NO_RAY_TRACING
 
 // --- The BRDF (CPU copy and tests: pbr.rs) ---
 
@@ -630,6 +640,9 @@ void direct_light(vec3 hit, vec3 g, vec3 v, Surface s, float cone_width, ivec2 p
         // Everything this light adds here (only to decide how many shadow rays it is worth).
         vec3 contribution = incoming * (diffuse_weight * albedo + spec);
         float visibility = 1.0;
+        // Without ray tracing every light shines through walls for now; shadow maps will
+        // fill in `visibility` here (docs/learn/32, stage R2).
+#ifndef NO_RAY_TRACING
         if (light.params.z != 0.0) {
             // Soft shadows: aim shadow rays at points of the light's disk as seen from
             // here (perpendicular to to_light); the lit fraction is the visibility. One
@@ -668,6 +681,7 @@ void direct_light(vec3 hit, vec3 g, vec3 v, Surface s, float cone_width, ivec2 p
             }
             visibility = float(lit) / float(n);
         }
+#endif
         diffuse += incoming * diffuse_weight * visibility;
         specular += incoming * spec * visibility;
     }
@@ -840,10 +854,14 @@ bool raster_primary(ivec2 pixel, vec3 origin, vec3 dir, out int mesh, out int in
 // CPU copy and tests: pbr.rs `reflection_blend`.
 const float REFLECTION_FADE = 0.1;
 float reflection_blend(float roughness, float cutoff) {
+#ifdef NO_RAY_TRACING
+    return 0.0;  // nothing to trace with: the sky approximation everywhere
+#else
     if (cutoff <= 0.0) {
         return 0.0;  // reflections off
     }
     return clamp((cutoff - roughness) / REFLECTION_FADE, 0.0, 1.0);
+#endif
 }
 
 // Sample a GGX microfacet normal from the distribution of *visible* normals (VNDF; Heitz
@@ -876,6 +894,7 @@ vec3 sample_ggx_vndf(vec3 ve, float alpha, vec2 u) {
     return normalize(vec3(alpha * nh.x, alpha * nh.y, max(nh.z, 1e-6)));
 }
 
+#ifndef NO_RAY_TRACING
 // --- Secondary rays (reflections, GI probe rays): closest hit + a simplified material ---
 
 // What a secondary ray hit: enough to rebuild the surface (secondary_surface).
@@ -1026,6 +1045,7 @@ vec3 trace_reflection(vec3 origin, vec3 rdir, float cone_width, float cone_sprea
     vec3 ambient = indirect * (albedo * (1.0 - spec_weight) + spec_weight);
     return diffuse * albedo + specular + ambient + emissive;
 }
+#endif  // !NO_RAY_TRACING
 
 #ifndef SCENE_SHADING_NO_MAIN
 // A probe sphere (debug view) covers this pixel: write it like an emissive surface of its
@@ -1291,6 +1311,7 @@ void main() {
         vec3 reflection_incoming = vec3(0.0);
         vec3 reflection_weight = vec3(0.0);
         vec3 reflection_dir = vec3(0.0, 0.0, 1.0);
+#ifndef NO_RAY_TRACING
         if (blend > 0.0) {
             // Tangent frame around the shading normal; the view direction in it.
             vec3 rt, rb;
@@ -1329,6 +1350,7 @@ void main() {
             reflection_weight = spec_weight * occlusion * blend;
             reflection_dir = rdir;
         }
+#endif
         // Where does GI enter the denoiser? Into lit_base, the *unfiltered* part (with
         // the albedo already multiplied in). The probes are smooth in space (8 probes,
         // bilinear atlases) and in time (hysteresis): no per-pixel noise to remove. Fed

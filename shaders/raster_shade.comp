@@ -1,0 +1,8 @@
+// The shading pass on GPUs *without* hardware ray tracing (docs/learn/32): the same code as
+// hybrid_shade.comp (visibility from the raster pass, all of scene_shading.glsl), with every
+// ray compiled out. A run-time switch would not do: a SPIR-V module that merely declares the
+// ray query capability must not be loaded on a device without it.
+#version 460
+#define RASTER_PRIMARY 1
+#define NO_RAY_TRACING 1
+#include "scene_shading.glsl"

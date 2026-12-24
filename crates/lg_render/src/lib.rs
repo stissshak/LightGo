@@ -30,6 +30,9 @@
 //! the real-time image against ([`mod@reference`], `docs/learn/27-reference-path-tracer.md`),
 //! switched with [`Renderer::set_reference_settings`].
 //!
+//! GPUs without hardware ray tracing are supported by a raster-only path with fewer effects
+//! ([`Renderer::supports_ray_tracing`], `docs/learn/32-without-ray-tracing.md`).
+//!
 //! Feature `egui`: a painter for [egui](https://github.com/emilk/egui) GUIs
 //! ([`Renderer::set_egui`]), drawn last, on top of the frame and the overlay. The editor
 //! (`apps/editor`) uses it; see `docs/learn/11-editor.md`.
@@ -46,6 +49,7 @@ mod egui_pass;
 #[cfg(feature = "egui")]
 mod egui_textures;
 pub mod exposure;
+mod features;
 mod font;
 pub mod gi;
 mod gpu_timer;

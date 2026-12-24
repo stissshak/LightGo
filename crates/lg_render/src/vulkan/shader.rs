@@ -16,6 +16,10 @@ pub const RT_SCENE_COMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt_sc
 /// SPIR-V of `shaders/hybrid_shade.comp` (the raster path's shading pass).
 pub const HYBRID_SHADE_COMP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/hybrid_shade.comp.spv"));
+/// SPIR-V of `shaders/raster_shade.comp`: `hybrid_shade.comp` built without any ray query,
+/// for devices without ray tracing (docs/learn/32).
+pub const RASTER_SHADE_COMP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/raster_shade.comp.spv"));
 /// SPIR-V of `shaders/reference_pt.comp` (the reference path tracer, `reference/`).
 pub const REFERENCE_PT_COMP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/reference_pt.comp.spv"));
@@ -93,6 +97,7 @@ mod tests {
         for spirv in [
             RT_SCENE_COMP,
             HYBRID_SHADE_COMP,
+            RASTER_SHADE_COMP,
             GBUFFER_RASTER_VERT,
             GBUFFER_RASTER_FRAG,
             OVERLAY_VERT,
@@ -113,6 +118,101 @@ mod tests {
         ] {
             let words = ash::util::read_spv(&mut std::io::Cursor::new(spirv)).unwrap();
             assert_eq!(words[0], 0x0723_0203, "SPIR-V magic number");
+        }
+    }
+
+    /// Every trace of ray tracing a SPIR-V module declares: capabilities, extensions and
+    /// the acceleration structure type.
+    ///
+    /// SPIR-V is a list of 32-bit words: a 5-word header, then instructions whose first
+    /// word is `length in words << 16 | opcode`. Numbers from the SPIR-V specification.
+    fn ray_tracing_declarations(spirv: &[u8]) -> Vec<String> {
+        const OP_EXTENSION: u32 = 10;
+        const OP_CAPABILITY: u32 = 17;
+        const OP_TYPE_ACCELERATION_STRUCTURE: u32 = 5341;
+        const RAY_CAPABILITIES: [u32; 6] = [
+            4471, // RayQueryProvisionalKHR
+            4472, // RayQueryKHR
+            4478, // RayTraversalPrimitiveCullingKHR
+            4479, // RayTracingKHR
+            5340, // RayTracingNV
+            5353, // RayTracingProvisionalKHR
+        ];
+        let words = ash::util::read_spv(&mut std::io::Cursor::new(spirv)).unwrap();
+        let mut found = Vec::new();
+        let mut rest = &words[5..];
+        while let Some(&first) = rest.first() {
+            let (length, opcode) = ((first >> 16) as usize, first & 0xffff);
+            assert!(length > 0 && length <= rest.len(), "malformed SPIR-V");
+            let (instruction, after) = rest.split_at(length);
+            match opcode {
+                OP_CAPABILITY if RAY_CAPABILITIES.contains(&instruction[1]) => {
+                    found.push(format!("capability {}", instruction[1]));
+                }
+                OP_EXTENSION => {
+                    let bytes: Vec<u8> = instruction[1..]
+                        .iter()
+                        .flat_map(|w| w.to_le_bytes())
+                        .collect();
+                    let name = String::from_utf8_lossy(&bytes).replace('\0', "");
+                    if name.contains("ray") {
+                        found.push(name);
+                    }
+                }
+                OP_TYPE_ACCELERATION_STRUCTURE => found.push("acceleration structure".into()),
+                _ => {}
+            }
+            rest = after;
+        }
+        found
+    }
+
+    /// The shaders the renderer loads on a device without ray tracing (docs/learn/32) must
+    /// not mention it, not even in code that never runs: loading them would be invalid.
+    /// A new shader that runs without ray tracing belongs in this list.
+    #[test]
+    fn ray_free_shaders_declare_no_ray_tracing() {
+        let ray_free = [
+            ("raster_shade.comp", RASTER_SHADE_COMP),
+            ("gbuffer_raster.vert", GBUFFER_RASTER_VERT),
+            ("gbuffer_raster.frag", GBUFFER_RASTER_FRAG),
+            ("denoise_temporal.comp", DENOISE_TEMPORAL_COMP),
+            ("denoise_variance.comp", DENOISE_VARIANCE_COMP),
+            ("denoise_atrous.comp", DENOISE_ATROUS_COMP),
+            ("denoise_gradient.comp", DENOISE_GRADIENT_COMP),
+            ("denoise_reflect.comp", DENOISE_REFLECT_COMP),
+            ("denoise_composite.comp", DENOISE_COMPOSITE_COMP),
+            ("exposure_adapt.comp", EXPOSURE_ADAPT_COMP),
+            ("post_taa.comp", POST_TAA_COMP),
+            ("post_fxaa.comp", POST_FXAA_COMP),
+            ("post_smaa_edges.comp", POST_SMAA_EDGES_COMP),
+            ("post_smaa_weights.comp", POST_SMAA_WEIGHTS_COMP),
+            ("post_smaa_blend.comp", POST_SMAA_BLEND_COMP),
+            ("post_upscale.comp", POST_UPSCALE_COMP),
+            ("post_cas.comp", POST_CAS_COMP),
+            ("overlay.vert", OVERLAY_VERT),
+            ("overlay.frag", OVERLAY_FRAG),
+            #[cfg(feature = "egui")]
+            ("egui.vert", EGUI_VERT),
+            #[cfg(feature = "egui")]
+            ("egui.frag", EGUI_FRAG),
+        ];
+        for (name, spirv) in ray_free {
+            let found = ray_tracing_declarations(spirv);
+            assert!(found.is_empty(), "{name} declares {found:?}");
+        }
+        // The search itself works: the ray traced builds of the same source are found.
+        for (name, spirv) in [
+            ("rt_scene.comp", RT_SCENE_COMP),
+            ("hybrid_shade.comp", HYBRID_SHADE_COMP),
+            ("gi_trace.comp", GI_TRACE_COMP),
+            ("reference_pt.comp", REFERENCE_PT_COMP),
+        ] {
+            let found = ray_tracing_declarations(spirv);
+            assert!(
+                found.len() >= 3,
+                "{name} should declare ray queries: {found:?}"
+            );
         }
     }
 }
