@@ -32,6 +32,9 @@ const uint FLAG_RESET = 1u;
 // Temporal pass: the reflection resolve pass ran; the resolved specular (and the
 // smoothed hit distance in .a) is in filter_img[PONG], not lit_specular.
 const uint FLAG_RESOLVED = 4u;
+// Temporal pass: the reflection rays also saw lamp highlights on what they hit
+// (RenderSettings.reflected_highlights): rare, very bright samples.
+const uint FLAG_REFLECTED_HIGHLIGHTS = 128u;
 const uint PONG = 3u;
 // Temporal pass: an A-SVGF gradient image (one texel per 3x3 stratum) is in
 // filter_img[pc.src]; use it to cut the history where the lighting changed.

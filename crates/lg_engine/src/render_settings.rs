@@ -69,6 +69,12 @@ pub struct RenderSettings {
     /// docs/learn/19-rt-reflections.md, "Round 2".
     #[reflect(range(0.0, 0.95))]
     pub reflection_bias: f32,
+    /// Lamp highlights on surfaces seen *in* a reflection (a lamp's shine on another metal
+    /// pillar, mirrored in this one). Off (the default): much less noise, because such a
+    /// highlight is tiny and very bright and only few reflection rays find it; metal seen in
+    /// a reflection then shows only ambient and bounce light. Highlights seen directly stay.
+    /// See docs/learn/19-rt-reflections.md, "Highlights inside reflections".
+    pub reflected_highlights: bool,
     /// Dynamic diffuse global illumination (bounce light, docs/learn/20): Off = the flat
     /// hemisphere ambient of `Environment`; Ddgi = a grid of ray traced light probes (the
     /// level's `GiVolume`, or one fitted around the level). Set by the quality preset.
@@ -291,6 +297,7 @@ impl RenderSettings {
             reflection_cutoff: DEFAULT_REFLECTION_CUTOFF,
             reflection_reuse: DEFAULT_REFLECTION_REUSE,
             reflection_bias: DEFAULT_REFLECTION_BIAS,
+            reflected_highlights: false,
             gi: preset.gi(),
             gi_rays_per_probe: preset.gi_rays_per_probe(),
             gi_probes: false,
@@ -699,6 +706,24 @@ mod tests {
         );
         assert!(
             r.set_path(&mut world, "reflection_bias", Value::Float(1.0))
+                .is_err()
+        );
+        // Highlights inside reflections: off by default (also in JSON from before the
+        // field existed), a plain switch, and no preset changes it.
+        assert!(!RenderSettings::default().reflected_highlights);
+        let old: RenderSettings =
+            lg_reflect::from_json(r#"{"reflections": true, "reflection_bias": 0.5}"#).unwrap();
+        assert!(!old.reflected_highlights);
+        r.set_path(&mut world, "reflected_highlights", Value::Bool(true))
+            .unwrap();
+        let mut s = *world.resource::<RenderSettings>().unwrap();
+        assert!(s.reflected_highlights);
+        s.apply_preset(QualityPreset::Performance);
+        assert!(s.reflected_highlights);
+        let json = lg_reflect::to_json(&s);
+        assert_eq!(lg_reflect::from_json::<RenderSettings>(&json).unwrap(), s);
+        assert!(
+            r.set_path(&mut world, "reflected_highlights", Value::Int(2))
                 .is_err()
         );
         let built: RenderSettings = lg_reflect::from_json(r#"{"primary": "RayTraced"}"#).unwrap();

@@ -111,6 +111,10 @@ pub struct PostSettings {
     /// (`pbr::biased_vndf_u`; docs/learn/19, "Round 2"): 0 = the true GGX lobe, higher =
     /// less noise and a slightly sharper reflection.
     pub reflection_bias: f32,
+    /// Shade the lights' highlights on surfaces seen in a reflection (docs/learn/19,
+    /// "Highlights inside reflections"). Off = calmer glossy metals, but metal seen in a
+    /// reflection loses its shine.
+    pub reflected_highlights: bool,
 }
 
 /// The default [`PostSettings::reflection_cutoff`].
@@ -161,6 +165,7 @@ impl Default for PostSettings {
             reflections: false,
             reflection_cutoff: DEFAULT_REFLECTION_CUTOFF,
             reflection_bias: DEFAULT_REFLECTION_BIAS,
+            reflected_highlights: false,
         }
     }
 }
@@ -286,6 +291,7 @@ mod tests {
             reflections: true,
             reflection_cutoff: 3.0,
             reflection_bias: 2.0,
+            reflected_highlights: true,
         }
         .sanitized();
         assert_eq!(
@@ -298,6 +304,7 @@ mod tests {
                 reflections: true,
                 reflection_cutoff: 1.0,
                 reflection_bias: crate::pbr::MAX_REFLECTION_BIAS,
+                reflected_highlights: true,
             }
         );
         let nan = PostSettings {

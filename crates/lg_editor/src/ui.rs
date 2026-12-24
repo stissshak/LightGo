@@ -2718,6 +2718,14 @@ fn anti_aliasing_menu(ui: &mut egui::Ui, s: &mut RenderSettings) {
         "Pulls reflection rays toward the mirror direction: much less grain and boiling \
          on mid-rough metals, slightly sharper reflections. 0 = the exact lobe",
     );
+    ui.add_enabled(
+        s.reflections,
+        egui::Checkbox::new(&mut s.reflected_highlights, "Highlights inside reflections"),
+    )
+    .on_hover_text(
+        "Lamps also shine on the metal seen in a reflection. Closer to the reference, but \
+         noisy: such a highlight is tiny and very bright, so only few rays find it",
+    );
     ui.separator();
     ui.add(
         egui::Slider::new(&mut s.render_scale, 0.5..=1.0)

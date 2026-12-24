@@ -48,8 +48,8 @@ use crate::denoise::history::{
 };
 use crate::denoise::pass::{
     DEPTH_NORMAL_FORMAT, DenoiseImages, DenoisePush, Denoiser, FLAG_AUTO_EXPOSURE, FLAG_GRADIENT,
-    FLAG_METER, FLAG_METER_CENTER, FLAG_RESET, FLAG_RESOLVED, MOTION_FORMAT, PING, PONG, Pass,
-    record_compute_barrier,
+    FLAG_METER, FLAG_METER_CENTER, FLAG_REFLECTED_HIGHLIGHTS, FLAG_RESET, FLAG_RESOLVED,
+    MOTION_FORMAT, PING, PONG, Pass, record_compute_barrier,
 };
 use crate::denoise::{DenoiseSettings, MAX_HISTORY, MOMENTS_ALPHA, math as dmath};
 use crate::dynamic::{
@@ -1265,6 +1265,7 @@ impl Renderer {
         push.lod_bias = pmath::texture_lod_bias(temporal, traced.height, output.height);
         push.reflection_cutoff = post_settings.reflection_cutoff();
         push.reflection_bias = post_settings.reflection_bias;
+        push.reflected_highlights = u32::from(post_settings.reflected_highlights);
         let raster_primary = post_settings.primary == PrimaryVisibility::Raster && !reference;
         // Reference mode: restart or continue the accumulation, or stop at the cap.
         let reference_frame = scene_digest.map(|scene| {
@@ -1456,6 +1457,11 @@ impl Renderer {
                 // gradient pass wrote, and the temporal pass uses it.
                 flags: if reset.is_some() { FLAG_RESET } else { 0 }
                     | if gradients { FLAG_GRADIENT } else { 0 }
+                    | if post_settings.reflected_highlights {
+                        FLAG_REFLECTED_HIGHLIGHTS
+                    } else {
+                        0
+                    }
                     | exposure_flags,
                 temporal_alpha: settings.temporal_alpha,
                 moments_alpha: MOMENTS_ALPHA.max(settings.temporal_alpha),
@@ -1973,6 +1979,7 @@ fn frame_push_constants(
         reflection_cutoff: 0.0,
         instances_address: 0,
         reflection_bias: 0.0,
+        reflected_highlights: 0,
     }
 }
 

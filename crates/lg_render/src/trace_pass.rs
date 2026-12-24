@@ -66,7 +66,9 @@ const GROUP_SIZE: u32 = 8;
 /// | 236    | reflection_cutoff (ray traced reflections below this roughness; 0 = off) |
 /// | 240    | instances_address (uvec2: raster path's TLAS instance array) |
 /// | 248    | reflection_bias (GGX sample bias toward the mirror direction, docs/learn/19) |
-/// | 252    | (padding: the block is 256 bytes, the most every RT-capable GPU offers) |
+/// | 252    | reflected_highlights (1: lights' highlights on surfaces seen in a reflection) |
+///
+/// The block is full: 256 bytes is the most every RT-capable GPU offers.
 ///
 /// Lighting (sun, lights, sky, exposure) used to live here too; it moved into the
 /// lighting buffer (binding 5, see `lights.rs`), which has room for hundreds of lights.
@@ -114,14 +116,18 @@ pub struct TracePushConstants {
     /// (Stachowiak 2015's "BRDF bias"). Trades a slightly sharper reflection for much less
     /// noise.
     pub reflection_bias: f32,
+    /// 1: reflection rays of the image also shade the lights' highlights on what they hit;
+    /// 0: diffuse and ambient light only, which is much less noisy (docs/learn/19,
+    /// "Highlights inside reflections"). GI probe rays never shade them.
+    pub reflected_highlights: u32,
 }
 
 impl TracePushConstants {
     /// Size in bytes: three 4x4 float matrices, a uvec2, two floats, a uint, a float and
     /// a vec2 (8-byte aligned: it lands at 216 right after `lod_bias`), a vec2, a uint,
     /// a float (the reflection cutoff, in what was the padding before the 8-byte aligned
-    /// uvec2), a uvec2 (the address, at 240), the reflection bias and 4 bytes of padding:
-    /// 256 in all, the most every ray tracing GPU offers.
+    /// uvec2), a uvec2 (the address, at 240), the reflection bias and a uint (reflected
+    /// highlights): 256 in all, the most every ray tracing GPU offers.
     pub(crate) const SIZE: u32 = 3 * 64 + 2 * 4 + 2 * 4 + 4 + 4 + 2 * 4 + 2 * 4 + 4 + 4 + 8 + 4 + 4;
 
     /// Serialize in the shader's layout. Built field by field rather than by casting the
@@ -146,7 +152,7 @@ impl TracePushConstants {
             .chain((self.instances_address as u32).to_ne_bytes())
             .chain(((self.instances_address >> 32) as u32).to_ne_bytes())
             .chain(self.reflection_bias.to_ne_bytes())
-            .chain(0u32.to_ne_bytes())
+            .chain(self.reflected_highlights.to_ne_bytes())
             .collect()
     }
 }
@@ -666,6 +672,7 @@ mod tests {
             reflection_cutoff: 0.6,
             instances_address: 0x1234_5678_9abc_def0,
             reflection_bias: 0.375,
+            reflected_highlights: 1,
         };
         let bytes = push.to_bytes();
         assert_eq!(bytes.len(), TracePushConstants::SIZE as usize);
@@ -688,5 +695,6 @@ mod tests {
         // instances_address: uvec2 at 240 (8-byte aligned), low half first.
         assert_eq!((u32_at(240), u32_at(244)), (0x9abc_def0, 0x1234_5678));
         assert_eq!(float_at(248), 0.375); // reflection_bias
+        assert_eq!(u32_at(252), 1); // reflected_highlights
     }
 }

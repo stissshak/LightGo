@@ -374,7 +374,7 @@ pub fn history_blur_radius(blur_px: f32) -> f32 {
 pub const FIREFLY_SIGMA: f32 = 2.0;
 
 /// Outlier limit (`denoise_temporal.comp`): what to multiply this frame's specular with so
-/// that its luminance is at most `mean + FIREFLY_SIGMA * sigma` of the 5x5 pixels around it.
+/// that its luminance is at most `mean + FIREFLY_SIGMA * sigma` of the pixels around it.
 #[must_use]
 pub fn firefly_scale(luminance: f32, mean: f32, sigma: f32) -> f32 {
     ((mean + FIREFLY_SIGMA * sigma) / luminance.max(1e-6)).min(1.0)
@@ -402,9 +402,9 @@ pub fn change_alpha(alpha: f32, history: f32, mean: f32, sigma: f32, count: f32)
     alpha.max(alpha + (CHANGE_ALPHA - alpha) * changed)
 }
 
-/// How many standard deviations of the neighborhood (5x5 pixels for a blurry traced
-/// reflection, else 3x3) the specular history may lie from the neighborhood mean before it is
-/// clamped (glossy -> rough).
+/// How many standard deviations of the neighborhood (3x3 pixels, 5x5 for a blurry
+/// reflection with lamp highlights in it) the specular history may lie from the neighborhood
+/// mean before it is clamped (glossy -> rough).
 #[must_use]
 pub fn specular_clamp_sigma(roughness: f32) -> f32 {
     1.0 + 2.0 * smoothstep(0.15, 0.5, roughness)

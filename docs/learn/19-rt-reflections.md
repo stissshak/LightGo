@@ -18,6 +18,9 @@ that cutoff). Tools: `set_resource "RenderSettings" {"reflections": true}`. Debu
 Neighbor ray reuse: `RenderSettings.reflection_reuse` (0-16 neighbor rays per pixel,
 default 4, 0 = off), editor slider "Reflection ray reuse", client
 `LIGHTGO_REFLECTION_REUSE=n`, tools `set_resource "RenderSettings" {"reflection_reuse": 8}`.
+Lamp highlights on the things seen in a reflection: `RenderSettings.reflected_highlights`
+(default **off**), editor checkbox "Highlights inside reflections", client
+`LIGHTGO_REFLECTED_HIGHLIGHTS=on|off`; why: "Highlights inside reflections" in section 6.
 
 Read `13` (GGX, split sum), `14` (the denoiser's specular path) and `18` (the shared
 shading code) first.
@@ -137,7 +140,8 @@ the denoiser, so it gets a cheaper treatment than a primary hit (`trace_reflecti
   was 0.3 until "Flickering highlights", section 6).
 - **Direct light:** the same `direct_light` as primary hits, with **one shadow ray per
   light** (`g_reflection_hit`). Unshadowed reflected light would make the inside of the
-  corridor glow in the floor's reflection.
+  corridor glow in the floor's reflection. By default only its *diffuse* part is used: see
+  "Highlights inside reflections" in section 6.
 - **Ambient:** the hemisphere ambient for both lobes, *without* the sky term: a metal seen
   in a reflection would otherwise bring the sky back indoors.
 - **No second bounce:** a mirror seen in a mirror shows that approximation.
@@ -150,7 +154,7 @@ the denoiser, so it gets a cheaper treatment than a primary hit (`trace_reflecti
 ## 6. Denoising the reflection
 
 (In the order it was built. The newest rules, which change some numbers of the older parts,
-are in the last one, "Flickering highlights".)
+are in the last two, "Flickering highlights" and "Highlights inside reflections".)
 
 The base (the first version): the reflection rides in the existing
 **specular history** (`14`, "Why specular is only filtered over time"): temporal
@@ -717,6 +721,72 @@ The direct highlights (the blue one) are still wider than the reference: they us
 `alpha + size / 2` rule, which this fix changes only for reflected hits. And the sun's soft
 shadow edge on the pillar flickers by itself, also with reflections off.
 
+### Highlights inside reflections (off by default)
+
+**What it is.** Look at a metal pillar. The blue shine on it is a *highlight*: light goes
+lamp -> pillar -> eye. Now a lamp shines on *another* pillar, and you see that shine mirrored
+in the first one: lamp -> other pillar -> our pillar -> eye. That is a highlight inside a
+reflection. We trace only one reflection ray, but where it lands, `direct_light` computes the
+lamps' light, and its `specular` part is this second reflection.
+
+**Why it is noisy.** A highlight on metal is tiny and very bright. Each pixel sends one ray per
+frame somewhere into its lobe, so most rays miss the highlight ("dark") and a few hit it ("very
+bright"). The average is right, but it needs many rays to settle. The *diffuse* light at the
+hit has no such problem: a lit wall sends about the same light to every ray. The filters of
+"Flickering highlights" made this 3-4 times calmer, but the owner still saw it move.
+
+**Why it is off.** Without that term there is nothing left to find by luck. In `trace_reflection`
+the specular light at the hit is dropped (`TracePushConstants.reflected_highlights`, offset
+252). A pure metal has no diffuse light, so for it the lamps and their shadow rays are skipped
+completely. Treating the hit as fully rough instead was tried and is worse: more flicker, and
+too bright.
+
+**What is lost.** Metal seen *in a reflection* no longer shines: it shows only the ambient and
+bounce light around it, so it looks darker and flatter than the metal itself. In `lights_demo`
+the green glow on the pillar is gone. The sun's shine on a reflected metal is gone too. Not
+affected: highlights you see directly, lit walls and floors in the reflection, glowing
+(emissive) things, GI (its rays never had this term) and the reference path tracer.
+
+lights_demo, Balanced with DDGI, 1280x720, still camera. Flicker = standard deviation over 21
+captures 40 frames apart, in 8-bit levels; brightness against the reference path tracer:
+
+| place | flicker on -> off | brightness on -> off |
+|---|---|---|
+| the green glow | 0.35 -> **0.14** | +1% -> -2% |
+| sun/shadow edge in the reflection | 0.84 -> **0.53** | -10% -> -19% |
+| the whole reflecting face | 0.27 -> **0.20** | -6% -> -9% |
+| glossy floor | 0.17 -> **0.11** | -7% -> -8% |
+| whole image | 0.125 -> **0.113** | -2.1% -> -2.4% |
+
+(The edge loses most because the lower part of the glow lies on it.)
+
+**Can the filters be cheaper now?** They were made for this highlight, so each one was switched
+off alone, with highlights off. "Face" and "edge" = flicker as above; "strafe" and "walk" =
+error (RMSE) of the reflecting pixels at 4 m/s against the same poses held still; "lamp" =
+frames until 90% of a switched-off lamp's light is gone from the reflection; "ms" = GPU time
+saved at 1920x1080 (empty = not measured):
+
+| switched off | face | edge | strafe | walk | lamp | ms |
+|---|---|---|---|---|---|---|
+| nothing | 0.19 | 0.55 | 5.12 | 4.27 | 13 | |
+| **5x5 box (3x3 instead)** | 0.20 | 0.53 | 5.12 | 4.42 | 13 | **0.15** |
+| history blur | **0.35** | **0.86** | | | | 0.2-0.3 |
+| outlier limit | 0.19 | 0.56 | | | | 0 |
+| 27-frame history (10 instead) | 0.21 | 0.58 | | | | |
+| "light changed" test | 0.15 | 0.35 | **6.46** | 4.50 | **33** | 0.1 |
+
+- **Only the 5x5 box goes** (`FLAG_REFLECTED_HIGHLIGHTS` in `denoise_temporal.comp`). It was
+  there because nine pixels often held no lucky ray; without highlights no light is that rare.
+  The noise grows by a few percent (`pbr_demo`'s noisiest 1% of pixels: 1.11 -> 1.26), which is
+  far below one level and cannot be seen.
+- The history blur still does most of the work.
+- The "light changed" test is a trade. It is what makes the shadow edge shimmer (0.55 with it,
+  0.35 without): there half of the rays see sun and half see shade, so it often suspects a
+  change that is not one. But without it the reflection drags behind the camera and behind
+  lamps, so it stays.
+- The outlier limit costs nothing measurable, and the longer history is only another number
+  in the same formula, so there is nothing to win.
+
 ## 7. Cost
 
 Measured on the RTX 4060 Laptop, 1920x1080 at native render scale (TAA), spawn view,
@@ -826,6 +896,27 @@ runs of the same build; single passes by up to 0.1).
   alarm), the history counts as short, and the composite then takes 24 instead of 12 taps.
   Without part 5 its extra cost disappears in lights_demo and halves in pbr_demo.
 
+### Cost without highlights inside reflections
+
+Same GPU, Balanced with DDGI, still camera, GPU ms, interleaved runs (5 per build in
+lights_demo, 3 in pbr_demo), median:
+
+| Scene, size | highlights | shade | temporal | composite | whole frame |
+|---|---|---|---|---|---|
+| lights_demo, 1280x720 | on | 1.80 | 0.51 | 0.44 | 4.66 |
+| | off (default) | 1.73 | **0.42** | 0.43 | **4.50** |
+| lights_demo, 1920x1080 | on | 4.20* | 1.15 | 0.96 | 10.32* |
+| | off (default) | 4.00* | **1.00** | 0.96 | **9.89*** |
+| pbr_demo, 1280x720 | on | 1.08 | 0.51 | 0.47 | 3.81 |
+| | off (default) | 1.07 | **0.43** | 0.49 | **3.77** |
+| pbr_demo, 1920x1080 | on | 2.55 | 1.16 | 1.08 | 8.89 |
+| | off (default) | 2.53 | **1.02** | 1.11 | **8.54** |
+
+\* The fastest run: the GPU's clock jumped between two speeds here (shade 4.0-4.2 or 4.6-4.7 ms
+for the same work), so the medians say nothing. The temporal pass is the reliable number: 0.08
+ms less at 720p, 0.15 ms less at 1080p. The shading pass wins only where much metal is seen in
+reflections (skipped lamps). Most of the 0.8 ms of "calm highlights" stays.
+
 ## Status
 
 Reflections are **on by default for the Balanced preset** (`QualityPreset::reflections`)
@@ -838,8 +929,8 @@ Since M7e the pillars also stay clean while the camera moves (neighbor ray reuse
 history and filter sized by the reflection's blur width; "Noise while moving"), and since
 M7f they no longer boil (spatiotemporal blue noise, sample bias, history fix; "Round 2").
 
-Since December 2026 reflected *highlights* (a lamp's shine on another metal) are calm too:
-"Flickering highlights".
+Since December 2026 reflected *highlights* (a lamp's shine on another metal) are calmer
+("Flickering highlights"), and off by default ("Highlights inside reflections").
 
 What is still left: half-resolution tracing, filtering in a view-facing plane (ReBLUR),
 moving reflectors/reflected objects (virtual motion assumes a static
