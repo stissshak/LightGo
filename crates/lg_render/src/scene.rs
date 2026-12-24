@@ -157,7 +157,8 @@ impl MaterialTable {
 /// One uploaded mesh. All of it must stay alive while the mesh may be drawn: the BLAS for
 /// ray traversal, the buffers because the shader reads vertex data from them.
 pub struct GpuMesh {
-    pub blas: AccelerationStructure,
+    /// `None` without ray tracing (docs/learn/32): the raster path only reads the buffers.
+    pub blas: Option<AccelerationStructure>,
     positions: Buffer,
     attributes: Buffer,
     indices: Buffer,
@@ -168,20 +169,29 @@ pub struct GpuMesh {
 }
 
 impl GpuMesh {
-    /// Upload one mesh's vertices and indices and build its BLAS. `opaque: false` for
-    /// alpha-tested materials (see `accel::TriangleMesh::opaque`). Blocks until the GPU is
-    /// done (load time only).
+    /// Upload one mesh's vertices and indices and build its BLAS (with ray tracing).
+    /// `opaque: false` for alpha-tested materials (see `accel::TriangleMesh::opaque`).
+    /// Blocks until the GPU is done (load time only).
     pub fn upload(
         device: &Device,
         allocator: &GpuAllocator,
         mesh: &MeshAsset,
         opaque: bool,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            mesh.indices.len().is_multiple_of(3) && !mesh.positions.is_empty(),
+            "mesh '{}': need a non-empty vertex list and whole triangles",
+            mesh.name
+        );
         // Positions and indices are BLAS build inputs (device address + AS read) *and*
         // read by the shader through buffer references (device address is all that
         // needs). Attributes are only read by the shader.
-        let geometry_usage = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
-            | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        let ray_tracing = device.ray_tracing.is_some();
+        let mut geometry_usage = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        if ray_tracing {
+            geometry_usage |=
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        }
         let positions: Vec<GpuPosition> = mesh.positions.iter().map(|p| p.to_array()).collect();
         let attributes = gpu_attributes(mesh);
         let position_buffer = Buffer::new_with_data(
@@ -205,19 +215,23 @@ impl GpuMesh {
             &mesh.indices,
             geometry_usage,
         )?;
-        let blas = accel::build_blas(
-            device,
-            allocator,
-            &format!("{} BLAS", mesh.name),
-            &TriangleMesh {
-                vertices: &position_buffer,
-                vertex_count: u32::try_from(positions.len())?,
-                vertex_stride: size_of::<GpuPosition>() as u64,
-                indices: &index_buffer,
-                index_count: u32::try_from(mesh.indices.len())?,
-                opaque,
-            },
-        )?;
+        let blas = if ray_tracing {
+            Some(accel::build_blas(
+                device,
+                allocator,
+                &format!("{} BLAS", mesh.name),
+                &TriangleMesh {
+                    vertices: &position_buffer,
+                    vertex_count: u32::try_from(positions.len())?,
+                    vertex_stride: size_of::<GpuPosition>() as u64,
+                    indices: &index_buffer,
+                    index_count: u32::try_from(mesh.indices.len())?,
+                    opaque,
+                },
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             blas,
             positions: position_buffer,
@@ -307,7 +321,7 @@ impl GpuScene {
                 // Custom index = mesh index: the shader's key into `mesh_infos`. Scene
                 // meshes come first in the table, so their table index is their own index.
                 Ok(accel::instance(
-                    &mesh.blas,
+                    mesh.blas.as_ref(),
                     node.transform,
                     u32::try_from(node.mesh)?,
                 ))

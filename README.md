@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/stissshak/LightGo/actions/workflows/ci.yml/badge.svg)](https://github.com/stissshak/LightGo/actions/workflows/ci.yml)
 
-An engine with good network code and RT: a 3D engine for online shooters, written in Rust on Vulkan with hardware ray tracing.
+An engine with good network code and RT: a 3D engine for online shooters, written in Rust on Vulkan, with hardware ray tracing on GPUs that have it.
 
 Status: early development (milestone 5: online play on a dedicated server, with client-side
 prediction; ray traced glTF test level; lights as editable entities with ray traced soft
@@ -177,8 +177,10 @@ engine's (default meshes and sounds). The arena in this repository is built the 
 
 Requirements: Rust 1.93 (pinned in `rust-toolchain.toml`, which rustup installs
 automatically; the core crates' minimum is 1.87, the editor's egui needs 1.92+), a Vulkan
-1.3 GPU with ray tracing (RTX 20+, RX 6000+, Arc), the Vulkan validation layers and `glslc`
-(shaderc) to build the shaders. On Linux the sound library also needs the ALSA headers
+1.3 GPU, the Vulkan validation layers and `glslc` (shaderc) to build the shaders. Hardware ray
+tracing (RTX 20+, RX 6000+, Arc) is recommended but not required: without it the engine draws a
+simpler picture with no shadows yet, no reflections of the scene and no global illumination
+(`docs/learn/32-without-ray-tracing.md`; try it with `LIGHTGO_RT=off`). On Linux the sound library also needs the ALSA headers
 (`libasound2-dev` + `pkg-config` on Debian/Ubuntu, `alsa-lib` on Arch/Manjaro).
 
 CI (`.github/workflows/ci.yml`) runs the merge gate on Linux and Windows for every pull

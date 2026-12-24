@@ -20,6 +20,12 @@
 //! The DDGI passes (`gi/`, docs/learn/20) share this pipeline layout and these sets: the
 //! probe trace shades its hits with the very same scene code, and set 0's bindings 6-12
 //! hold the probe volume (`gi_common.glsl`), which the shading reads.
+//!
+//! **Without ray tracing** (docs/learn/32) binding 0 does not exist, and of all the pipelines
+//! only one is created: `raster_shade.comp`, the ray-free build of the raster path's shading.
+//! The GI bindings stay (their descriptors are ordinary images and buffers): the shading
+//! still asks the probes, and with GI off the answer is "no light from here, use the
+//! ambient fallback".
 
 use anyhow::{Context, Result};
 use ash::vk;
@@ -164,8 +170,8 @@ pub struct TraceResources {
 /// What only one frame's descriptor set points at.
 #[derive(Clone, Copy)]
 pub struct FrameBindings {
-    /// This frame's TLAS (binding 0).
-    pub tlas: vk::AccelerationStructureKHR,
+    /// This frame's TLAS (binding 0; `None` without ray tracing, like the binding).
+    pub tlas: Option<vk::AccelerationStructureKHR>,
     /// This frame's per-instance data, indexed by instance id (binding 4).
     pub instance_data: vk::Buffer,
     /// This frame's lights and environment (binding 5, see `lights.rs`).
@@ -191,10 +197,12 @@ pub struct TracePass {
     device: ash::Device,
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
+    /// `rt_scene.comp` (null without ray tracing).
     pipeline: vk::Pipeline,
-    /// The same shading with raster primary visibility (`hybrid_shade.comp`); same layout.
+    /// The same shading with raster primary visibility (`hybrid_shade.comp`, or without ray
+    /// tracing `raster_shade.comp`); same layout.
     hybrid_pipeline: vk::Pipeline,
-    /// The DDGI passes, same layout (index = `GiPass as usize`).
+    /// The DDGI passes, same layout (index = `GiPass as usize`; null without ray tracing).
     gi_pipelines: [vk::Pipeline; 4],
     pool: vk::DescriptorPool,
     /// One per frame in flight (freed with the pool).
@@ -211,8 +219,8 @@ impl TracePass {
         texture_layout: vk::DescriptorSetLayout,
         gbuffer_layout: vk::DescriptorSetLayout,
     ) -> Result<Self> {
-        // Vulkan only guarantees 128 bytes of push constants; our block is 256. Every GPU
-        // with hardware ray tracing offers at least 256, but check instead of assuming.
+        // Vulkan only guarantees 128 bytes of push constants; our block is 256. The GPU
+        // selection already asked for them (`device.rs`), but check instead of assuming.
         anyhow::ensure!(
             device.limits.max_push_constants_size >= TracePushConstants::SIZE,
             "GPU offers only {} bytes of push constants, need {}",
@@ -239,12 +247,8 @@ impl TracePass {
             sets: Vec::new(),
         };
 
-        let bindings = [
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        let ray_tracing = device.ray_tracing.is_some();
+        let mut bindings = vec![
             // Binding 1 was the output image: the shader now writes the G-buffer (set 2,
             // storage images: read/written with imageLoad/imageStore at integer pixel
             // coordinates, unlike sampled textures, which are filtered).
@@ -289,6 +293,11 @@ impl TracePass {
             // image or sampler.
             binding(13, vk::DescriptorType::STORAGE_BUFFER),
         ];
+        if ray_tracing {
+            // Binding 0: the TLAS. The descriptor type belongs to the ray tracing
+            // extension, so a layout may only name it where that is enabled.
+            bindings.push(binding(0, vk::DescriptorType::ACCELERATION_STRUCTURE_KHR));
+        }
         // SAFETY: valid device and create info. Every handle created below is stored in
         // `this` immediately, so `Drop` cleans up if a later step fails (null handles are
         // ignored by vkDestroy*).
@@ -313,18 +322,22 @@ impl TracePass {
             )?;
         }
 
-        this.pipeline = create_compute(
-            d,
-            this.pipeline_layout,
-            shader::RT_SCENE_COMP,
-            "rt_scene.comp",
-        )?;
-        this.hybrid_pipeline = create_compute(
-            d,
-            this.pipeline_layout,
-            shader::HYBRID_SHADE_COMP,
-            "hybrid_shade.comp",
-        )?;
+        // A shader that *declares* ray queries may not even be loaded on a device without
+        // them, whether or not it would run them: hence a build of its own for that case.
+        let (hybrid, hybrid_name) = if ray_tracing {
+            (shader::HYBRID_SHADE_COMP, "hybrid_shade.comp")
+        } else {
+            (shader::RASTER_SHADE_COMP, "raster_shade.comp")
+        };
+        this.hybrid_pipeline = create_compute(d, this.pipeline_layout, hybrid, hybrid_name)?;
+        if ray_tracing {
+            this.pipeline = create_compute(
+                d,
+                this.pipeline_layout,
+                shader::RT_SCENE_COMP,
+                "rt_scene.comp",
+            )?;
+        }
         let gi_shaders = [
             (shader::GI_TRACE_COMP, "gi_trace.comp"),
             (
@@ -334,15 +347,15 @@ impl TracePass {
             (shader::GI_UPDATE_DISTANCE_COMP, "gi_update_distance.comp"),
             (shader::GI_PROBE_STATE_COMP, "gi_probe_state.comp"),
         ];
-        for (i, (spirv, name)) in gi_shaders.into_iter().enumerate() {
+        // Every GI method starts from rays: none of its passes without ray tracing (also
+        // those that trace nothing themselves: their inputs would never be written).
+        let gi_count = if ray_tracing { gi_shaders.len() } else { 0 };
+        for (i, (spirv, name)) in gi_shaders.into_iter().enumerate().take(gi_count) {
             this.gi_pipelines[i] = create_compute(d, this.pipeline_layout, spirv, name)?;
         }
 
         let count = u32::try_from(frames_in_flight)?;
-        let pool_sizes = [
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                .descriptor_count(count),
+        let mut pool_sizes = vec![
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(6 * count),
@@ -356,6 +369,13 @@ impl TracePass {
                 .ty(vk::DescriptorType::STORAGE_IMAGE)
                 .descriptor_count(2 * count),
         ];
+        if ray_tracing {
+            pool_sizes.push(
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    .descriptor_count(count),
+            );
+        }
         let layouts = vec![this.set_layout; frames_in_flight];
         // SAFETY: valid device and create infos; the pool is sized for exactly these sets.
         unsafe {
@@ -408,11 +428,6 @@ impl TracePass {
                 .descriptor_type(ty)
                 .image_info(info)
         };
-        let tlases = [bindings.tlas];
-        // AS descriptors are not an image or buffer, so their info goes in an extension
-        // struct chained onto the write (and the count must be set explicitly).
-        let mut as_info = vk::WriteDescriptorSetAccelerationStructureKHR::default()
-            .acceleration_structures(&tlases);
         let storage = |binding, info| {
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -420,13 +435,7 @@ impl TracePass {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(info)
         };
-        let writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                .descriptor_count(1)
-                .push_next(&mut as_info),
+        let mut writes = vec![
             storage(2, &mesh_info),
             storage(4, &instance_info),
             storage(5, &lights_info),
@@ -443,16 +452,32 @@ impl TracePass {
             image_write(12, vk::DescriptorType::STORAGE_IMAGE, &distance),
             storage(13, &blue_noise_info),
         ];
-        // SAFETY: the set is not in use by the GPU (see doc comment); the TLAS and
-        // buffers are valid and outlive every use of the set (the renderer rewrites the
-        // set whenever it replaces one of them).
+        // AS descriptors are not an image or buffer, so their info goes in an extension
+        // struct chained onto the write (and the count must be set explicitly).
+        let tlases = bindings.tlas.as_slice();
+        let mut as_info = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+            .acceleration_structures(tlases);
+        if bindings.tlas.is_some() {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    .descriptor_count(1)
+                    .push_next(&mut as_info),
+            );
+        }
+        // SAFETY: the set is not in use by the GPU (see doc comment); the TLAS (written
+        // only with ray tracing, when the layout has binding 0) and buffers are valid and
+        // outlive every use of the set (the renderer rewrites the set whenever it replaces
+        // one of them).
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
     }
 
     /// Record the dispatch: one invocation per pixel of `extent`, using frame `frame`'s set.
     /// The G-buffer images (`gbuffer` set) are always in the GENERAL layout.
     /// `raster_primary`: run `hybrid_shade.comp` (visibility from the raster pass, see
-    /// `raster_pass.rs`) instead of `rt_scene.comp`.
+    /// `raster_pass.rs`) instead of `rt_scene.comp`. Always true without ray tracing.
     #[allow(clippy::too_many_arguments)] // all distinct per-dispatch inputs
     pub fn record(
         &self,
@@ -470,8 +495,14 @@ impl TracePass {
         } else {
             self.pipeline
         };
-        // SAFETY: `cmd` is recording; pipeline, layout and set are valid and compatible;
-        // the push constant bytes match the declared range.
+        debug_assert_ne!(
+            pipeline,
+            vk::Pipeline::null(),
+            "a ray pass without ray tracing"
+        );
+        // SAFETY: `cmd` is recording; pipeline (it exists: the renderer never asks for a
+        // ray traced one without ray tracing, see `Features`), layout and set are valid and
+        // compatible; the push constant bytes match the declared range.
         unsafe {
             self.device
                 .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
@@ -536,7 +567,13 @@ impl TracePass {
             GiPass::ProbeState => (probes.div_ceil(64), 1),
         };
         let bytes = push.to_bytes();
-        // SAFETY: `cmd` is recording; pipeline, layout and sets are valid and compatible;
+        debug_assert_ne!(
+            self.gi_pipelines[pass as usize],
+            vk::Pipeline::null(),
+            "a GI pass without ray tracing"
+        );
+        // SAFETY: `cmd` is recording; pipeline (GI is off without ray tracing, see
+        // `Features`), layout and sets are valid and compatible;
         // the push constant bytes match the declared range.
         unsafe {
             self.device.cmd_bind_pipeline(

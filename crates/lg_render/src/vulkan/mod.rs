@@ -11,6 +11,7 @@ pub mod device;
 pub mod frame;
 pub mod instance;
 pub mod memory;
+mod select;
 pub mod shader;
 pub mod surface;
 pub mod swapchain;

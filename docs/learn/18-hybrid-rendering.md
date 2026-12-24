@@ -23,6 +23,7 @@ Code map:
 | `shaders/scene_shading.glsl` | the whole scene shader, shared by both paths (`#ifdef RASTER_PRIMARY` picks the visibility source) |
 | `shaders/rt_scene.comp` | `#version` + include: the ray traced primary path |
 | `shaders/hybrid_shade.comp` | `#define RASTER_PRIMARY` + include: the raster path's shading pass |
+| `shaders/raster_shade.comp` | the same without any ray, for GPUs without ray tracing (`32-without-ray-tracing.md`) |
 | `shaders/gbuffer_raster.vert/.frag` (+ `_common.glsl`) | the raster visibility pass |
 | `crates/lg_render/src/raster_pass.rs` | pipeline (dynamic rendering), draws, barriers; reversed-Z and position reconstruction math with tests |
 | `crates/lg_render/src/denoise/pass.rs` | the visibility + depth images (binding 11 of the G-buffer set) |

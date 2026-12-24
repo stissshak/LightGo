@@ -50,21 +50,22 @@ before choosing a GPU, because not every GPU can present to every window.
 
 ### Physical device (`device.rs`, `pick_physical_device`)
 A GPU as Vulkan sees it. We can only *query* it: name, type (discrete/integrated), Vulkan
-version, extensions, features, queue families. We reject GPUs without the ray tracing
-extensions and features (the Intel iGPU is rejected here), then score the rest with a big
-bonus for discrete GPUs. Every candidate and the reason is logged:
+version, extensions, features, queue families. We reject GPUs that lack something the renderer
+cannot do without, then prefer discrete GPUs, then GPUs with ray tracing (optional, see
+`32-without-ray-tracing.md`). The choice itself is a pure function in `select.rs`. Every
+candidate and the reason is logged:
 
 ```
-GPU candidate 'Intel(R) Graphics (ADL GT2)' (INTEGRATED_GPU, Vulkan 1.4): REJECTED, missing extension(s): VK_KHR_acceleration_structure, ...
-GPU candidate 'NVIDIA GeForce RTX 4060 Laptop GPU' (DISCRETE_GPU, Vulkan 1.4): ACCEPTED, score 10001
-Selected GPU: NVIDIA GeForce RTX 4060 Laptop GPU
+GPU candidate 'Intel(R) Graphics (ADL GT2)' (INTEGRATED_GPU, Vulkan 1.4): usable, no ray tracing (missing extension(s): VK_KHR_acceleration_structure, ...)
+GPU candidate 'NVIDIA GeForce RTX 4060 Laptop GPU' (DISCRETE_GPU, Vulkan 1.4): usable, has ray tracing
+Selected GPU: NVIDIA GeForce RTX 4060 Laptop GPU (ray tracing on)
 ```
 
 ### Logical device and queues (`device.rs`, `Device::new`)
 The **logical device** (`VkDevice`) is our opened session with the chosen GPU. Features
 are *opt-in*: even if the GPU supports ray tracing, it is off unless we enable it here.
-We enable dynamic rendering, synchronization2, buffer device address, acceleration
-structures, ray query and ray tracing pipelines.
+We enable dynamic rendering, synchronization2 and buffer device address, and, where the GPU has
+them, acceleration structures, ray query and ray tracing pipelines.
 
 A **queue** is where we submit work. Queues belong to **families** with different
 abilities (graphics, compute, transfer, present). We need one that can do graphics and one

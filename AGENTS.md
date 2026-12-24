@@ -1,7 +1,8 @@
 # AGENTS.md: working on LightGo as a coding agent
 
 LightGo is a 3D engine for online shooters: Rust (edition 2024, MSRV 1.87) + Vulkan (`ash`)
-with hardware ray tracing, our own archetype ECS, and an authoritative dedicated server with
+with hardware ray tracing where the GPU has it (a raster-only picture without shadows where it
+does not), our own archetype ECS, and an authoritative dedicated server with
 client-side prediction. The owner is a solo developer *learning* Rust, Vulkan and netcode
 through it. This file is self-contained; `CLAUDE.md` holds the same rules for Claude Code,
 and `docs/learn/*.md` explain each subsystem (read the page for the area you touch).
@@ -129,7 +130,8 @@ merge gate. Keep `Cargo.lock` committed and current (`--locked`).
 5. **Every `unsafe` block has a `// SAFETY:` comment** saying why it is sound. Storage
    `unsafe` (mostly `lg_ecs`) must pass Miri.
 6. **Prefer the discrete GPU** (the dev machine has an RTX 4060 Laptop plus an Intel iGPU).
-   Ray tracing is required (RTX 20+ class).
+   Ray tracing is optional: without it the renderer takes a raster-only path (no shadows yet,
+   `docs/learn/32-without-ray-tracing.md`). Everything that touches rays must check for it.
 7. **Explain the why.** Comment every non-obvious concept (Vulkan objects, sync, ECS
    storage, netcode) for a learner, and add a page under `docs/learn/` when a milestone
    introduces a new topic.
@@ -256,6 +258,18 @@ upscale (non-TAA modes below scale 1), then CAS; the final image is blitted from
 textures are third-party data (`crates/lg_render/data/smaa/README.md`, MIT). Player
 options live in `RenderSettings` (`aa`, `render_scale`, `sharpen`, `QualityPreset`); the
 client saves them (`crates/lg_client/src/settings.rs`).
+
+**GPUs without ray tracing** (`docs/learn/32-without-ray-tracing.md`): `Device::ray_tracing` is
+`None` (no extension enabled) when the GPU lacks it or with `LIGHTGO_RT=off`;
+`Renderer::supports_ray_tracing()` tells apps. `LIGHTGO_GPU=<part of the name>` picks a GPU
+(`intel` on the dev machine is a real GPU without ray tracing). Rules for new render code:
+(1) objects, usage flags, descriptor types, stages and access masks of the ray tracing
+extensions only `if device.ray_tracing.is_some()`; (2) shader code that traces goes inside
+`#ifndef NO_RAY_TRACING` in `scene_shading.glsl`; (3) a setting that needs rays is limited in
+`crates/lg_render/src/features.rs`, never in the app's `RenderSettings`; (4) a shader that also
+runs without rays joins the list in `vulkan/shader.rs`
+(`ray_free_shaders_declare_no_ray_tracing`). GPU choice: `vulkan/select.rs` (pure, tested).
+Check a render change on both paths: `LIGHTGO_RT=off cargo run -p client`.
 
 **Hybrid renderer** (`docs/learn/18-hybrid-rendering.md`, `RenderSettings.primary` =
 `Raster` (default) | `RayTraced`, client `LIGHTGO_PRIMARY=raster|rt`): a raster pass
@@ -411,6 +425,8 @@ and build a headless server (`generated_server_build_is_headless`).
 ```sh
 cargo run -p client                                    # offline (server rules in-process)
 LIGHTGO_DEMO_BOTS=4 cargo run -p client                # + 4 in-process AimBot players
+LIGHTGO_RT=off cargo run -p client                     # as on a GPU without ray tracing (editor too)
+LIGHTGO_GPU=intel cargo run -p client                  # choose the GPU by a part of its name
 cargo run -p server                                    # UDP 0.0.0.0:27015 (LIGHTGO_PORT)
 cargo run -p client -- --connect 127.0.0.1:27015       # online client
 cargo run -p server --example bot_client -- --connect 127.0.0.1:27015 --script shoot --secs 20
