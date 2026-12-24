@@ -299,8 +299,6 @@ impl GamePlugin for Inventory {
 
 Until D5, the plugin sets `can_drop` to false, so the button is visible but disabled.
 
-
-
 ### 4.5 The shooter HUD is made the same way
 
 The kit's HUD screen is a list of components with places. `fps.health_bar` and `fps.ammo` are files
@@ -748,8 +746,9 @@ converters; the Rust builder.
 
 **M6. Scoreboard and match line.** Models `match`, `me` and `world`.
 - *Done when:* the arena adds a column from its own replicated component, with no engine change.
-- *Tests:* 0, 1 and 64 rows; the longest names; a player leaving while shown. **M7. Hot reload, MCP
-  files, packaging.**
+- *Tests:* 0, 1 and 64 rows; the longest names; a player leaving while shown.
+
+**M7. Hot reload, MCP files, packaging.**
 - *Done when:* an LLM changes a component in a running game, sees a picture and undoes it. A
   packaged game shows its own HUD and font.
 - *Tests:* a broken file keeps the last good UI; the package contains UI files and font licenses.
