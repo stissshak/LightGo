@@ -263,14 +263,15 @@ replaces the sky-only specular ambient (linear blend over the last 0.1 roughness
 to `lit_specular` (rgb + hit distance in `.a`, 0 = none). Denoising: temporal specular
 history fetched with surface motion blended with *virtual motion* by roughness
 (`denoise_temporal.comp`; `DenoisePush` is 208 bytes: + `prev_view_proj`, `inv_view_proj`,
-`camera_position`) + the clamp (raw box: 5x5 for reflections blurrier than 8 px, else 3x3); those also get
-a small recurrent blur of the history, an outlier limit, a ~27-frame history and a "did the
-reflected light change" test (doc 19, "Flickering highlights"), then a spatial filter at read
-time in `denoise_composite.comp` (only pixels with a traced reflection). CPU copies + tests:
-`denoise/math.rs` `reflection_virtual_point`, `specular_virtual_weight`,
-`specular_filter_radius`, `specular_filter_weight`, `history_blur_radius`, `firefly_scale`,
-`change_alpha`. `gi_trace.comp` also sets `g_reflection_hit`: rules only for the image's own
-reflections hang on `g_mirror_hit`. Cutoff = `TracePushConstants.reflection_cutoff` (offset 236, 0 = off). CPU copies and
+`camera_position`) + the clamp (raw box: 5x5 for reflections blurrier than 8 px, else 3x3);
+those blurry ones also get a small recurrent blur of the history, an outlier limit, a
+~27-frame history and a "did the reflected light change" test (doc 19, "Flickering
+highlights"), then a spatial filter at read time in `denoise_composite.comp` (only pixels
+with a traced reflection). CPU copies + tests: `denoise/math.rs` `reflection_virtual_point`,
+`specular_virtual_weight`, `specular_filter_radius`, `specular_filter_weight`,
+`history_blur_radius`, `firefly_scale`, `change_alpha`. `gi_trace.comp` also sets
+`g_reflection_hit`: rules only for the image's own reflections hang on `g_mirror_hit`.
+Cutoff = `TracePushConstants.reflection_cutoff` (offset 236, 0 = off). CPU copies and
 tests: `pbr.rs` `sample_ggx_vndf`, `ggx_vndf_pdf`, `reflection_blend`.
 
 **Global illumination / DDGI** (`docs/learn/20-global-illumination.md`; `lg_engine::gi`

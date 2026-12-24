@@ -680,8 +680,8 @@ changed, and alpha goes up to 0.3. The price is some noise: a false alarm now an
 |---|---|---|
 | the glow (blue-lit pillar) | 2.54 -> **0.71** | 2.48 -> **0.70** |
 | second pillar (magenta-lit) | 5.68 -> **1.93** | 5.52 -> **1.85** |
-| glossy floor | 1.94 -> **0.89** | 1.95 -> **0.97** |
-| default level, whole image | 2.37 -> **1.08** | 1.79 -> **0.95** |
+| glossy floor | 1.94 -> **0.83** | 1.95 -> **0.82** |
+| default level, whole image | 2.37 -> **0.83** | 1.79 -> **0.86** |
 
 Against the reference (direct light + one bounce, on the pillar face around the glow): the
 error of the blurred image drops from 6.5 to 2.1 levels, the brightness from +8% to +2.5%.
@@ -690,8 +690,8 @@ brightness +53% -> +1%. With GI off that place is now 18% too *dark* (it was 33%
 the light that bounces more than once is missing there, and the too bright highlight hid it.
 
 Moving past the pillar at 4 m/s, against the same poses held still (`camera_path.rs`), RMSE
-(grain / lag): strafing 5.22 (2.70 / 4.40) -> **3.74 (1.20 / 3.54)**, walking 2.79
-(1.96 / 1.95) -> **1.77 (0.90 / 1.50)**. No trail behind the glow.
+(grain / lag): strafing 5.22 (2.70 / 4.40) -> **3.75 (1.20 / 3.55)**, walking 2.79
+(1.96 / 1.95) -> **1.79 (0.90 / 1.52)**. No trail behind the glow.
 
 Things that change in the reflection: a box that suddenly disappears is gone from the pillar
 as fast as before (12% left after 8 frames, was 15%), and from the floor equally fast. The
@@ -709,8 +709,10 @@ glow itself is slower: 90% gone 12 frames after its lamp goes off (was 2), 90% b
 
 **What is left.** A faint shimmer in the brightest part of the second pillar's glow (1.9).
 The one-pixel line where that pillar's two faces meet, next to the lamp's direct highlight,
-still sparkles, and slightly more than before (mean 6.5 -> 7.5): a white-hot face meets a dark
-one there, and probably the jitter of TAA lands on one or the other.
+still sparkles a little: half as much on average as before (7.3 -> 3.6), but its worst pixel is
+as bad as it was (27). The cause was not the reflection itself but TAA, which let the
+reflection's invisible color noise pull dark pixels toward the white face next to them (`15`,
+"Neighborhood clamping").
 The direct highlights (the blue one) are still wider than the reference: they use the same
 `alpha + size / 2` rule, which this fix changes only for reflected hits. And the sun's soft
 shadow edge on the pillar flickers by itself, also with reflections off.
@@ -805,18 +807,24 @@ Same GPU, Balanced with DDGI, still camera, GPU ms, two interleaved runs per bui
 
 | Scene, size | build | temporal | composite | whole frame |
 |---|---|---|---|---|
-| lights_demo, 1280x720 | before | 0.36 | 0.36 | 4.37 |
-| | after | 0.56 | 0.44 | **4.68** |
-| lights_demo, 1920x1080 | before | 0.82 | 0.74 | 9.63 |
-| | after | 1.30 | 0.87 | **10.41** |
-| pbr_demo, 1280x720 | before | 0.49 | 0.46 | 5.11 |
-| | after | 0.74 | 0.57 | **5.52** |
-| pbr_demo, 1920x1080 | before | 1.07 | 0.97 | 11.20 |
-| | after | 1.77 | 1.24 | **12.32** |
+| lights_demo, 1280x720 | before | 0.36 | 0.36 | 4.38 |
+| | after | 0.50 | 0.45 | **4.62** |
+| lights_demo, 1920x1080 | before | 0.83 | 0.70 | 9.73 |
+| | after | 1.23 | 0.91 | **10.54** |
+| pbr_demo, 1280x720 | before | 0.49 | 0.46 | 5.13 |
+| | after | 0.67 | 0.56 | **5.48** |
+| pbr_demo, 1920x1080 | before | 1.07 | 0.99 | 11.29 |
+| | after | 1.57 | 1.22 | **12.07** |
 
-So 0.3-0.4 ms at 720p and 0.8-1.1 ms at 1080p. The temporal pass pays for the history blur (8
-taps of 3 images) and the 5x5 box (25 pixels of 2 images). If that is too much one day, the
-box is the first thing to make cheaper (fewer pixels, or shared with the resolve pass).
+So 0.2-0.4 ms at 720p and about 0.8 ms at 1080p (whole frames differ by up to 0.4 ms between
+runs of the same build; single passes by up to 0.1).
+
+- The temporal pass pays for the history blur (8 taps of 3 images) and the 5x5 box. The box
+  read 25 normals per pixel at first, to stay on its own surface. Now it reads the 4 corners,
+  and the rest only if a corner faces another way: 0.15-0.2 ms less at 1080p, same picture.
+- The composite did not change, yet it is slower. Where part 5 suspects a change (also by false
+  alarm), the history counts as short, and the composite then takes 24 instead of 12 taps.
+  Without part 5 its extra cost disappears in lights_demo and halves in pbr_demo.
 
 ## Status
 

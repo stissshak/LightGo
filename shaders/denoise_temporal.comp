@@ -348,13 +348,23 @@ void main() {
     // nine pixels often hold none: the box then says "dark here" and wrongly cuts the
     // (right) history down, which made reflected highlights too dim (docs/learn/19).
     int box = blurry ? SPECULAR_BOX_RADIUS : 1;
+    // The bigger box must not look around a corner: next to a pillar's edge, the white-hot
+    // highlight on the *other* face would count as "my neighborhood". So only pixels facing
+    // the same way are asked. Reading 25 normals for that is slow, and a straight edge that
+    // crosses the box always cuts off one of its corners: if the 4 corners face our way,
+    // all pixels do (measured: the same picture noise as testing every pixel).
+    bool check_normals = false;
+    if (blurry) {
+        for (int c = 0; c < 4; ++c) {
+            ivec2 q = p + SPECULAR_BOX_RADIUS * (2 * ivec2(c & 1, c >> 1) - 1);
+            check_normals = check_normals || !inside(q) || dot(n, decode_normal(imageLoad(
+                    gb_depth_normal[cur], q).xy)) < HISTORY_NORMAL_COS;
+        }
+    }
     for (int y = -box; y <= box; ++y) {
         for (int x = -box; x <= box; ++x) {
             ivec2 q = p + ivec2(x, y);
-            // The bigger box must not look around a corner: next to a pillar's edge, the
-            // white-hot highlight on the *other* face would count as "my neighborhood" and
-            // make the edge pixels flash. Only pixels facing the same way are asked.
-            if (inside(q) && (!blurry || dot(n, decode_normal(imageLoad(
+            if (inside(q) && (!check_normals || dot(n, decode_normal(imageLoad(
                     gb_depth_normal[cur], q).xy)) >= HISTORY_NORMAL_COS)) {
                 // The *raw* one-ray specular, also with the resolve pass: the box must
                 // be as wide as this frame's noise. The resolved values are smooth in
@@ -409,7 +419,9 @@ void main() {
     float glossy = (1.0 - t) * clamp(parallax / threshold, 0.0, 1.0);
     // A blurry reflection averages longer than the rest (`reflection_temporal_alpha`).
     float alpha_long = blurry ? reflection_temporal_alpha() : pc.temporal_alpha;
-    float alpha_s = mix(alpha_long, SPECULAR_GLOSSY_ALPHA, glossy);
+    // Sliding may only shorten the history, never lengthen it: with temporal_alpha = 1 ("no
+    // history") the glossy 0.5 would otherwise bring half of the old frames back.
+    float alpha_s = max(mix(alpha_long, SPECULAR_GLOSSY_ALPHA, glossy), alpha_long);
     if (blurry) {
         // Did the reflected light itself change (a lamp switched off, a player walked
         // through the reflection)? The clamp alone is too coarse to tell: one ray's spread

@@ -347,9 +347,10 @@ pub const BLURRY_REFLECTION_PX: f32 = 8.0;
 /// Share of `temporal_alpha` a blurry traced reflection uses ([`reflection_temporal_alpha`]).
 pub const REFLECTION_ALPHA_SCALE: f32 = 0.3;
 
-/// Weight of the newest frame in the history of a blurry traced reflection while nothing moves (`denoise_common.glsl`): pass it to [`specular_alpha`] as
-/// `temporal_alpha`. 0.1 -> 0.037, ~27 frames: one reflection ray per pixel is far noisier
-/// than direct light. 1 stays 1 (no history).
+/// Weight of the newest frame in the history of a blurry traced reflection while nothing
+/// moves (`denoise_common.glsl`): pass it to [`specular_alpha`] as `temporal_alpha`.
+/// 0.1 -> 0.037, ~27 frames: one reflection ray per pixel is far noisier than direct light.
+/// 1 stays 1 (no history).
 #[must_use]
 pub fn reflection_temporal_alpha(temporal_alpha: f32) -> f32 {
     let scale = REFLECTION_ALPHA_SCALE + (1.0 - REFLECTION_ALPHA_SCALE) * temporal_alpha;
@@ -1328,6 +1329,22 @@ mod tests {
         ));
         // It never lengthens a history that is short for another reason.
         assert_eq!(change_alpha(0.5, 9.0, 1.0, 1.0, 25.0), 0.5);
+    }
+
+    #[test]
+    fn temporal_alpha_one_keeps_no_reflection_history() {
+        // temporal_alpha = 1 means "no history" (docs/learn/14). A glossy reflection sliding
+        // at full parallax aims for alpha 0.5, which must not bring half of the history back.
+        let long = reflection_temporal_alpha(1.0);
+        for roughness in [0.02, 0.25, 0.4] {
+            let alpha = specular_alpha(roughness, 99.0, SPECULAR_PARALLAX_PX, 30.0, long);
+            assert_eq!(alpha, 1.0);
+            // The "did the light change" rule (alpha 0.3) must not lower it either.
+            assert_eq!(change_alpha(alpha, 9.0, 1.0, 1.0, 25.0), 1.0);
+        }
+        // The shader once lost this lower bound while this copy still had it.
+        let glsl = include_str!("../../../../shaders/denoise_temporal.comp");
+        assert!(glsl.contains("max(mix(alpha_long, SPECULAR_GLOSSY_ALPHA, glossy), alpha_long)"));
     }
 
     #[test]
