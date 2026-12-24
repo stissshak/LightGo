@@ -20,7 +20,8 @@
 //!    any point since the last tick counts as down for the next tick.
 //!
 //! This module is pure (no winit types; `lg_engine` must not depend on `lg_platform`). The
-//! client converts `lg_platform::InputState` into a [`FrameInput`] once per frame.
+//! client converts `lg_platform::InputState` into a [`FrameInput`] once per frame, through the
+//! player's key bindings ([`Bindings::frame_input`](crate::Bindings::frame_input)).
 //!
 //! # Conventions
 //!
@@ -67,7 +68,7 @@ pub struct FrameInput {
     pub fire: bool,
     pub alt_fire: bool,
     pub reload: bool,
-    /// Weapon key pressed this frame: 0 = none, `n` = the key for slot `n` (1, 2, 3).
+    /// Weapon key pressed this frame: 0 = none, `n` = the key for slot `n` (1..=7).
     /// See [`PlayerInput::weapon_slot`].
     pub weapon_slot: u8,
 }
