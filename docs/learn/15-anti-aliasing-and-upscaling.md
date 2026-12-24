@@ -127,7 +127,7 @@ The trick (Lottes, Karis 2014; Salvi 2016): whatever the history says, the true 
 this pixel should look like *something in its current neighborhood*. So:
 
 - Compute the mean `μ` and standard deviation `σ` of the 3x3 neighborhood in this frame.
-- The allowed region is the box `μ ± γσ` (γ = 1, `TAA_CLIP_GAMMA`), intersected with the
+- The allowed region is the box `μ ± γσ` (γ = 1.25, `TAA_CLIP_GAMMA`), intersected with the
   neighborhood's min/max box. This is **variance clipping**; a plain min/max box is wider
   (one outlier stretches it) and lets more ghosts through.
 - Do it in **YCoCg** (luma + two chroma axes; `rgb_to_ycocg`): the colors of a
@@ -136,6 +136,17 @@ this pixel should look like *something in its current neighborhood*. So:
 - History outside the box is **clipped**: moved along the line toward the box center until
   it touches the box (`clip_to_box`). Clamping each channel separately would also land in
   the box but can invent a color that was in neither the history nor the neighborhood.
+- In color the box counts as at least 5% as wide as in brightness (`TAA_CHROMA_FLOOR`,
+  December 2026). Without this, edges next to very bright surfaces **sparkled**. Take a dark
+  metal face beside a white-hot highlight (`lights_demo`, second pillar): the 3x3 box is huge
+  in brightness (half range 0.47) and almost flat in color (0.0004), as white and dark grey
+  are both nearly colorless. "Outside" is measured in boxes, so color noise of 0.0005, which
+  nobody can see, already counted as outside, and the line to the box center dragged the
+  *brightness* along, toward half white. The pixel jumped from 55 to 130 (of 255) for a few
+  frames, although TAA's input was calm. The floor halves the flicker of that edge line.
+
+  Correcting brightness and color separately was calmer still (2.7 instead of 3.6 levels),
+  but left 35% more of a ghost behind an object that moves away, so it was not kept.
 
 ### Blend weight: velocity and confidence
 

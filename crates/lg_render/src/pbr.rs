@@ -256,10 +256,54 @@ pub fn biased_pdf_scale(bias: f32) -> f32 {
     1.0 / (1.0 - bias.clamp(0.0, MAX_REFLECTION_BIAS))
 }
 
+/// GGX alpha of a sphere light's highlight on a surface *seen in a reflection*; `size` =
+/// light radius / distance (docs/learn/19, "Flickering highlights").
+///
+/// `direct_light` widens a highlight by `alpha + size / 2`. That is cheap and fine for the
+/// highlight's middle, but its skirt gets far too bright near a lamp, and a glossy
+/// reflection of another metal often shows only the skirt. Blurring a blur adds variances,
+/// not widths: GGX is about `alpha² / 2` wide per axis (Beckmann's value), an even disk of
+/// radius `size / 2` (the half vector turns half as far as the light direction) has
+/// `size² / 16`. So `alpha'² = alpha² + size² / 8`.
+/// GPU copy: `scene_shading.glsl` `reflected_highlight_alpha`.
+#[must_use]
+pub fn reflected_highlight_alpha(alpha: f32, size: f32) -> f32 {
+    (alpha * alpha + 0.125 * size * size).sqrt().min(1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::f32::consts::PI;
+
+    /// The skirt of a lamp's highlight, against the exact answer: the average of the plain
+    /// GGX lobe over all points of the lamp.
+    #[test]
+    fn reflected_highlight_skirt_matches_an_averaged_lamp() {
+        let alpha = alpha_from_roughness(0.25);
+        let size = 0.1 / 0.6; // the 10 cm lamps of lights_demo, 60 cm from their pillar
+        assert_eq!(reflected_highlight_alpha(alpha, 0.0), alpha);
+        for off in [0.2_f32, 0.3, 0.4] {
+            let mut sum = 0.0;
+            let n = 4000;
+            for i in 0..n {
+                // An even (Vogel) disk of half vector offsets, radius size / 2.
+                let r = 0.5 * size * ((i as f32 + 0.5) / n as f32).sqrt();
+                let (s, c) = (i as f32 * 2.399_963_2).sin_cos();
+                let h = Vec3::new(off + r * c, r * s, 1.0).normalize();
+                sum += ggx_d(h.z, alpha);
+            }
+            let exact = sum / n as f32;
+            let h = Vec3::new(off, 0.0, 1.0).normalize();
+            let new = ggx_d(h.z, reflected_highlight_alpha(alpha, size)) / exact;
+            let old = ggx_d(h.z, alpha + 0.5 * size) / exact;
+            assert!((0.8..1.8).contains(&new), "at {off}: {new}");
+            assert!(
+                old > 1.5 * new && old > 2.0,
+                "at {off}: old {old}, new {new}"
+            );
+        }
+    }
 
     /// ∫ brdf(v, l) (n.l) dl over the hemisphere: the fraction of light arriving from
     /// all directions equally that leaves toward `v` (the "white furnace" test: a white

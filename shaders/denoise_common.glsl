@@ -157,3 +157,12 @@ float reflection_blur_px_at(ivec2 p, vec3 n, float z, float roughness, float sur
     return reflection_blur_px(roughness, surface_distance, hit_distance,
                               surface_curvature(p, n, z));
 }
+
+// Weight of the newest frame in the history of a blurry traced reflection, while nothing
+// moves: a third of `temporal_alpha` (0.1 -> 0.037, ~27 frames instead of 10),
+// because one ray per pixel is far noisier than direct light. The mix keeps "alpha 1 = no
+// history" true. CPU copy: denoise/math.rs `reflection_temporal_alpha`.
+const float REFLECTION_ALPHA_SCALE = 0.3;
+float reflection_temporal_alpha() {
+    return pc.temporal_alpha * mix(REFLECTION_ALPHA_SCALE, 1.0, pc.temporal_alpha);
+}

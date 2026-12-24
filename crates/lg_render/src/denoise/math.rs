@@ -339,8 +339,72 @@ pub fn reflection_parallax(
     Some((virtual_px - surface_px).length())
 }
 
-/// How many standard deviations of the 3x3 neighborhood the specular history may lie
-/// from the neighborhood mean before it is clamped (glossy -> rough).
+/// Blur width on screen (pixels, [`reflection_blur_px`]) from which the rules below apply:
+/// the reflection must be blurrier than the 5x5 box they compare a pixel with, or real
+/// detail in a mirror would count as noise (docs/learn/19, "Flickering highlights").
+pub const BLURRY_REFLECTION_PX: f32 = 8.0;
+
+/// Share of `temporal_alpha` a blurry traced reflection uses ([`reflection_temporal_alpha`]).
+pub const REFLECTION_ALPHA_SCALE: f32 = 0.3;
+
+/// Weight of the newest frame in the history of a blurry traced reflection while nothing
+/// moves (`denoise_common.glsl`): pass it to [`specular_alpha`] as `temporal_alpha`.
+/// 0.1 -> 0.037, ~27 frames: one reflection ray per pixel is far noisier than direct light.
+/// 1 stays 1 (no history).
+#[must_use]
+pub fn reflection_temporal_alpha(temporal_alpha: f32) -> f32 {
+    let scale = REFLECTION_ALPHA_SCALE + (1.0 - REFLECTION_ALPHA_SCALE) * temporal_alpha;
+    temporal_alpha * scale
+}
+
+/// The history blur's radius as a fraction of the reflection's own blur width.
+pub const HISTORY_BLUR_FRACTION: f32 = 0.06;
+/// Largest radius of the history blur, render pixels.
+pub const HISTORY_BLUR_MAX_RADIUS: f32 = 8.0;
+
+/// Radius (pixels) of the small blur a reflection's history gets every frame
+/// (`denoise_temporal.comp` `blurred_history`; docs/learn/19, "Flickering highlights").
+/// Below 1 px the shader skips it (mirrors, contact reflections).
+#[must_use]
+pub fn history_blur_radius(blur_px: f32) -> f32 {
+    (HISTORY_BLUR_FRACTION * blur_px).min(HISTORY_BLUR_MAX_RADIUS)
+}
+
+/// How many standard deviations above its neighborhood's mean a new reflection value may be.
+pub const FIREFLY_SIGMA: f32 = 2.0;
+
+/// Outlier limit (`denoise_temporal.comp`): what to multiply this frame's specular with so
+/// that its luminance is at most `mean + FIREFLY_SIGMA * sigma` of the 5x5 pixels around it.
+#[must_use]
+pub fn firefly_scale(luminance: f32, mean: f32, sigma: f32) -> f32 {
+    ((mean + FIREFLY_SIGMA * sigma) / luminance.max(1e-6)).min(1.0)
+}
+
+/// Distance between history and neighborhood mean, in standard errors of that mean, from
+/// which the reflected light counts as "maybe changed" / "certainly changed".
+pub const CHANGE_ERRORS_MIN: f32 = 1.0;
+pub const CHANGE_ERRORS_MAX: f32 = 2.5;
+/// History weight of the new frame where the reflected light certainly changed.
+pub const CHANGE_ALPHA: f32 = 0.3;
+
+/// Raise the blend factor `alpha` where the reflected light itself changed (one channel;
+/// the shader takes the worst of three). `sigma` = spread of one ray, `count` = pixels in
+/// the box: the box *mean* is known `sqrt(count)` times better than one ray, so it can tell
+/// an outdated history from a noisy one much sooner than the clamp (`k * sigma`) can.
+#[must_use]
+pub fn change_alpha(alpha: f32, history: f32, mean: f32, sigma: f32, count: f32) -> f32 {
+    let error = sigma / count.sqrt() + 0.02 * mean + 1e-4;
+    let changed = smoothstep(
+        CHANGE_ERRORS_MIN,
+        CHANGE_ERRORS_MAX,
+        (history - mean).abs() / error,
+    );
+    alpha.max(alpha + (CHANGE_ALPHA - alpha) * changed)
+}
+
+/// How many standard deviations of the neighborhood (5x5 pixels for a blurry traced
+/// reflection, else 3x3) the specular history may lie from the neighborhood mean before it is
+/// clamped (glossy -> rough).
 #[must_use]
 pub fn specular_clamp_sigma(roughness: f32) -> f32 {
     1.0 + 2.0 * smoothstep(0.15, 0.5, roughness)
@@ -1209,6 +1273,99 @@ mod tests {
             specular_alpha(0.25, 0.0, SPECULAR_PARALLAX_PX, 2.0, 0.1),
             0.5
         );
+    }
+
+    #[test]
+    fn traced_reflections_average_longer() {
+        let a = reflection_temporal_alpha(0.1);
+        assert!(close(a, 0.037, 1e-6), "{a}");
+        assert_eq!(reflection_temporal_alpha(1.0), 1.0); // "no history" stays that
+        // Still camera: the long average; sliding fast: the same short one as before.
+        let px = SPECULAR_PARALLAX_PX;
+        assert!(close(specular_alpha(0.1, 0.0, px, 32.0, a), a, 1e-6));
+        assert_eq!(specular_alpha(0.1, 9.0, px, 32.0, a), SPECULAR_GLOSSY_ALPHA);
+    }
+
+    #[test]
+    fn history_blur_stays_a_small_part_of_the_reflections_own_blur() {
+        // Mirrors: under a pixel, so none. The pillar: a few pixels.
+        let blur = |r| reflection_blur_px(r, 3.5, 10.0, 0.0, PIXEL_ANGLE);
+        assert!(history_blur_radius(blur(0.03)) < 1.0);
+        let r = history_blur_radius(blur(0.25));
+        assert!((2.0..=HISTORY_BLUR_MAX_RADIUS).contains(&r), "{r}");
+        // It adds up over the frames the history holds. Taps spread evenly over a disk of
+        // radius r have a variance of at most r^2 / 4 per axis; n steps add n of those.
+        // The lobe: 75% inside `blur`, a Gaussian of that size has sigma = blur / 1.67.
+        // Widths add as squares, so the reflection gets less than 4% wider.
+        let frames = 1.0 / reflection_temporal_alpha(0.1);
+        let lobe_var = (blur(0.25) / 1.67).powi(2);
+        let wider = (1.0 + frames * r * r / 4.0 / lobe_var).sqrt();
+        assert!(wider < 1.04, "{wider}");
+    }
+
+    #[test]
+    fn firefly_limit_only_cuts_outliers() {
+        // Every fifth ray finds the highlight (value 10): mean 2, sigma 4. It passes.
+        assert_eq!(firefly_scale(10.0, 2.0, 4.0), 1.0);
+        // One in 25: mean 0.4, sigma ~1.96: cut to mean + 2 sigma.
+        assert!(close(
+            10.0 * firefly_scale(10.0, 0.4, 1.96),
+            0.4 + 2.0 * 1.96,
+            1e-4
+        ));
+        assert_eq!(firefly_scale(0.0, 0.0, 0.0), 0.0); // black: no NaN
+    }
+
+    #[test]
+    fn a_changed_reflection_is_forgotten_faster() {
+        let a = reflection_temporal_alpha(0.1);
+        // The mean of 25 rays with sigma 1 is known to about 0.2: a history 0.1 away is
+        // noise, one 0.8 away is inside the clamp box (1.4 sigma) but clearly outdated.
+        assert!(close(change_alpha(a, 1.1, 1.0, 1.0, 25.0), a, 1e-6));
+        assert!(close(
+            change_alpha(a, 1.8, 1.0, 1.0, 25.0),
+            CHANGE_ALPHA,
+            1e-6
+        ));
+        // It never lengthens a history that is short for another reason.
+        assert_eq!(change_alpha(0.5, 9.0, 1.0, 1.0, 25.0), 0.5);
+    }
+
+    #[test]
+    fn temporal_alpha_one_keeps_no_reflection_history() {
+        // temporal_alpha = 1 means "no history" (docs/learn/14). A glossy reflection sliding
+        // at full parallax aims for alpha 0.5, which must not bring half of the history back.
+        let long = reflection_temporal_alpha(1.0);
+        for roughness in [0.02, 0.25, 0.4] {
+            let alpha = specular_alpha(roughness, 99.0, SPECULAR_PARALLAX_PX, 30.0, long);
+            assert_eq!(alpha, 1.0);
+            // The "did the light change" rule (alpha 0.3) must not lower it either.
+            assert_eq!(change_alpha(alpha, 9.0, 1.0, 1.0, 25.0), 1.0);
+        }
+        // The shader once lost this lower bound while this copy still had it.
+        let glsl = include_str!("../../../../shaders/denoise_temporal.comp");
+        assert!(glsl.contains("max(mix(alpha_long, SPECULAR_GLOSSY_ALPHA, glossy), alpha_long)"));
+    }
+
+    #[test]
+    fn reflection_history_constants_match_the_shaders() {
+        let temporal = include_str!("../../../../shaders/denoise_temporal.comp");
+        let common = include_str!("../../../../shaders/denoise_common.glsl");
+        for (glsl, name, value) in [
+            (common, "REFLECTION_ALPHA_SCALE", REFLECTION_ALPHA_SCALE),
+            (temporal, "BLURRY_REFLECTION_PX", BLURRY_REFLECTION_PX),
+            (temporal, "HISTORY_BLUR_FRACTION", HISTORY_BLUR_FRACTION),
+            (temporal, "HISTORY_BLUR_MAX_RADIUS", HISTORY_BLUR_MAX_RADIUS),
+            (temporal, "FIREFLY_SIGMA", FIREFLY_SIGMA),
+            (temporal, "CHANGE_ERRORS_MIN", CHANGE_ERRORS_MIN),
+            (temporal, "CHANGE_ERRORS_MAX", CHANGE_ERRORS_MAX),
+            (temporal, "CHANGE_ALPHA", CHANGE_ALPHA),
+        ] {
+            assert!(
+                glsl.contains(&format!("const float {name} = {value:?};")),
+                "{name}"
+            );
+        }
     }
 
     #[test]

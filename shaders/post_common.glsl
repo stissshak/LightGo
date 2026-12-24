@@ -44,6 +44,7 @@ const uint POST_FLAG_RESET = 1u;
 
 // Tunables of the TAA (CPU copies and tests: post/math.rs).
 const float TAA_CLIP_GAMMA = 1.25;
+const float TAA_CHROMA_FLOOR = 0.05;
 const float TAA_ALPHA_STILL = 0.1;
 const float TAA_ALPHA_MOVING = 0.2;
 const float TAA_SPEED_FOR_MOVING = 8.0;
@@ -125,10 +126,15 @@ vec3 ycocg_to_rgb(vec3 c) {
     return vec3(tmp + c.y, c.x + c.z, tmp - c.y);
 }
 
-// Pull `history` toward the box center until it is inside (CPU copy: `clip_to_box`).
+// Pull `history` (YCoCg) toward the box center until it is inside (CPU copy + tests:
+// `clip_to_box`). The box is at least TAA_CHROMA_FLOOR times as wide in color (yz) as in
+// brightness (x). Next to a white-hot surface it is huge in brightness but almost flat in
+// color: invisible color noise then counted as "far outside" and dragged a dark pixel
+// halfway to white, so the edge sparkled (docs/learn/15, "Neighborhood clamping").
 vec3 clip_to_box(vec3 history, vec3 lo, vec3 hi) {
     vec3 center = 0.5 * (hi + lo);
     vec3 extent = 0.5 * (hi - lo) + 1e-5;
+    extent.yz = max(extent.yz, vec2(TAA_CHROMA_FLOOR * extent.x));
     vec3 v = history - center;
     vec3 units = abs(v / extent);
     float m = max(units.x, max(units.y, units.z));

@@ -33,6 +33,8 @@ Code map:
 | Temporal accumulation of the reflection | `shaders/denoise_temporal.comp` (the specular history) |
 | Neighbor ray reuse (ratio estimator) | `shaders/denoise_reflect.comp`; samples in `refl_sample`/`refl_weight` (bindings 12/13) |
 | Blur width, curvature, spatial filter | `denoise_common.glsl` `reflection_blur_px`/`surface_curvature`, `denoise_composite.comp` `filtered_specular`; CPU copies + tests in `denoise/math.rs` |
+| History blur, outlier limit, change test ("Flickering highlights") | `denoise_temporal.comp`; CPU copies + tests in `denoise/math.rs` |
+| Highlights of lamps on reflected objects | `scene_shading.glsl` `reflected_highlight_alpha`; CPU copy + test in `pbr.rs` |
 | Scripted camera + captures for measuring | `crates/lg_client/src/camera_path.rs` (`LIGHTGO_CAMERA_PATH`, `LIGHTGO_CAPTURE*`) |
 
 ## 1. What a glossy surface reflects
@@ -131,7 +133,8 @@ the denoiser, so it gets a cheaper treatment than a primary hit (`trace_reflecti
   the footprint it had at the reflecting point and widens by the pixel spread *plus the
   lobe's width* (≈ α radians) along the reflected path (`13`, ray cones), plus one extra
   mip. No normal map, no metallic-roughness texture (the factors only), roughness at
-  least 0.3 (a sharp highlight on a reflected object is just a firefly source).
+  least 0.15 (a pin-sharp highlight on a reflected object is just a firefly source; this
+  was 0.3 until "Flickering highlights", section 6).
 - **Direct light:** the same `direct_light` as primary hits, with **one shadow ray per
   light** (`g_reflection_hit`). Unshadowed reflected light would make the inside of the
   corridor glow in the floor's reflection.
@@ -145,6 +148,9 @@ the denoiser, so it gets a cheaper treatment than a primary hit (`trace_reflecti
   frames in the temporal average.
 
 ## 6. Denoising the reflection
+
+(In the order it was built. The newest rules, which change some numbers of the older parts,
+are in the last one, "Flickering highlights".)
 
 The base (the first version): the reflection rides in the existing
 **specular history** (`14`, "Why specular is only filtered over time"): temporal
@@ -393,7 +399,7 @@ highlights).
 
 New debug view **Reflection history** (`LIGHTGO_DEBUG_VIEW=reflection_history`, editor
 View menu, `debug_view: "ReflectionHistory"`): how many frames the specular history
-averages, red = 1, green = 1/temporal_alpha (10 frames by default).
+averages, red = 1, green = 1/temporal_alpha (10 frames by default) or more.
 Strafing past the pillar it shows the pillar yellow (about half the history kept, as
 intended: the reflection does slide), the floor green, and red only where the screen edge
 or a pillar uncovers new floor (disocclusion).
@@ -550,7 +556,8 @@ with the still camera.)
      pass's spatial average is enough.
    - *Anti-firefly*: clamping the new sample's luminance to mean + 2.5 sigma of its 3x3
      neighborhood changed nothing measurable (0.68 / 1.96): the resolve pass's weight cap
-     and the ray's own 16x luminance clamp already do it. **Not kept.**
+     and the ray's own 16x luminance clamp already do it. **Not kept** (then: this pillar
+     reflects no lamps. Reflected highlights do need it, see "Flickering highlights").
    - *Virtual motion while strafing* (Mara et al. 2017, "An Efficient Denoising
      Algorithm for Global Illumination"; ReBLUR): checked with the Reflection history view
      and by trusting it more: keeping a longer history whenever the virtual reprojection
@@ -590,6 +597,125 @@ on the pillar's side follows the reference like before, with no trail behind it
 What is left: the moving lag; a faint fine grain at 4x contrast (0.28 vs 0.20 with
 reflections off, still camera); the sharper look of the bias (set
 `reflection_bias` to 0 for the exact lobe, at the price of more grain).
+
+### Flickering highlights (December 2026)
+
+**Symptom** (owner report, `lights_demo`, GI off, camera standing still): the green glow on
+a metal pillar "seems like a cloud of points that changes every second". The blue highlight
+next to it, which is direct light, is perfectly calm.
+
+**What the glow is.** A green lamp hangs 60 cm in front of *another* metal pillar, 9 m
+away. The lamp makes a highlight on that pillar, and our pillar reflects it. So the glow is
+a reflection of a highlight: tiny and very bright. Our pillar's lobe is ~24 degrees wide and
+the other pillar only ~5, so few reflection rays find it: most pixels get "nothing" this
+frame, a few get "very bright". That is the worst case for one ray per pixel.
+
+**Finding the cause**, one switch at a time. Numbers: how much a pixel changes over time
+(standard deviation in 8-bit levels, averaged over the glow; camera still, captures 70
+frames apart):
+
+| switch | noise |
+|---|---|
+| as it was | 2.61 |
+| reflections off | 0.03 |
+| **no specular light at the reflected hit** | **0.37** |
+| no diffuse light at the reflected hit | 2.61 |
+| denoiser, TAA and CAS off (the raw rays) | 17.8 |
+| TAA and CAS off | 4.00 |
+| CAS off, TAA on | 1.33 |
+| temporal gradients off | 2.87 |
+| no neighborhood clamp | 3.96 |
+| no spatial filter in the composite | 6.72 |
+| spatial filter with 32 taps instead of 12 | 1.75 |
+
+- The noise is all in the reflected *highlight* (third row).
+- **CAS (sharpening) doubles it.** It makes differences between direct neighbors stronger,
+  and that is what is left: blue noise gives neighbors deliberately *different* random
+  numbers, and the 12 filter taps are turned differently in each pixel. This is the
+  checkerboard look. The fix is less noise before it, not less sharpening.
+- The temporal gradients do not cut the history here (lambda is 0 on the pillar).
+- The history averaged only 10 frames (alpha 0.1), although nothing moved.
+
+**It was also too bright.** With the clamp off, the glow was much brighter than in the
+reference path tracer (`27`); the clamp hid part of that by cutting real light away. Two
+shortcuts at the reflected hit were to blame. The roughness floor of 0.3 widened the
+pillar's own 0.25. And `direct_light` widens a highlight by `alpha + size / 2` to imitate a
+lamp with a size, which close to a lamp (alpha 0.06 -> 0.15) makes the *skirt* of the
+highlight 2-4 times too bright; our pillar sees just that skirt.
+
+**The fix, in five parts** (`scene_shading.glsl`, `denoise_temporal.comp`; CPU copies and
+tests in `pbr.rs` and `denoise/math.rs`). "Noise" is after adding this part to the ones
+above it:
+
+| part | why | noise |
+|---|---|---|
+| 1. Right highlight at the hit: `alpha'^2 = alpha^2 + size^2 / 8` (`reflected_highlight_alpha`), roughness floor 0.15 | blurring a blur adds squared widths, not widths; the skirt is now 1.2-1.7 times the exact value | 1.69 |
+| 2. A small blur of the history every frame (`blurred_history`, 8 taps) | neighbors traced other rays of nearly the same lobe; blurring the *stored* history lets them spread frame after frame (ReBLUR's "recurrent blur") | 1.13 |
+| 3. Outlier limit: the new value may be at most mean + 2 sigma of its neighborhood | a lucky pixel would flash, then fade slowly | 0.81 |
+| 4. Longer history: alpha 0.1 -> 0.037, ~27 frames (`reflection_temporal_alpha`), and a 5x5 instead of 3x3 clamp box | nothing moved, so more frames are free; in 9 pixels there was often no lucky ray at all, and the box then cut the right history down | ~0.5 |
+| 5. Forget faster when the light changed (`change_alpha`) | see below | 0.8-0.9 |
+
+The size of the blur in part 2 matters, because it adds up (like a random walk: after n
+frames about sqrt(n) steps). The radius is 6% of the blur the reflection has anyway, so a
+reflection gets less than 4% wider in total (test
+`history_blur_stays_a_small_part_of_the_reflections_own_blur`), and a mirror none.
+
+Parts 2-5 apply only where the reflection is blurrier than 8 px (`BLURRY_REFLECTION_PX`).
+They all compare a pixel with the 5x5 pixels around it and treat differences as noise. In a
+mirror the neighbors differ because the reflected *picture* has detail: without this rule the
+mirror balls of `pbr_demo` flickered more than before (worst block 2.62 -> 3.07); with it they
+are unchanged. For the same reason the 5x5 box skips pixels that face another way: next to a
+pillar's edge, the white-hot highlight on the *other* face is not "my neighborhood".
+
+**Why part 5.** Parts 1-4 alone were calmer, but when the lamp was switched off, the glow
+needed 22 frames to fade (before: 2). The clamp cannot tell an old history from a noisy one:
+one ray's spread is wide, so the outdated value still fits in the box. The *average* of the
+25 pixels is known five times better than one ray (standard error = sigma / sqrt(25)). If
+the history is more than 1 to 2.5 standard errors away from it, the reflected light probably
+changed, and alpha goes up to 0.3. The price is some noise: a false alarm now and then.
+
+**Results** (Balanced, 1280x720; the noisiest 20x20 pixel block on the reflecting surface):
+
+| place | GI off: before -> after | DDGI: before -> after |
+|---|---|---|
+| the glow (blue-lit pillar) | 2.54 -> **0.71** | 2.48 -> **0.70** |
+| second pillar (magenta-lit) | 5.68 -> **1.93** | 5.52 -> **1.85** |
+| glossy floor | 1.94 -> **0.83** | 1.95 -> **0.82** |
+| default level, whole image | 2.37 -> **0.83** | 1.79 -> **0.86** |
+
+Against the reference (direct light + one bounce, on the pillar face around the glow): the
+error of the blurred image drops from 6.5 to 2.1 levels, the brightness from +8% to +2.5%.
+Around the second pillar's glow, with DDGI, against the full reference: error 13.1 -> 3.0,
+brightness +53% -> +1%. With GI off that place is now 18% too *dark* (it was 33% too bright):
+the light that bounces more than once is missing there, and the too bright highlight hid it.
+
+Moving past the pillar at 4 m/s, against the same poses held still (`camera_path.rs`), RMSE
+(grain / lag): strafing 5.22 (2.70 / 4.40) -> **3.75 (1.20 / 3.55)**, walking 2.79
+(1.96 / 1.95) -> **1.79 (0.90 / 1.52)**. No trail behind the glow.
+
+Things that change in the reflection: a box that suddenly disappears is gone from the pillar
+as fast as before (12% left after 8 frames, was 15%), and from the floor equally fast. The
+glow itself is slower: 90% gone 12 frames after its lamp goes off (was 2), 90% back after 13
+(was 9). At 60 FPS that is about 0.2 s.
+
+**What was tried and left out.**
+- *Blurring the highlight at the hit by the size of our lobe* ("filtered importance
+  sampling", Krivanek & Colbert 2008): made the glow brighter, not calmer, because it
+  spreads the highlight toward the place our pillar sees.
+- *Shifting the blue noise texture after each 32-frame cycle*: no measurable gain.
+- *Only the outlier limit* (ignore light that few rays saw): 1.69 -> 1.30 on its own. It
+  helps, but this light is real and seen by many pixels, so a limit cannot do the job alone.
+- *More taps in the final spatial filter* (32): works (1.75), but costs more than part 2.
+
+**What is left.** A faint shimmer in the brightest part of the second pillar's glow (1.9).
+The one-pixel line where that pillar's two faces meet, next to the lamp's direct highlight,
+still sparkles a little: half as much on average as before (7.3 -> 3.6), but its worst pixel is
+as bad as it was (27). The cause was not the reflection itself but TAA, which let the
+reflection's invisible color noise pull dark pixels toward the white face next to them (`15`,
+"Neighborhood clamping").
+The direct highlights (the blue one) are still wider than the reference: they use the same
+`alpha + size / 2` rule, which this fix changes only for reflected hits. And the sun's soft
+shadow edge on the pillar flickers by itself, also with reflections off.
 
 ## 7. Cost
 
@@ -675,6 +801,31 @@ similar directions and most likely walk the same parts of the BVH (ray coherence
 profiled further). In all, round 2
 costs less than M7e did. (The laptop GPU's clocks move by ~0.1-0.2 ms between runs.)
 
+### Cost of the calm highlights (December 2026)
+
+Same GPU, Balanced with DDGI, still camera, GPU ms, two interleaved runs per build (average):
+
+| Scene, size | build | temporal | composite | whole frame |
+|---|---|---|---|---|
+| lights_demo, 1280x720 | before | 0.36 | 0.36 | 4.38 |
+| | after | 0.50 | 0.45 | **4.62** |
+| lights_demo, 1920x1080 | before | 0.83 | 0.70 | 9.73 |
+| | after | 1.23 | 0.91 | **10.54** |
+| pbr_demo, 1280x720 | before | 0.49 | 0.46 | 5.13 |
+| | after | 0.67 | 0.56 | **5.48** |
+| pbr_demo, 1920x1080 | before | 1.07 | 0.99 | 11.29 |
+| | after | 1.57 | 1.22 | **12.07** |
+
+So 0.2-0.4 ms at 720p and about 0.8 ms at 1080p (whole frames differ by up to 0.4 ms between
+runs of the same build; single passes by up to 0.1).
+
+- The temporal pass pays for the history blur (8 taps of 3 images) and the 5x5 box. The box
+  read 25 normals per pixel at first, to stay on its own surface. Now it reads the 4 corners,
+  and the rest only if a corner faces another way: 0.15-0.2 ms less at 1080p, same picture.
+- The composite did not change, yet it is slower. Where part 5 suspects a change (also by false
+  alarm), the history counts as short, and the composite then takes 24 instead of 12 taps.
+  Without part 5 its extra cost disappears in lights_demo and halves in pbr_demo.
+
 ## Status
 
 Reflections are **on by default for the Balanced preset** (`QualityPreset::reflections`)
@@ -686,6 +837,9 @@ mirror-smooth surfaces stay sharp.
 Since M7e the pillars also stay clean while the camera moves (neighbor ray reuse,
 history and filter sized by the reflection's blur width; "Noise while moving"), and since
 M7f they no longer boil (spatiotemporal blue noise, sample bias, history fix; "Round 2").
+
+Since December 2026 reflected *highlights* (a lamp's shine on another metal) are calm too:
+"Flickering highlights".
 
 What is still left: half-resolution tracing, filtering in a view-facing plane (ReBLUR),
 moving reflectors/reflected objects (virtual motion assumes a static
