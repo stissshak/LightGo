@@ -1,6 +1,6 @@
 # LightGo
 
-A 3D game engine for online shooters: Rust + Vulkan (ash), ray tracing required (RTX 20+),
+A 3D game engine for online shooters: Rust + Vulkan (ash), hardware ray tracing optional (RTX 20+ recommended),
 ECS-based, authoritative-server netcode. Architecture doc: https://claude.ai/artifact/933dwxJkhCEX6RrFkTvHS5
 
 ## Owner
