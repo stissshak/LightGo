@@ -48,8 +48,8 @@ use crate::denoise::history::{
 };
 use crate::denoise::pass::{
     DEPTH_NORMAL_FORMAT, DenoiseImages, DenoisePush, Denoiser, FLAG_AUTO_EXPOSURE, FLAG_GRADIENT,
-    FLAG_METER, FLAG_METER_CENTER, FLAG_RESET, FLAG_RESOLVED, MOTION_FORMAT, PING, PONG, Pass,
-    record_compute_barrier,
+    FLAG_METER, FLAG_METER_CENTER, FLAG_REFLECTED_HIGHLIGHTS, FLAG_RESET, FLAG_RESOLVED,
+    MOTION_FORMAT, PING, PONG, Pass, record_compute_barrier,
 };
 use crate::denoise::{DenoiseSettings, MAX_HISTORY, MOMENTS_ALPHA, math as dmath};
 use crate::dynamic::{
@@ -1457,6 +1457,11 @@ impl Renderer {
                 // gradient pass wrote, and the temporal pass uses it.
                 flags: if reset.is_some() { FLAG_RESET } else { 0 }
                     | if gradients { FLAG_GRADIENT } else { 0 }
+                    | if post_settings.reflected_highlights {
+                        FLAG_REFLECTED_HIGHLIGHTS
+                    } else {
+                        0
+                    }
                     | exposure_flags,
                 temporal_alpha: settings.temporal_alpha,
                 moments_alpha: MOMENTS_ALPHA.max(settings.temporal_alpha),

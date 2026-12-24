@@ -119,6 +119,11 @@ pub const FLAG_GRADIENT: u32 = 2;
 /// `flags` bit (temporal pass): the reflection resolve pass wrote the specular (with the
 /// reused neighbor rays) and the smoothed hit distance into `filter_img[PONG]`.
 pub const FLAG_RESOLVED: u32 = 4;
+/// `flags` bit (temporal pass): the reflections contain lamp highlights
+/// (`PostSettings::reflected_highlights`), which need the bigger 5x5 clamp box
+/// (docs/learn/19, "Highlights inside reflections"). Bit 64 is left free: the DDGI
+/// resampling branch uses it.
+pub const FLAG_REFLECTED_HIGHLIGHTS: u32 = 128;
 /// `flags` bit (composite): apply the GPU's adapted exposure (auto exposure,
 /// docs/learn/30) instead of [`DenoisePush::exposure`].
 pub const FLAG_AUTO_EXPOSURE: u32 = 8;
@@ -652,6 +657,21 @@ mod tests {
         assert_eq!((f(192), f(196), f(200)), (7.0, 8.0, 9.0));
         // vec4 reflect_params at 208.
         assert_eq!((f(208), f(212), f(216)), (0.001, 8.0, 42.0));
+    }
+
+    #[test]
+    fn reflected_highlights_flag_matches_glsl() {
+        let glsl = include_str!("../../../../shaders/denoise_common.glsl");
+        assert!(glsl.contains(&format!(
+            "const uint FLAG_REFLECTED_HIGHLIGHTS = {FLAG_REFLECTED_HIGHLIGHTS}u;"
+        )));
+        let others = FLAG_RESET
+            | FLAG_GRADIENT
+            | FLAG_RESOLVED
+            | FLAG_AUTO_EXPOSURE
+            | FLAG_METER
+            | FLAG_METER_CENTER;
+        assert_eq!(others & FLAG_REFLECTED_HIGHLIGHTS, 0);
     }
 
     #[test]
