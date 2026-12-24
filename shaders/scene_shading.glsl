@@ -527,6 +527,27 @@ vec3 env_brdf_approx(vec3 f0, float roughness, float n_dot_v) {
 
 // True while shading a reflection ray's hit (direct_light then traces 1 shadow ray).
 bool g_reflection_hit = false;
+// True only while shading what a *reflection ray of the image* hit (trace_reflection), not
+// a GI probe ray's hit: switches on `reflected_highlight_alpha` and the lower roughness
+// floor below. The main image and the GI keep their own rules.
+bool g_mirror_hit = false;
+
+// Smallest roughness of a surface seen in a reflection (docs/learn/19, "Flickering
+// highlights"). It was 0.3 (still is for GI rays), which made the metal pillars (0.25)
+// reflect highlights wider and brighter than they are. Not 0: a highlight on a mirror-like
+// object is so small that one ray in a thousand finds it (a firefly).
+const float MIRROR_HIT_MIN_ROUGHNESS = 0.15;
+
+// GGX alpha of a sphere light's highlight on a surface seen in a reflection: `size` = light
+// radius / distance. direct_light's own rule, alpha + size / 2, is a cheap stand-in that
+// makes the highlight's *skirt* far too bright close to a lamp (alpha 0.06 -> 0.15 for a
+// 10 cm lamp 60 cm away), and a glossy reflection often shows only that skirt. Blurring a
+// blur adds *variances* (squared widths), not widths: GGX is about alpha^2 / 2 wide per
+// axis (Beckmann's value), a disk of radius size / 2 (the half vector turns half as far as
+// the light direction) is size^2 / 16. CPU copy + test: pbr.rs.
+float reflected_highlight_alpha(float alpha, float size) {
+    return min(sqrt(alpha * alpha + 0.125 * size * size), 1.0);
+}
 
 struct Surface {
     vec3 n;           // shading normal (normal mapped)
@@ -600,6 +621,9 @@ void direct_light(vec3 hit, vec3 g, vec3 v, Surface s, float cone_width, ivec2 p
         // a smooth surface shows a highlight the size of the bulb instead of a pin
         // prick. D stays normalized, so the reflected energy is unchanged.
         float alpha_light = clamp(alpha + 0.5 * size, 0.0, 1.0);
+        if (g_mirror_hit) {
+            alpha_light = reflected_highlight_alpha(alpha, size);
+        }
         vec3 diffuse_weight, spec;
         brdf_split(s.n, v, to_light, f0, alpha_light, diffuse_weight, spec);
         vec3 incoming = light.radiance.rgb * attenuation * n_dot_l;
@@ -905,10 +929,11 @@ bool trace_secondary(vec3 origin, vec3 rdir, float cone_width, float cone_spread
 
 // The surface a secondary ray hit, with a simplified material: base color/emissive
 // textures at a coarse LOD, interpolated normal without normal map, metallic/roughness
-// factors without their texture (roughness at least 0.3: a hit point is seen through a
-// blurry lobe, and a sharp highlight there would only add fireflies). `g`: the geometric
-// normal flipped to face the ray's origin; `front`: false if the ray hit the triangle's
-// back side (its unflipped normal points along the ray: GI probes inside walls see those).
+// factors without their texture (roughness at least 0.3, 0.15 for the image's reflection
+// rays: a hit point is seen through a blurry lobe, and a sharp highlight there would only
+// add fireflies). `g`: the geometric normal flipped to face the ray's origin; `front`:
+// false if the ray hit the triangle's back side (its unflipped normal points along the
+// ray: GI probes inside walls see those).
 void secondary_surface(SecondaryHit h, vec3 rdir, float cone_width, float cone_spread,
                        out Surface s, out vec3 emissive, out vec3 g, out bool front) {
     MeshInfo info = mesh_infos[h.mesh];
@@ -954,7 +979,7 @@ void secondary_surface(SecondaryHit h, vec3 rdir, float cone_width, float cone_s
     s.n = n;
     s.base_color = base_color;
     s.metallic = clamp(metallic, 0.0, 1.0);
-    s.roughness = clamp(roughness, 0.3, 1.0);
+    s.roughness = clamp(roughness, g_mirror_hit ? MIRROR_HIT_MIN_ROUGHNESS : 0.3, 1.0);
 }
 
 // The radiance a reflection ray brings back: the sky if it misses, else its hit shaded
@@ -979,6 +1004,7 @@ vec3 trace_reflection(vec3 origin, vec3 rdir, float cone_width, float cone_sprea
     Surface s;
     vec3 emissive, g;
     bool front;
+    g_mirror_hit = true;
     secondary_surface(h, rdir, cone_width, cone_spread, s, emissive, g, front);
 
     vec3 hit = origin + h.t * rdir;
@@ -987,6 +1013,7 @@ vec3 trace_reflection(vec3 origin, vec3 rdir, float cone_width, float cone_sprea
     g_reflection_hit = true;
     direct_light(hit, g, v, s, cone_width + cone_spread * h.t, pixel, diffuse, specular);
     g_reflection_hit = false;
+    g_mirror_hit = false;
     vec3 albedo = s.base_color * (1.0 - s.metallic);
     float n_dot_v = max(dot(s.n, v), 1e-4);
     vec3 f0 = mix(vec3(DIELECTRIC_F0), s.base_color, s.metallic);

@@ -74,13 +74,16 @@ blur:
   sideways; how far it slid is the "parallax", see `19`, "Noise on glossy metal" and
   "Noise while moving"), rough ones and every surface under a
   still camera the normal temporal alpha (`specular_alpha`). The history is clamped to the
-  current 3x3 neighbourhood's mean ± k·σ, with k growing from 1 (glossy) to 3 (rough)
-  (`specular_clamp_sigma`). Out-of-range history (a highlight that moved) is pulled
+  current neighbourhood's mean ± k·σ (3x3 pixels; 5x5 for blurry reflections),
+  with k growing from 1 (glossy) to 3 (rough) (`specular_clamp_sigma`). Out-of-range history (a highlight that moved) is pulled
   toward what this frame sees instead of ghosting.
 
 Reflections (M7c-M7e, `19`) add the *virtual* motion of the reflected image, a reflection
 resolve pass that reuses neighbors' rays (`denoise_reflect.comp`) and a spatial filter
-sized by the reflection's blur (hit distance). Direct highlights alone skip those.
+sized by the reflection's blur (hit distance). Blurry reflections also keep
+about 27 frames of history instead of 10, blur that history a little every frame, limit
+outliers and forget faster when the reflected light changed (`19`, "Flickering
+highlights"). Direct highlights alone skip all of those.
 
 ## 3. The G-buffer interface
 
