@@ -175,6 +175,10 @@ pub fn perceptual_luma(c: Vec3) -> f32 {
 /// bright bricks lies outside mean ± 1σ of its own neighborhood), pulling it toward the
 /// local mean every frame, a small extra blur. 1.25 keeps more of it.
 pub const TAA_CLIP_GAMMA: f32 = 1.25;
+/// Smallest size of the clip box in color (Co, Cg), as a share of its size in brightness
+/// ([`clip_to_box`]; docs/learn/15, "Neighborhood clamping"). Larger keeps edges next to very
+/// bright surfaces calmer, but lets a faintly colored ghost live longer.
+pub const TAA_CHROMA_FLOOR: f32 = 0.05;
 /// Weight of the current frame for a still pixel (1/alpha ~ the frames averaged).
 pub const TAA_ALPHA_STILL: f32 = 0.1;
 /// Weight of the current frame for a fast-moving pixel: every reprojection resamples the
@@ -254,10 +258,15 @@ pub fn variance_box(samples: &[Vec3], gamma: f32) -> (Vec3, Vec3) {
 /// history nor the neighborhood (each channel snapped on its own); clipping walks along
 /// the line between the history and the box center, so the result stays a blend of the
 /// two.
+///
+/// In `YCoCg`; the box counts as at least [`TAA_CHROMA_FLOOR`] times as wide in color as in
+/// brightness, so that color noise cannot drag the brightness along the line.
 #[must_use]
 pub fn clip_to_box(history: Vec3, lo: Vec3, hi: Vec3) -> Vec3 {
     let center = 0.5 * (hi + lo);
-    let extent = 0.5 * (hi - lo) + Vec3::splat(1e-5);
+    let mut extent = 0.5 * (hi - lo) + Vec3::splat(1e-5);
+    let floor = TAA_CHROMA_FLOOR * extent.x;
+    extent = extent.max(Vec3::new(0.0, floor, floor));
     let v = history - center;
     let units = (v / extent).abs();
     let m = units.x.max(units.y).max(units.z);
@@ -463,7 +472,9 @@ mod tests {
             clipped.x <= hi.x + 1e-5 && clipped.x >= lo.x - 1e-5,
             "{clipped}"
         );
-        assert!(clipped.y.abs() <= (hi.y - lo.y).abs() * 0.5 + 1e-4);
+        // Greys: the box has no width in color, only the floor.
+        let floor = TAA_CHROMA_FLOOR * 0.5 * (hi.x - lo.x);
+        assert!(clipped.y.abs() <= floor + 1e-4);
         let center = 0.5 * (lo + hi);
         let along = (clipped - center)
             .normalize()
@@ -473,6 +484,20 @@ mod tests {
         let flat = vec![Vec3::new(0.3, 0.1, -0.05); 9];
         let (lo, hi) = variance_box(&flat, TAA_CLIP_GAMMA);
         assert!(clip_to_box(Vec3::ZERO, lo, hi).abs_diff_eq(flat[0], 1e-4));
+    }
+
+    #[test]
+    fn color_noise_next_to_a_white_face_keeps_the_pixel_dark() {
+        // Measured on lights_demo: a dark pillar face (luma 0.04) beside a white-hot one.
+        // Huge range in brightness, almost none in color.
+        let (lo, hi) = (Vec3::new(0.04, 0.0, 0.0), Vec3::new(0.98, 0.0008, 0.021));
+        // The dark pixel's history, its Co off by twice the box: invisible noise. Without
+        // the floor it was dragged halfway to the box center (luma 0.27).
+        let history = Vec3::new(0.041, 0.0012, 0.01);
+        assert_eq!(clip_to_box(history, lo, hi), history);
+        // A clearly colored ghost is still pulled in.
+        let ghost = Vec3::new(0.3, 0.2, 0.01);
+        assert!(clip_to_box(ghost, lo, hi).y < 0.03);
     }
 
     #[test]
@@ -573,6 +598,7 @@ mod tests {
         let common = include_str!("../../../../shaders/post_common.glsl");
         for (name, value) in [
             ("TAA_CLIP_GAMMA", TAA_CLIP_GAMMA),
+            ("TAA_CHROMA_FLOOR", TAA_CHROMA_FLOOR),
             ("TAA_ALPHA_STILL", TAA_ALPHA_STILL),
             ("TAA_ALPHA_MOVING", TAA_ALPHA_MOVING),
             ("TAA_SPEED_FOR_MOVING", TAA_SPEED_FOR_MOVING),
