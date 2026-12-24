@@ -9,7 +9,8 @@ comments for every non-obvious concept (Vulkan objects, sync, ECS storage, netco
 a short explainer under `docs/learn/` when a milestone introduces a new topic.
 
 ## Layout
-- `crates/lg_core`: logging, `FixedClock`, `Tick`. No engine deps.
+- `crates/lg_core`: logging, `FixedClock`, `Tick`, the client's settings file
+  (`settings_file`). No engine deps.
 - `crates/lg_math`: glam re-export + `Transform`.
 - `crates/lg_ecs`: our own archetype ECS.
 - `crates/lg_platform`: winit window + input as plain data.
@@ -17,8 +18,8 @@ a short explainer under `docs/learn/` when a milestone introduces a new topic.
 - `crates/lg_net`: UDP transport, snapshots, client prediction, interpolation.
 - `crates/lg_engine`: `App` + stages/plugins, input mapping, deterministic movement and
   combat building blocks (`combat`: weapons as data, predicted weapon state, hitboxes, ray
-  casts, projectiles; libm only: see `clippy.toml` in that crate), player ECS glue. Never
-  depends on render/platform.
+  casts, projectiles; libm only: see `clippy.toml` in that crate), player ECS glue, key
+  bindings (`bindings`, docs/learn/33). Never depends on render/platform.
 - `crates/lg_render`: Vulkan backend + render modes.
 - `crates/lg_profile`: `zone!` / `frame_mark` (Tracy only with an app's `--features profile`;
   compiled out otherwise), frame-time statistics, `PerfMonitor` (perf overlay F3 / editor

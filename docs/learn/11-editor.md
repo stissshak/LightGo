@@ -27,7 +27,8 @@ cargo run --release -p editor -- scenes/my_level.json  # a scene file
 Controls: hold the right mouse button + WASD/QE to fly (wheel = speed), left click to
 select, W / E / R for the move / rotate / scale gizmo, X for world/local space, drag a
 handle (Ctrl snaps, Esc cancels), F to focus, Ctrl+Z / Ctrl+Y, Ctrl+S, Ctrl+D, Del, Ctrl+P
-to play. Help > Controls lists them all.
+to play. Help > Controls lists them all. While playing, the game's keys apply, with the
+player's key bindings (docs/learn/33).
 
 ## 1. Why a separate binary
 
